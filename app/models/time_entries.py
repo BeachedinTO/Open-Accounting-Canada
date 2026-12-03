@@ -1,0 +1,87 @@
+# ============================================================================
+# Time tracking — daily time entries that feed pay runs
+# Tier 1.4: regular / overtime / doubletime capture with an approval workflow.
+# ============================================================================
+
+import enum
+
+from sqlalchemy import (
+    Column,
+    Integer,
+    String,
+    Date,
+    Numeric,
+    DateTime,
+    Text,
+    Enum,
+    Boolean,
+    ForeignKey,
+    func,
+)
+from sqlalchemy.orm import relationship
+
+from app.database import Base
+
+
+class TimeEntryStatus(str, enum.Enum):
+    DRAFT = "draft"
+    SUBMITTED = "submitted"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+
+
+class TimeEntry(Base):
+    __tablename__ = "time_entries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(
+        Integer, ForeignKey("employees.id"), nullable=False, index=True
+    )
+    date = Column(Date, nullable=False, index=True)
+
+    hours_regular = Column(Numeric(10, 2), default=0)
+    hours_overtime = Column(Numeric(10, 2), default=0)
+    hours_doubletime = Column(Numeric(10, 2), default=0)
+
+    # Optional job-costing link. Items double as the project list in this app.
+    project_id = Column(Integer, ForeignKey("items.id"), nullable=True)
+    # The live job-costing link (project_id above is a dead legacy column).
+    job_id = Column(Integer, ForeignKey("jobs.id"), nullable=True)
+    cost_code_id = Column(Integer, ForeignKey("cost_codes.id"), nullable=True)
+    # Set once the entry has been posted to its job as labor cost
+    job_cost_id = Column(Integer, ForeignKey("job_costs.id"), nullable=True)
+    notes = Column(Text, nullable=True)
+
+    # bsq: QuickBooks' timesheet. The service item the time is billed as,
+    # whether it is billable to its job's customer, and the invoice line that
+    # billed it (set when an invoice takes it; cleared when that line goes).
+    service_item_id = Column(Integer, ForeignKey("items.id"), nullable=True)
+    is_billable = Column(Boolean, nullable=False, default=False, server_default="0")
+    billed_invoice_line_id = Column(Integer, ForeignKey("invoice_lines.id"), nullable=True)
+
+    # Time that came from QuickBooks Desktop's Time by Name by Job detail
+    # report (#323): the importer's name (a pay run never sweeps imported
+    # history; a second upload posts nothing twice, by source_ref), the
+    # report's billing status (not_billable, unbilled, billed), its service
+    # item and the customer or job label as QuickBooks printed it, kept
+    # even when it is no job on the Jobs list. NULL on time entered here.
+    source = Column(String(40), nullable=True)
+    source_ref = Column(String(64), nullable=True, index=True)
+    billing = Column(String(20), nullable=True)
+    service = Column(String(200), nullable=True)
+    customer_job = Column(String(300), nullable=True)
+
+    status = Column(Enum(TimeEntryStatus), default=TimeEntryStatus.DRAFT)
+    approved_by = Column(String(200), nullable=True)
+    approved_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Set once the entry has been rolled into a processed pay run, so it is
+    # never double-paid.
+    pay_run_id = Column(Integer, ForeignKey("pay_runs.id"), nullable=True, index=True)
+
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    employee = relationship("Employee")
+    job = relationship("Job")
+    cost_code = relationship("CostCode")
+    service_item = relationship("Item", foreign_keys=[service_item_id])

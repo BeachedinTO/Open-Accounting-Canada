@@ -1,0 +1,44 @@
+name: "CodeQL"
+
+on:
+  push:
+    branches: [main, feat/v2.8]
+  pull_request:
+    branches: [main, server-edition, feat/v2.8]
+
+jobs:
+  analyze:
+    name: Analyze
+    runs-on: ubuntu-latest
+    # CodeQL's analyze step uploads to GitHub code scanning, which requires
+    # Advanced Security — NOT enabled on forks. Running it there fails every
+    # time ("Code scanning is not enabled for this repository"), which is the
+    # red X you see on the fork. Skip on forks; it still runs on the upstream
+    # repo where code scanning is configured.
+    if: ${{ !github.event.repository.fork }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Initialize CodeQL
+        uses: github/codeql-action/init@v3
+        with:
+          languages: ${{ matrix.language }}
+
+      - name: Autobuild
+        uses: github/codeql-action/autobuild@v3
+
+      - name: Perform CodeQL Analysis
+        uses: github/codeql-action/analyze@v3
+        with:
+          category: "/language:${{ matrix.language }}"

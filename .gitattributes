@@ -1,0 +1,14 @@
+# Normalize all text files to LF in-repo and on checkout (mixed CRLF/LF
+# crept in via cross-platform contributions).
+* text=auto eol=lf
+
+# Ensure shell scripts always have LF line endings (fixes Docker on all platforms)
+*.sh text eol=lf
+docker-entrypoint.sh text eol=lf
+
+# Preserve the byte shape of the real Bank of America export fixture.
+tests/fixtures/bofa_detail_real_shape.csv -text whitespace=cr-at-eol
+
+# QuickBooks Desktop report fixtures stay byte for byte as QuickBooks writes
+# them (CRLF, the Windows code page), as the real exports do.
+tests/fixtures/qb_desktop/*.csv -text

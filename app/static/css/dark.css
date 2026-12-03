@@ -1,0 +1,591 @@
+/* ============================================================================
+ * Slowbooks Pro 2026 — Dark Mode Skin
+ * Feature 12: Toggle between QB2003 Blue theme and dark mode
+ * Overrides CSS custom properties when [data-theme="dark"] is set on <html>
+ * ============================================================================ */
+
+[data-theme="dark"] {
+    /* the bright chart colours: every one clears 3:1 on the dark card */
+    --chart-green: #00c48f;
+    --chart-red: #ff6b6b;
+    --chart-orange: #ffa94d;
+    --chart-amber: #ff922b;
+    --chart-crimson: #ff4757;
+    --chart-blue: #5b7fff;
+    --chart-purple: #a855f7;
+    --chart-pink: #e879f9;
+    --chart-sky: #38bdf8;
+    --chart-yellow: #facc15;
+    /* Navy becomes a bright readable blue in dark mode — used for headings, card values */
+    --qb-navy:        #8ab4e0;
+    --qb-navy-dark:   #6a9cc8;
+    --qb-navy-mid:    #5b9bd5;
+    --qb-blue:        #4a7fb5;
+    --qb-blue-light:  #5b9bd5;
+    --qb-blue-accent: #6bb3e8;
+    --text-link:      #6bb3e8;   /* 7.15:1 on the dark panel */
+    --text-success:   #4ade80;   /* 9.32:1 — the light theme's #166534 is 2.28 here */
+    --text-danger:    #e46969;   /* = --qb-red: 5.05:1 on the panel */
+    --text-warning:   #e0a840;   /* 7.62:1 on the panel */
+    --aging-30:       #e0a840;   /* 7.62:1 on the card */
+    --aging-60:       #f97316;   /* 5.80 */
+    --qb-teal:        #7abfbf;
+    --sb-green:       #6cc46a;   /* a leaf green on the panel (2.23.1) */
+    --sb-green-dark:  #59a157;
+    --qb-gold:        #e0a840;
+    --focus-ring:     var(--qb-gold);   /* the keyboard's ring (NEW-43): 7.6:1 on the panel, 6.4:1 on the bar */
+    --focus-halo:     #14161c;          /* its halo, the page's own dark: 8.5:1 against it, white beside it or not */
+    /* red text (overdue counts and days, negative figures, errors) was
+       4.33:1 on the panel, 5.05 now; the void and overdue badges take the
+       same red, 4.86 on their ground */
+    --qb-red:         #e46969;
+    --qb-orange:      #e08050;
+
+    --invoice-bg:     #1e2028;
+    --estimate-bg:    #1a2520;
+    --form-bg:        #1a1c24;
+
+    --toolbar-bg:     #242830;
+    --toolbar-border: #3a3e48;
+    --content-bg:     #14161c;
+    --panel-bg:       #1e2028;
+    --panel-border:   #2e3240;
+    --input-border:   #3a4050;
+    --input-focus:    #5b9bd5;
+
+    --text-primary:   #e0e4ec;
+    --text-secondary: #a0a8b8;
+    /* #7a8498 was 4.32:1 on the panel and 3.93 on a page header; 5.06 and
+       4.60 now (macOS gate's contrast sweep, 2.18.0) */
+    --text-muted:     #8790a2;
+    --text-light:     #7f8899;   /* was #606878, 2.90:1 on a card; 4.55 */
+    --text-on-dark:   #c8d0dc;
+    --text-on-navy:   #e0e4ec;
+
+    --primary-light:  #1e2838;
+
+    --gray-50:        #14161c;   /* Used for "Total" / subtotal table rows */
+    --gray-100:       #181a22;
+    --gray-200:       #2e3240;
+    --gray-300:       #3a3e48;
+    --gray-400:       #8b94a6; /* was #606878 — failed AA on the dark ground */
+    --gray-500:       #8790a2;   /* = --text-muted */
+    --gray-600:       #a0a8b8;
+
+    --success:        #4caf7a;
+    --warning:        #e0a840;
+    --danger:         #e46969;   /* = --qb-red */
+}
+
+/* Body and main content */
+[data-theme="dark"] body {
+    background: var(--content-bg);
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] #content {
+    background: var(--content-bg);
+    color: var(--text-primary);
+}
+
+/* Topbar */
+[data-theme="dark"] #topbar {
+    background: linear-gradient(180deg, #2a2e38 0%, #1e2028 100%);
+    border-bottom-color: #3a3e48;
+    --focus-ring: var(--qb-gold);   /* the theme's own: 6.4:1 against the bar (style.css sets a light one) */
+}
+
+[data-theme="dark"] .topbar-brand { color: #e0e4ec; }
+[data-theme="dark"] .topbar-brand span { color: var(--qb-gold); }
+[data-theme="dark"] .tb-btn { color: var(--text-secondary); }
+[data-theme="dark"] .tb-btn:hover { background: rgba(255,255,255,0.08); border-color: #4a4e58; color: #e0e4ec; }
+/* Back (NEW-42): gold words on a dark gold-tinted ground (6.7:1) and a gold
+   border (6.4:1 against the bar's darker stop) while there is somewhere to
+   go; muted and borderless otherwise */
+[data-theme="dark"] .tb-back { color: var(--qb-gold); background: #2f2a1c; border-color: var(--qb-gold); }
+[data-theme="dark"] .tb-back:not(:disabled):hover { color: #f0c060; background: #3d3523; border-color: #f0c060; }
+[data-theme="dark"] .tb-back:not(:disabled):active { background: #4a4030; }
+[data-theme="dark"] .tb-back:disabled { color: var(--text-muted); background: transparent; border-color: transparent; }
+[data-theme="dark"] .topbar-clock { color: var(--text-secondary); }
+
+/* Sun icon (shown in dark mode — click to return to light) gets warm amber */
+[data-theme="dark"] #theme-toggle {
+    color: #ffc94a;
+    text-shadow: 0 0 8px rgba(255, 201, 74, 0.65);
+}
+[data-theme="dark"] #theme-toggle:hover {
+    color: #ffd970;
+    text-shadow: 0 0 12px rgba(255, 201, 74, 0.9);
+    background: rgba(255, 201, 74, 0.12);
+    border-color: rgba(255, 201, 74, 0.45);
+}
+
+/* Sidebar */
+[data-theme="dark"] #sidebar {
+    background: linear-gradient(180deg, #0d1520 0%, #080c14 100%);
+    --focus-halo: #080c14;   /* the keyboard's ring meets the sidebar's own dark: 9.1:1 */
+}
+
+[data-theme="dark"] .sidebar-header h1 { color: #e0e4ec; }
+[data-theme="dark"] .sidebar-edition { color: var(--qb-gold); }
+[data-theme="dark"] .nav-section { color: #7a8498; }
+[data-theme="dark"] .nav-link { color: #b0bcc8; }
+[data-theme="dark"] .nav-link:hover { color: #e0e4ec; background: rgba(255,255,255,0.05); }
+[data-theme="dark"] .nav-link.active { color: #ffffff; background: rgba(90,155,213,0.2); }
+/* #505868 measured 2.53:1 against the sidebar — the footer carries the
+   running version and the "tell us" link, so it has to be readable.
+   #868d9e is 4.75:1 and still clearly secondary. (macbase1 #41) */
+[data-theme="dark"] .sidebar-footer { color: #868d9e; }
+
+/* Status bar */
+[data-theme="dark"] #statusbar {
+    background: linear-gradient(180deg, #242830 0%, #1a1c24 100%);
+    border-top-color: #3a3e48;
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] .status-section { color: var(--text-secondary); }
+
+/* Page header */
+[data-theme="dark"] .page-header {
+    background: linear-gradient(180deg, #242830 0%, #1e2028 100%);
+    border-color: var(--panel-border);
+}
+
+[data-theme="dark"] .page-header h2 { color: #e0e4ec; }
+
+/* Tables */
+[data-theme="dark"] thead th {
+    background: linear-gradient(180deg, #2a2e38 0%, #222630 100%);
+    color: var(--text-secondary);
+    border-bottom-color: var(--panel-border);
+    border-right-color: #2e3240;
+}
+
+[data-theme="dark"] tbody td {
+    border-bottom-color: #252830;
+    border-right-color: #1e2028;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] tbody tr:nth-child(even) { background: #181a22; }
+[data-theme="dark"] tbody tr:hover { background: #222838; }
+/* the pay-run view's Employee column keeps its own ground (style.css) */
+[data-theme="dark"] .pay-run-table tbody tr:nth-child(even) td:first-child { background: #181a22; }
+[data-theme="dark"] .pay-run-table tbody tr:hover td:first-child { background: #222838; }
+
+/* Table group header rows (Chart of Accounts type headers) */
+[data-theme="dark"] tbody tr[style*="background:linear-gradient"] td {
+    color: #8ab4e0 !important;
+    background: linear-gradient(180deg, #1e2838 0%, #182030 100%) !important;
+}
+
+/* Table strong text */
+[data-theme="dark"] td strong { color: #e0e4ec; }
+/* A bold figure in a green, red or amber cell keeps the cell's colour: the
+   rule above colours the <strong> itself, so Analytics' aging totals and the
+   cash forecast's net column read plain in the dark theme; and amber had no
+   dark rule at all (2.23.1 gate, W-4 / NEW-102). */
+[data-theme="dark"] .amount.amber { color: var(--qb-orange); }
+[data-theme="dark"] .amount.green strong,
+[data-theme="dark"] .amount.red strong,
+[data-theme="dark"] .amount.amber strong { color: inherit; }
+
+/* Cards */
+[data-theme="dark"] .card {
+    background: var(--panel-bg);
+    border-color: var(--panel-border);
+    box-shadow: 1px 1px 4px rgba(0,0,0,0.3);
+}
+
+[data-theme="dark"] .card-header {
+    border-bottom-color: #2e3240;
+    color: var(--text-secondary);
+}
+
+[data-theme="dark"] .card-value {
+    color: #e0e4ec;
+}
+
+/* Dashboard sections */
+[data-theme="dark"] .dashboard-section h3 {
+    color: #b0c4dc;
+}
+
+/* Empty state */
+[data-theme="dark"] .empty-state { color: var(--text-secondary); }
+[data-theme="dark"] .empty-state p { color: var(--text-secondary); }
+
+/* Forms */
+[data-theme="dark"] .form-group label { color: var(--text-secondary); }
+
+[data-theme="dark"] .form-group input,
+[data-theme="dark"] .form-group select,
+[data-theme="dark"] .form-group textarea,
+[data-theme="dark"] :where(#page-content, #modal) :where(input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"], [type="color"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"]), select, textarea) {
+    background: #14161c;
+    color: var(--text-primary);
+    border-color: var(--input-border);
+    box-shadow: inset 1px 1px 2px rgba(0,0,0,0.3);
+}
+
+[data-theme="dark"] .form-group input:not([type="checkbox"]):not([type="radio"]):not([type="file"]):focus,
+[data-theme="dark"] .form-group select:focus,
+[data-theme="dark"] .form-group textarea:focus,
+[data-theme="dark"] :where(#page-content, #modal) :is(input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"], [type="color"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"]), select, textarea):focus {
+    background: #1a1e28;
+    border-color: var(--input-focus);
+}
+/* The browser draws a field's own parts for a light page unless the field
+   says it is dark: a date's calendar icon was black on the dark field,
+   1.15:1 (review), and a select's arrow and a number's steppers with it.
+   The fields are dark and say so (the browser's popup lists and calendar
+   follow); a checkbox, a radio and a file's button keep the look they had. */
+[data-theme="dark"] .form-group :is(input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea),
+[data-theme="dark"] :where(#page-content, #modal) :where(input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"], [type="color"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"]), select, textarea) {
+    color-scheme: dark;
+}
+/* a checkbox or a radio keeps the keyboard's ring and its halo over the
+   sunken shadow above (style.css) */
+[data-theme="dark"] input:is([type="checkbox"], [type="radio"], [type="file"]):focus-visible {
+    box-shadow: 0 0 0 8px var(--focus-halo);
+}
+
+[data-theme="dark"] .form-group select,
+[data-theme="dark"] :where(#page-content, #modal) :where(select) {
+    background: linear-gradient(180deg, #1a1c24 0%, #14161c 100%);
+}
+
+/* Modal */
+[data-theme="dark"] .modal {
+    background: var(--form-bg);
+    border-color: #3a4050;
+}
+
+[data-theme="dark"] .modal-header {
+    background: linear-gradient(180deg, #2a3648 0%, #1a2332 100%);
+}
+
+[data-theme="dark"] .modal-header h2 { color: #e0e4ec; }
+[data-theme="dark"] .modal-close { color: var(--text-secondary); }
+
+/* Buttons */
+[data-theme="dark"] .btn {
+    background: linear-gradient(180deg, #2a2e38 0%, #1e2028 100%);
+    color: var(--text-primary);
+    border-color: #3a4050;
+}
+
+[data-theme="dark"] .btn:hover {
+    background: linear-gradient(180deg, #323640 0%, #282c38 100%);
+    color: #ffffff;
+}
+
+[data-theme="dark"] .btn-primary {
+    background: linear-gradient(180deg, #2a5a8a 0%, #1e4470 100%);
+    color: #e0e4ec;
+    border-color: #3a6a9a;
+}
+
+[data-theme="dark"] .btn-primary:hover {
+    background: linear-gradient(180deg, #3a6a9a 0%, #2a5a8a 100%);
+}
+
+[data-theme="dark"] .btn-secondary {
+    background: linear-gradient(180deg, #2a2e38 0%, #1e2028 100%);
+    border-color: #3a4050;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .btn-danger {
+    background: linear-gradient(180deg, #8a2a2a 0%, #701e1e 100%);
+    color: #f0c0c0;
+    border-color: #9a3a3a;
+}
+
+/* Toolbar */
+[data-theme="dark"] .toolbar {
+    background: #242830;
+    border-color: #3a3e48;
+}
+
+[data-theme="dark"] .toolbar input,
+[data-theme="dark"] .toolbar select {
+    background: #14161c;
+    color: var(--text-primary);
+    border-color: var(--input-border);
+}
+
+/* Settings sections */
+[data-theme="dark"] .settings-section {
+    background: var(--panel-bg);
+    border-color: var(--panel-border);
+}
+
+[data-theme="dark"] .settings-section h3 {
+    color: #b0c4dc;
+}
+
+/* Search */
+[data-theme="dark"] .tb-search {
+    background: #14161c;
+    color: var(--text-primary);
+    border-color: var(--input-border);
+}
+
+[data-theme="dark"] .search-dropdown {
+    background: var(--panel-bg);
+    border-color: var(--panel-border);
+}
+
+[data-theme="dark"] .search-section { background: #14161c; color: var(--text-secondary); }
+[data-theme="dark"] .search-item { color: var(--text-primary); }
+[data-theme="dark"] .search-item:hover,
+[data-theme="dark"] .search-item:focus-visible { background: #222838; }
+/* its own ring, the dark theme's link blue: --qb-blue was 3.0:1 against
+   the border below a result, 3.5 against its own ground; this is 5.7 and
+   6.5 (review of NEW-43) */
+[data-theme="dark"] .search-item:focus-visible { outline-color: var(--text-link); }
+
+/* Scrollbar */
+[data-theme="dark"] ::-webkit-scrollbar-track { background: #14161c; }
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, #3a3e48 0%, #2a2e38 100%);
+    border-color: #4a4e58;
+}
+
+/* Splash */
+[data-theme="dark"] .splash-box {
+    background: linear-gradient(180deg, #0d1520 0%, #060a10 100%);
+}
+
+[data-theme="dark"] .splash-title { color: #e0e4ec; }
+[data-theme="dark"] .splash-subtitle { color: var(--qb-gold); }
+[data-theme="dark"] .splash-info { color: var(--text-secondary); }
+[data-theme="dark"] .splash-legal { color: var(--text-muted); }
+/* The licence block and the button that records it. 2.14.0 gave the terms a
+   light panel that only works in the light theme; in dark the text around it
+   goes light while the panel stays a pale grey (2.34:1), and --qb-navy-dark
+   becomes a light blue that vanishes on the gold button (1.13:1). On macOS
+   this splash is the licence record (macbase1, 2.15.0 gate). */
+[data-theme="dark"] .splash-terms {
+    background: #1e2632;
+    border-color: #3a4656;
+    color: #e0e4ec;
+}
+[data-theme="dark"] .splash-terms-title,
+[data-theme="dark"] .splash-terms strong { color: #ffffff; }
+[data-theme="dark"] .splash-terms a { color: #8ab4f8; }
+[data-theme="dark"] .splash-btn { color: #002244; }
+/* The What's New box beside it had the same light panel and was never given
+   a dark one: light text on pale grey, unreadable (macbase1 and the owner,
+   2.16.3 gate). The same panel as the licence block. */
+[data-theme="dark"] .splash-whatsnew {
+    background: #1e2632;
+    border-color: #3a4656;
+    color: #e0e4ec;
+}
+[data-theme="dark"] .splash-whatsnew-title { color: #ffffff; }
+
+/* Line items table */
+[data-theme="dark"] .line-items-table { border-color: var(--panel-border); }
+[data-theme="dark"] .line-items-table th {
+    background: linear-gradient(180deg, #2a2e38 0%, #222630 100%);
+    border-right-color: #2e3240;
+    color: var(--text-secondary);
+}
+[data-theme="dark"] .line-items-table td {
+    border-right-color: #252830;
+    border-bottom-color: #252830;
+}
+[data-theme="dark"] .line-items-table input,
+[data-theme="dark"] .line-items-table select {
+    background: #14161c;
+    color: var(--text-primary);
+    border-color: var(--input-border);
+}
+
+/* IIF sections */
+[data-theme="dark"] .iif-section { background: var(--panel-bg); border-color: var(--panel-border); }
+[data-theme="dark"] .iif-dropzone { background: #14161c; border-color: var(--input-border); color: var(--text-secondary); }
+/* The page's message boxes kept their light backgrounds under the dark
+   text colours — the warning read at 2.75:1, the file name at 1.96:1
+   (2.23.0 gate, W-5 / NEW-88). Same amber as .hint--locked; the red of
+   the audit ✗ on its own dark ground. Literal colours: the contrast pin
+   (tests/test_iif_boxes_dark_contrast.py) reads them. */
+[data-theme="dark"] .iif-errors { background: #2a1a1a; border-color: #5a2a2a; color: #ff8a8a; }
+[data-theme="dark"] .iif-warnings { background: #2a2410; border-color: #5a5020; color: #e8d9b0; }
+[data-theme="dark"] .iif-file-info { background: #1e2028; border-color: #5b9bd5; }
+[data-theme="dark"] .iif-file-info .filename { color: #e0e4ec; }
+[data-theme="dark"] .iif-file-info .filesize { color: #a0a8b8; }
+
+/* Form actions border */
+[data-theme="dark"] .form-actions { border-top-color: #2e3240; }
+[data-theme="dark"] .invoice-totals { border-top-color: var(--panel-border); }
+[data-theme="dark"] .total-row { color: var(--text-primary); }
+[data-theme="dark"] .total-row .label { color: var(--text-secondary); }
+[data-theme="dark"] .total-row .value { color: var(--text-primary); }
+[data-theme="dark"] .total-row.grand-total { border-top-color: var(--qb-blue); }
+[data-theme="dark"] .total-row.grand-total .value { color: var(--qb-blue-accent); }
+
+/* Badges - keep readable in dark mode */
+[data-theme="dark"] .badge-draft { background: #2a2e38; color: #a0a8b8; border-color: #3a4050; }
+[data-theme="dark"] .badge-sent { background: #1a3a5a; color: #6bb3e8; border-color: #2a5a8a; }
+[data-theme="dark"] .badge-paid { background: #1a3a2a; color: #4caf7a; border-color: #2a6a4a; }
+[data-theme="dark"] .badge-recorded { background: #1a3a2a; color: #4caf7a; border-color: #2a6a4a; }
+[data-theme="dark"] .badge-partial { background: #3a3010; color: #e0a840; border-color: #5a5020; }
+[data-theme="dark"] .badge-void { background: #3a1a1a; color: #e46969; border-color: #5a2a2a; }  /* #e05555: 4.17:1 */
+[data-theme="dark"] .badge-issued { background: #1a3a5a; color: #6bb3e8; border-color: #2a5a8a; }
+[data-theme="dark"] .badge-applied { background: #1a3a2a; color: #4caf7a; border-color: #2a6a4a; }
+[data-theme="dark"] .badge-overdue { background: #3a1a1a; color: #e46969; border-color: #5a2a2a; }
+[data-theme="dark"] .badge-approved { background: #1a3a2a; color: #4caf7a; border-color: #2a6a4a; }
+[data-theme="dark"] .badge-denied { background: #3a1a1a; color: #e46969; border-color: #5a2a2a; }
+[data-theme="dark"] .badge-cancelled { background: #2a2e38; color: #a0a8b8; border-color: #3a4050; }
+[data-theme="dark"] #audit-rows tr[data-found] td { background: #3a3010; }
+/* Check's mark and time (NEW-69 / NEW-70): tbody td sets the text colour, so
+   the cell's own class says it here; measured on the panel, the even row,
+   a hover and the Find highlight (#3a3010): green 7.5:1+, red 5.8:1+,
+   the time 5.5:1+ */
+[data-theme="dark"] tbody td.audit-status--ok { color: var(--text-success); }
+[data-theme="dark"] tbody td.audit-status--changed { color: #ff8a8a; }
+[data-theme="dark"] tbody td.audit-status .audit-checked-at { color: var(--text-secondary); }
+
+/* Amount columns */
+[data-theme="dark"] .amount { color: var(--text-primary); }
+/* A green or red amount keeps its colour: this rule loads after
+   .amount.green / .amount.red at the same specificity, so Analytics'
+   cash-flow and expense figures read as plain text in the dark theme
+   (2.23.1 gate, W-2 / NEW-101). */
+[data-theme="dark"] .amount.green { color: var(--sb-green); }
+[data-theme="dark"] .amount.red   { color: var(--qb-red); }
+
+/* Quick entry info box */
+[data-theme="dark"] .quick-entry-info {
+    background: #1e2838 !important;
+    border-color: #3a4a5a !important;
+    color: var(--text-secondary) !important;
+}
+
+/* Disclaimer boxes (payroll, etc.) */
+[data-theme="dark"] div[style*="background:#fef3c7"] {
+    background: #2a2518 !important;
+    border-color: #4a4020 !important;
+    color: #c0a060 !important;
+}
+
+/* Inline styles that use hardcoded colors — override common patterns */
+[data-theme="dark"] [style*="color:var(--qb-navy)"] { color: #8ab4e0 !important; }
+[data-theme="dark"] [style*="font-weight:700"] { color: var(--text-primary); }
+
+/* Phase 9: Analytics error box — dark variant */
+[data-theme="dark"] .analytics-error {
+    background: #2a1e1e;
+    border-color: #e05555;
+    color: #ff9f9f;
+}
+
+/* Phase 9: Totals row in aging tables */
+[data-theme="dark"] .totals-row td {
+    background: rgba(138, 180, 224, 0.08);
+    border-top-color: var(--panel-border);
+}
+
+/* Scan Receipt field picker: deep opaque fill, light text — the pastel
+   light-mode fills have no contrast on a dark ground. */
+[data-theme="dark"] .btn.ocr-pick,
+[data-theme="dark"] .btn.ocr-pick:hover,
+[data-theme="dark"] .btn.ocr-pick:active {
+    background: var(--pick-dark);
+    color: #f3f4f6;
+    border-color: var(--pick-stroke);
+}
+[data-theme="dark"] .btn.ocr-pick:hover { filter: brightness(1.15); }
+
+/* Control accounts (issue #122) — same treatment as badge-partial, which is
+   the amber the dark theme already uses for "attention, not a problem". */
+[data-theme="dark"] .badge-control { background: #3a3010; color: #e0a840; border-color: #5a5020; }
+[data-theme="dark"] .hint--locked {
+    background: #2a2410;
+    border-color: #5a5020;
+    border-left-color: #e0a840;
+    color: #e8d9b0;
+}
+[data-theme="dark"] .hint--locked em { color: #e0a840; }
+[data-theme="dark"] .form-group input[disabled],
+[data-theme="dark"] .form-group select[disabled],
+[data-theme="dark"] :where(#page-content, #modal) :where(input, select, textarea):disabled { background: #23262b; color: #8b9098; }
+
+/* Contrast, from the macOS gate's sweep (2.18.0) and the same sweep over
+   every page (tests/test_theme_contrast.py). */
+
+/* The skip link's --qb-blue is a light blue here: white on it was 4.20:1.
+   The primary button's blue, 7.17. */
+[data-theme="dark"] .skip-link { background: #2a5a8a; }
+/* and its ring is the theme's own gold, as the toolbar's (style.css sets
+   the light toolbar's deeper one on it) */
+[data-theme="dark"] .skip-link:focus { --focus-ring: var(--qb-gold); }
+
+/* "Click to browse" on the IIF drop zone: --qb-blue as text, 4.30:1 */
+[data-theme="dark"] .iif-dropzone-text strong { color: var(--qb-blue-light); }
+
+/* AI Insights title: #a855f7 was 4.11:1 on the card */
+[data-theme="dark"] .ai-insights-title { color: #ae62f8; }
+
+/* Toasts are white text on a colour, and this theme's green, red and blue
+   are light: white on them read 2.72, 3.75 and 4.20:1. They keep the light
+   theme's colours, 4.86, 5.14 and 6.00. */
+[data-theme="dark"] .toast-success { background: #257321; }   /* the leaf green, white on it 5.91 (2.23.1) */
+[data-theme="dark"] .toast-error   { background: #cc3333; }
+[data-theme="dark"] .toast-info    { background: #336699; }
+
+/* The tinted notes (style.css .note--*): a dark tint of each, under this
+   theme's text. As inline pale boxes they took the light text on a pale
+   ground, 1.14:1. */
+[data-theme="dark"] .card.note--ok,
+[data-theme="dark"] .note--ok      { background: #1a3a2a; border-left-color: #4caf7a; }
+[data-theme="dark"] .card.note--alert,
+[data-theme="dark"] .note--alert   { background: #3a1a1a; border-left-color: #e46969; }
+[data-theme="dark"] .card.note--caution,
+[data-theme="dark"] .note--caution { background: #2a2518; border-left-color: #e0a840; }
+[data-theme="dark"] .note--plain   { background: #242830; }
+
+/* Type-ahead pickers (combobox.js) */
+[data-theme="dark"] .cbx-input {
+    background-color: #14161c;
+    color: var(--text-primary);
+    border-color: var(--input-border);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M0 0h8L4 5z' fill='%23a0a8b8'/%3E%3C/svg%3E") !important;
+}
+[data-theme="dark"] .cbx-popup {
+    background: var(--panel-bg);
+    border-color: var(--panel-border);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+}
+[data-theme="dark"] .cbx-opt[aria-selected="true"] { background: #2b4a78; color: #ffffff; }
+[data-theme="dark"] .cbx-opt[aria-selected="true"] .cbx-in { color: #c8d0dc; }
+
+/* The P&L by Class / by Job grid (R1): the frozen Account column keeps its
+   own ground, as the pay-run view's does; the column gone to is a deeper
+   blue than the subtotal rows. */
+[data-theme="dark"] .pivot-grid tbody th { border-bottom-color: #252830; color: var(--text-primary); }
+[data-theme="dark"] .pivot-grid tbody tr:nth-child(even) th:first-child,
+[data-theme="dark"] .pivot-grid tbody tr:nth-child(even) td:first-child { background: #181a22; }
+[data-theme="dark"] .pivot-grid tbody tr:hover th:first-child,
+[data-theme="dark"] .pivot-grid tbody tr:hover td:first-child { background: #222838; }
+[data-theme="dark"] .pivot-grid tbody tr[style*="background"] th:first-child { background: inherit; }
+[data-theme="dark"] .pivot-grid .is-current,
+[data-theme="dark"] .pivot-grid tbody tr[style*="background"] td.is-current { background: #223550; }
+[data-theme="dark"] .pivot-grid thead th.is-current { box-shadow: inset 0 -3px 0 var(--text-link); }
+[data-theme="dark"] .grid-scroll:focus-visible { outline-color: var(--text-link); }
+[data-theme="dark"] .grid-filtered {
+    background: #2a2410;
+    border-color: #5a5020;
+    border-left-color: #e0a840;
+    color: #e8d9b0;
+}
+
+/* bsq: the cheque form's header */
+[data-theme="dark"] .cheque-box { background: #1d2a1e; border-color: #3d5a3f; }
+[data-theme="dark"] .cheque-words-row { color: #e3eee1; border-bottom-color: #8fa88c; }
+[data-theme="dark"] .cheque-dollars { color: #b8c9b5; }
+[data-theme="dark"] .cheque-address { background: #141c15; border-color: #3d5a3f; color: #e3eee1; }
