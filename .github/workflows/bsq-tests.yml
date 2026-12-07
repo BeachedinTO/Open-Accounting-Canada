@@ -19,4 +19,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt -r requirements-dev.txt
-      - run: pytest tests/test_bsq_payroll_tables.py tests/test_bsq_own_data_folder.py tests/test_desktop_mode.py
+      - run: pytest tests/test_bsq_cheque_arrows.py tests/test_bsq_payroll_tables.py tests/test_bsq_own_data_folder.py tests/test_desktop_mode.py
