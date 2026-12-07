@@ -1,0 +1,22 @@
+name: Open Accounting Canada (tests)
+
+# Payroll tables and the data folder, on every change. Made-up data only.
+on:
+  push:
+    branches: [Open-Accounting-Canada]
+  pull_request:
+    branches: [Open-Accounting-Canada]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: pytest tests/test_bsq_payroll_tables.py tests/test_bsq_own_data_folder.py tests/test_desktop_mode.py

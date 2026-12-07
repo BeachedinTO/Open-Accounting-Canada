@@ -31,7 +31,7 @@ again. Flags:
 
 The installed Windows build is this same file frozen by PyInstaller: the
 read-only app files live in the install dir, everything writable lives
-under %LOCALAPPDATA%\\SlowBooksPro, and the server child is this exe
+under %LOCALAPPDATA%\\OpenAccountingCanada, and the server child is this exe
 re-executed with the internal --_serve flag (no separate Python needed).
 """
 
@@ -64,10 +64,10 @@ def get_data_dir() -> Path:
         return Path(override)
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "SlowBooksPro" / "data"
+        return Path(base) / "OpenAccountingCanada" / "data"
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "SlowBooksPro" / "data"
-    return Path.home() / ".slowbookspro" / "data"
+        return Path.home() / "Library" / "Application Support" / "OpenAccountingCanada" / "data"
+    return Path.home() / ".openaccountingcanada" / "data"
 
 
 def _config_dir() -> Path:
@@ -103,6 +103,50 @@ def _purge_stale_webview_cache(storage_dir: Path, current_version: str) -> None:
         marker.write_text(current_version, encoding="utf-8")
     except OSError:
         pass  # purge again next launch; never block startup on this
+
+
+def _legacy_data_dir() -> Path:
+    """The folder shared with SlowBooks Pro, used by earlier builds."""
+    new = get_data_dir()
+    name = ".slowbookspro" if new.parent.name == ".openaccountingcanada" else "SlowBooksPro"
+    return new.parent.parent / name / "data"
+
+
+def copy_from_shared_folder() -> bool:
+    """First start with its own folder: COPY the books out of the folder
+    shared with SlowBooks Pro. Nothing there is changed or removed.
+
+    The .env goes too: it holds the keys that unlock stored SINs. The copy
+    is assembled beside the destination and renamed into place, so a copy
+    that fails part way is redone on the next start, not half used.
+    """
+    import shutil
+
+    if os.environ.get("SLOWBOOKS_DATA_DIR"):
+        return False
+    new, old = get_data_dir(), _legacy_data_dir()
+    if (new / "companies.json").exists() or (new / "companies").exists():
+        return False
+    if not (old / "companies").is_dir():
+        return False
+    staging = new.parent / "data.copying"
+    shutil.rmtree(staging, ignore_errors=True)
+    shutil.copytree(
+        old,
+        staging,
+        ignore=shutil.ignore_patterns(
+            "webview", "_to_delete", "*.log", "*.db-shm", "launcher-scratch.db*"
+        ),
+    )
+    old_env = old.parent / ".env"
+    if old_env.is_file():
+        shutil.copy2(old_env, new.parent / ".env")
+    if new.exists():
+        # only stray files such as a log: the checks above found no books
+        shutil.copytree(new, staging, dirs_exist_ok=True)
+        shutil.rmtree(new)
+    staging.rename(new)
+    return True
 
 
 ENV_EXAMPLE = ROOT / ".env.example"
@@ -2174,6 +2218,18 @@ def main() -> int:
     # A frozen console=False exe has no console at all — always behave as
     # --hidden there so output lands in launcher.log instead of vanishing.
     hidden = args.hidden or FROZEN
+
+    # Before anything creates the new folder or a fresh .env.
+    if FROZEN:
+        try:
+            copy_from_shared_folder()
+        except OSError as exc:
+            _show_error_box(
+                "Open Accounting Canada could not copy your books to its own "
+                "folder, so it did not start. Your original files are unchanged."
+                f"\n\nClose SlowBooks Pro and try again.\n\n{exc}"
+            )
+            return 1
 
     log_fh = None
     log_path = None

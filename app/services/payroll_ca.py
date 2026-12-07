@@ -10,7 +10,7 @@
 # published by CRA is refused rather than guessed.
 #
 # Sources: T4127 122nd edition (January 1, 2026) and 123rd edition (July 1,
-# 2026); CRA's EI premium rates and maximums page (2027 EI).
+# 2026); 124th edition (January 1, 2027).
 # Withholding is an employer obligation: check a pay or two against CRA's
 # Payroll Deductions Online Calculator (PDOC) whenever a table changes.
 # ============================================================================
@@ -50,11 +50,28 @@ YEARS = {
         "ei_rate": D("0.0163"), "ei_max_insurable": D(68900), "ei_max": D("1123.07"),
         "ei_employer_factor": D("1.4"),
     },
+    # T4127 124th edition, effective January 1, 2027.
+    (2027, 1): {
+        "source": "T4127 124th edition, effective January 1, 2027",
+        "fed": [(D(0), D("0.14"), D(0)), (D(60044), D("0.205"), D(3903)), (D(120088), D("0.26"), D(10508)),
+                (D(186157), D("0.29"), D(16092)), (D(265203), D("0.33"), D(26701))],
+        "fed_low": D("0.14"),
+        "bpaf": (D(16879), D(15214), D(186157), D(265203)),
+        "cea": D(1540),
+        "on": [(D(0), D("0.0505"), D(0)), (D(55023), D("0.0915"), D(2256)), (D(110049), D("0.1116"), D(4468)),
+               (D(150000), D("0.1216"), D(5968)), (D(220000), D("0.1316"), D(8168))],
+        "on_low": D("0.0505"),
+        "on_basic": D(13261),
+        "on_surtax": (D(5940), D("0.20"), D(7603), D("0.36")),
+        "on_s2": D(306), "on_y_per_dependant": D(566),
+        "cpp_base": D("0.0475"), "cpp_first_add": D("0.0100"),
+        "ympe": D(76700), "yampe": D(87400), "cpp_exemption": D(3500),
+        "cpp_max": D("4209.00"), "cpp_base_max": D("3477.00"),
+        "cpp2_rate": D("0.04"), "cpp2_max": D("428.00"),
+        "ei_rate": D("0.0164"), "ei_max_insurable": D(70800), "ei_max": D("1161.12"),
+        "ei_employer_factor": D("1.4"),
+    },
 }
-# 2027: CRA has published EI (1.64%, $70,800 insurable, $1,161.12 maximum);
-# CPP and tax tables arrive with the January 2027 T4127, which is expected to
-# lower the base CPP rate to 4.75%. Until it is added here, 2027 is refused.
-EI_2027 = {"ei_rate": D("0.0164"), "ei_max_insurable": D(70800), "ei_max": D("1161.12")}
 
 
 class TableMissing(Exception):

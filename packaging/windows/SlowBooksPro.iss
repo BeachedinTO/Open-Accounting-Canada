@@ -3,7 +3,7 @@
 ; Paths are relative to this .iss file (packaging/windows).
 ;
 ; All user data (.env, company databases, uploads, backups, logs) lives in
-; %LOCALAPPDATA%\SlowBooksPro — this installer never writes there, upgrades
+; %LOCALAPPDATA%\OpenAccountingCanada — this installer never writes there, upgrades
 ; replace only {app}, and the uninstaller leaves the data intact.
 
 #ifndef AppVersion
