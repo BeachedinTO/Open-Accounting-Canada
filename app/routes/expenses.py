@@ -4,6 +4,7 @@
 # One step, no bill to pay later; the Scan Receipt flow lands here.
 # ============================================================================
 
+import re
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -121,21 +122,81 @@ def list_expenses(db: Session = Depends(get_db)):
     return [_serialize(t, db, t.id in voided) for t in txns]
 
 
-@router.get("/sequence")
-def cheque_sequence(account_id: int, db: Session = Depends(get_db)):
-    """bsq: everything written from one bank account, oldest first, for the
-    previous / next arrows: cheques and paycheques together."""
+# bsq: previous / next through everything written from one bank account.
+_WRITTEN_HERE = (SOURCE_TYPE, "payroll", "bill_payment", "check", "sales_tax_payment", "hst_return")
+_IMPORTED = "qb_ledger_import"
+
+
+def _is_imported_cheque(description: str) -> bool:
+    """The history import leads with QuickBooks' own type: "Cheque 12 — ...",
+    "Paycheque — ...", "Bill Pmt -Cheque 13 — ..."."""
+    kind = (description or "").split(" — ")[0].split(":")[0]
+    return re.search(r"ch(eque|eck)\b", kind, re.IGNORECASE) is not None
+
+
+def _written(db: Session):
     txns = (
         db.query(Transaction)
-        .filter(Transaction.source_type.in_((SOURCE_TYPE, "payroll")))
+        .filter(Transaction.source_type.in_(_WRITTEN_HERE + (_IMPORTED,)))
         .order_by(Transaction.date, Transaction.id)
         .all()
     )
     return [
-        {"id": t.id, "kind": t.source_type, "run_id": t.source_id if t.source_type == "payroll" else None}
-        for t in txns
+        t for t in txns
+        if t.source_type != _IMPORTED or _is_imported_cheque(t.description)
+    ]
+
+
+def _item(t: Transaction) -> dict:
+    return {"id": t.id, "kind": t.source_type, "run_id": t.source_id if t.source_type == "payroll" else None}
+
+
+@router.get("/sequence")
+def cheque_sequence(account_id: int, db: Session = Depends(get_db)):
+    """Oldest first."""
+    return [
+        _item(t) for t in _written(db)
         if any(ln.account_id == account_id and ln.credit > 0 for ln in t.lines)
     ]
+
+
+@router.get("/sequence/latest")
+def latest_cheque(db: Session = Depends(get_db)):
+    """Where Browse Cheques starts: the newest one from a bank account."""
+    banks = {
+        a.id for a in db.query(Account).filter(Account.bank_kind.isnot(None)).all()
+        if str(getattr(a.account_type, "value", a.account_type)) == "asset"
+    }
+    for t in reversed(_written(db)):
+        for ln in t.lines:
+            if ln.account_id in banks and ln.credit > 0:
+                return {**_item(t), "account_id": ln.account_id}
+    raise HTTPException(status_code=404, detail="No cheques have been written or imported yet.")
+
+
+@router.get("/sequence/entry/{txn_id}")
+def cheque_entry(txn_id: int, account_id: int, db: Session = Depends(get_db)):
+    """A read-only look at a cheque that has no screen of its own here."""
+    t = db.get(Transaction, txn_id)
+    if t is None or t.source_type not in _WRITTEN_HERE + (_IMPORTED,) or t.source_type == "payroll":
+        raise HTTPException(status_code=404, detail="Cheque not found.")
+    names = {a.id: a.name for a in db.query(Account).all()}
+    void = t.source_id is not None and db.query(Transaction.id).filter(
+        Transaction.source_type == f"{t.source_type}_void", Transaction.source_id == t.source_id
+    ).first() is not None
+    return {
+        "date": t.date.isoformat(),
+        "description": t.description,
+        "reference": t.reference or "",
+        "imported": t.source_type == _IMPORTED,
+        "void": void,
+        "amount": float(sum(ln.credit - ln.debit for ln in t.lines if ln.account_id == account_id)),
+        "lines": [
+            {"account": names.get(ln.account_id, ""), "memo": ln.description or "",
+             "amount": float(ln.debit - ln.credit)}
+            for ln in t.lines if ln.account_id != account_id
+        ],
+    }
 
 
 @router.get("/{expense_id}", response_model=ExpenseResponse)

@@ -379,6 +379,7 @@ const ExpensesPage = {
             <div class="page-header">
                 <h2>Write Cheques &amp; Expenses</h2>
                 <span>
+                    <button class="btn btn-secondary" onclick="ChequeArrows.browse()">&#9664; Browse Cheques</button>
                     <button class="btn btn-secondary" title="Pay CPP, EI and income tax to the Receiver General (or WSIB) from the payroll liabilities" onclick="PayLiabilities.showForm()">Pay Payroll Liabilities</button>
                     <button class="btn btn-primary" ${App.shortcutAttrs('E', 'Write Cheque')} onclick="ExpensesPage.showForm()">+ Write Cheque</button>
                 </span>
@@ -733,8 +734,32 @@ const ChequeArrows = {
         body.prepend(bar);
     },
 
+    async browse() {
+        try {
+            const last = await API.get('/expenses/sequence/latest');
+            await ChequeArrows.open(last, last.account_id);
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
+    async openEntry(item, accountId) {
+        const x = await API.get(`/expenses/sequence/entry/${item.id}?account_id=${accountId}`);
+        openModal(`${x.description}${x.void ? ' (VOID)' : ''}`, `
+            <div style="font-size:13px; line-height:1.7;">
+                <strong>Date:</strong> ${formatDate(x.date)}<br>
+                <strong>Amount paid:</strong> ${formatCurrency(x.amount)}<br>
+                ${x.imported ? 'Imported from QuickBooks.' : `<strong>Reference:</strong> ${escapeHtml(x.reference)}`}
+            </div>
+            <div class="table-container"><table>
+                <thead><tr><th scope="col">Account</th><th scope="col">Memo</th><th scope="col" class="amount">Amount</th></tr></thead>
+                <tbody>${x.lines.map(l => `<tr><td>${escapeHtml(l.account)}</td><td>${escapeHtml(l.memo)}</td><td class="amount">${formatCurrency(l.amount)}</td></tr>`).join('')}</tbody>
+            </table></div>
+            <div class="form-actions"><button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button></div>`);
+        await ChequeArrows.add(item.id, accountId);
+    },
+
     async open(item, accountId) {
-        if (item.kind !== 'payroll') return ExpensesPage.showDetail(item.id);
+        if (item.kind === 'expense') return ExpensesPage.showDetail(item.id);
+        if (item.kind !== 'payroll') return ChequeArrows.openEntry(item, accountId);
         const run = await API.get(`/payroll/ca/runs/${item.run_id}`);
         const s = run.stubs.find(st => st.transaction_id === item.id);
         if (!s) throw new Error('That paycheque is no longer on its pay run.');
