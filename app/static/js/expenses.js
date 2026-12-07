@@ -662,6 +662,7 @@ const ExpensesPage = {
                 <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
             </div>`);
         ExpensesPage.loadAttachments(x.id);
+        await ChequeArrows.add(x.id, x.paid_from_account_id);
     },
 
     async loadAttachments(id) {
@@ -705,6 +706,55 @@ const ExpensesPage = {
             toast('Attachment deleted');
             ExpensesPage.loadAttachments(id);
         } catch (err) { toast(err.message, 'error'); }
+    },
+};
+
+// bsq: previous / next through the cheques and paycheques of one bank
+// account, as QuickBooks' arrows do.
+const ChequeArrows = {
+    async add(txnId, accountId) {
+        if (!accountId) return;
+        const list = await API.get(`/expenses/sequence?account_id=${accountId}`);
+        const at = list.findIndex(c => c.id === txnId);
+        const body = $('#modal-body');
+        if (at < 0 || !body) return;
+        const bar = document.createElement('div');
+        bar.className = 'btn-group';
+        bar.style.marginBottom = '8px';
+        for (const [label, item] of [['\u25C0 Previous', list[at - 1]], ['Next \u25B6', list[at + 1]]]) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.className = 'btn btn-sm btn-secondary';
+            b.textContent = label;
+            b.disabled = !item;
+            if (item) b.onclick = () => ChequeArrows.open(item, accountId).catch(err => toast(err.message, 'error'));
+            bar.appendChild(b);
+        }
+        body.prepend(bar);
+    },
+
+    async open(item, accountId) {
+        if (item.kind !== 'payroll') return ExpensesPage.showDetail(item.id);
+        const run = await API.get(`/payroll/ca/runs/${item.run_id}`);
+        const s = run.stubs.find(st => st.transaction_id === item.id);
+        if (!s) throw new Error('That paycheque is no longer on its pay run.');
+        const m = formatCurrency;
+        openModal(`Paycheque \u2014 ${s.employee}${run.status === 'void' ? ' (VOID)' : ''}`, `
+            <div style="font-size:13px; line-height:1.7;">
+                <strong>Date:</strong> ${formatDate(run.pay_date)}<br>
+                ${s.payment_ref ? `<strong>Cheque # / Ref:</strong> ${escapeHtml(s.payment_ref)}<br>` : ''}
+                <strong>Pay period:</strong> ${formatDate(run.period_start)} \u2013 ${formatDate(run.period_end)}<br>
+                <strong>Hours worked:</strong> ${s.hours.toFixed(2)}<br>
+                <strong>Earnings:</strong> ${m(s.gross)}<br>
+                <strong>Deductions (CPP, EI, tax):</strong> ${m(s.cpp + s.cpp2 + s.ei + s.income_tax)}<br>
+                <strong>Amount paid:</strong> ${m(s.net)}
+            </div>
+            <div class="form-actions">
+                <a class="btn btn-secondary" href="/api/payroll/ca/runs/${run.id}/stubs/${s.id}/pdf" target="_blank" rel="noopener">Stub</a>
+                <button type="button" class="btn btn-primary" onclick="PayrollCAPage.view(${run.id})">Open pay run</button>
+                <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
+            </div>`);
+        await ChequeArrows.add(item.id, accountId);
     },
 };
 

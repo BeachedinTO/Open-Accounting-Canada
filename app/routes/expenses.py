@@ -121,6 +121,23 @@ def list_expenses(db: Session = Depends(get_db)):
     return [_serialize(t, db, t.id in voided) for t in txns]
 
 
+@router.get("/sequence")
+def cheque_sequence(account_id: int, db: Session = Depends(get_db)):
+    """bsq: everything written from one bank account, oldest first, for the
+    previous / next arrows: cheques and paycheques together."""
+    txns = (
+        db.query(Transaction)
+        .filter(Transaction.source_type.in_((SOURCE_TYPE, "payroll")))
+        .order_by(Transaction.date, Transaction.id)
+        .all()
+    )
+    return [
+        {"id": t.id, "kind": t.source_type, "run_id": t.source_id if t.source_type == "payroll" else None}
+        for t in txns
+        if any(ln.account_id == account_id and ln.credit > 0 for ln in t.lines)
+    ]
+
+
 @router.get("/{expense_id}", response_model=ExpenseResponse)
 def get_expense(expense_id: int, db: Session = Depends(get_db)):
     txn = (

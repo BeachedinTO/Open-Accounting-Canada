@@ -194,7 +194,7 @@ def _stub_out(db, s: PayStub, run: PayRun) -> dict:
     e = db.get(Employee, s.employee_id)
     tax = D(s.federal_tax or 0) + D(s.state_tax or 0)
     out = {
-        "id": s.id, "employee_id": s.employee_id, "employee": f"{e.first_name} {e.last_name}" if e else "",
+        "id": s.id, "transaction_id": s.transaction_id, "employee_id": s.employee_id, "employee": f"{e.first_name} {e.last_name}" if e else "",
         # a processed stub: how it was paid; a draft: how the employee is paid
         "pay_method": s.payment_method or (e.pay_method if e else "cheque"),
         "pay_method_label": runs.PAY_METHODS.get(s.payment_method or (e.pay_method if e else "cheque"), "Cheque"),
