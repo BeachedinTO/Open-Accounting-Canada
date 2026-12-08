@@ -76,6 +76,7 @@ function sourceWord(type, kind, doc) {
         journal: 'Journal entry', manual_journal: 'Journal entry', manual: 'Journal entry',
         expense: 'Expense', deposit: 'Deposit', cc_charge: 'Card charge', transfer: 'Transfer',
         bank_entry: 'Bank entry', opening_balance: 'Opening balance', item_opening: 'Opening inventory', check: 'Cheque',
+        hst_return: 'HST return', qb_open_ar: 'Opening receivable',
         job_cost: () => `${T('Job')} cost`, job_cost_reversal: () => `${T('Job')} cost reversal`,
         job_deposit: () => `${T('Job')} deposit`, payroll: 'Pay run', pto: 'Time off accrual',
         in_kind_gift: 'In-kind gift', restriction_release: 'Release from restriction',
