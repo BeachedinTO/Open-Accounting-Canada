@@ -293,7 +293,7 @@ const PayLiabilities = {
                     <tbody id="liability-lines"><tr><td colspan="4">Loading...</td></tr></tbody>
                 </table></div>
                 <div id="liability-total" style="margin-top:8px; font-size:13px;"></div>
-                <p style="font-size:12px; color:var(--text-muted);">CPP, EI and Federal Income Tax (federal and Ontario together) go to the Receiver General, the monthly PD7A. WSIB is a separate cheque to WSIB. Leave an item at 0 to skip it.</p>
+                <p style="font-size:12px; color:var(--text-muted);">${Terms.text('CPP, EI and Federal Income Tax (federal and Ontario together) go to the Receiver General, the monthly PD7A. WSIB is a separate cheque to WSIB. Leave an item at 0 to skip it.')}</p>
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save Cheque</button>
@@ -362,7 +362,7 @@ const PayLiabilities = {
                 reference: f.reference.value || null, memo: f.memo.value || null,
                 period_start: f.period_start.value || null, period_end: f.period_end.value || null, lines,
             });
-            toast('Payroll liabilities paid');
+            toastPosted('Payroll liabilities paid');
             closeModal();
             App.navigate('#/expenses');
         } catch (err) { toast(err.message, 'error'); }
@@ -470,7 +470,7 @@ const ExpensesPage = {
                         <div class="form-group"><label>Pay to the order of *</label>
                             ${VendorQuickAdd.html(vendors, { id: 'expense-vendor', onchange: 'ExpensesPage.vendorSelected(this.value)' })}</div>
                         <div class="form-group"><label>$ Amount (with HST) *</label>
-                            <input name="amount" type="number" step="0.01" min="0.01" required title="Filled in from the lines and HST; type over it to enter the total from the cheque or receipt"></div>
+                            <input name="amount" class="money" type="number" step="0.01" min="0.01" required title="Filled in from the lines and HST; type over it to enter the total from the cheque or receipt"></div>
                         <div class="form-group full-width cheque-words-row"><span id="cheque-words" aria-live="polite"></span> <span class="cheque-dollars">Dollars</span></div>
                         <div class="form-group"><label>Address</label>
                             <div id="expense-vendor-address" aria-label="Payee address" class="cheque-address"></div></div>
@@ -636,7 +636,8 @@ const ExpensesPage = {
             if (!result) return;
             if (!id) PendingFiles.saved();
             if (!id) await ScanHelper.attachAfterSave('expense', result.id);
-            toast(id ? 'Cheque updated' : 'Expense recorded');
+            if (id) toastPosted('Cheque updated');
+            else toastPosted('Expense recorded');
             closeModal();
             App.navigate('#/expenses');
         } catch (err) { toast(err.message, 'error'); }

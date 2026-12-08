@@ -53,6 +53,7 @@ TRANSACTION_KEYED_VOIDS = frozenset(
         "bank_entry_void",
         "deposit_void",
         "cc_charge_void",
+        "hst_return_void",  # bsq: a recorded GST/HST return
         "transfer_void",
         "qbo_ledger_void",
         "qbo_journal_void",

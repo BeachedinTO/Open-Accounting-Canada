@@ -229,7 +229,7 @@ def test_each_line_grid_opts_into_the_shared_module(page, grid):
     src = (JS / page).read_text(encoding="utf-8")
     assert re.search(rf"LineOrder\.attach\('{grid}', \{{ add: .*changed: .*recalc", src)
     # the saved order is the row position
-    assert "line_order: i" in src
+    assert "line_order: i" in src or "line_order: nExp + i" in src  # bsq bills
 
 
 def test_the_module_moves_drags_and_inserts():

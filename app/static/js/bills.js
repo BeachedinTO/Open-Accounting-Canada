@@ -423,7 +423,7 @@ const BillsPage = {
                 <td><input class="bx-memo" value="${escapeHtml(l.description || '')}"></td>
                 <td><select class="bx-cj">${CustomerJob.options(l.job_id)}</select></td>
                 <td style="text-align:center;"><input type="checkbox" class="bx-bill" title="Billable to the customer"${l.is_billable ? ' checked' : ''}></td>
-                <td><button type="button" class="btn btn-sm btn-secondary" aria-label="Remove line" onclick="this.closest('tr').remove(); BillsPage.recalc()">×</button></td>
+                <td><button type="button" class="btn btn-sm btn-secondary" aria-label="Remove expense line" onclick="this.closest('tr').remove(); BillsPage.recalc()">×</button></td>
             </tr>`;
     },
     addExp(line = null) {

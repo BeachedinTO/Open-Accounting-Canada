@@ -267,6 +267,8 @@ _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     ("POST", "/api/stripe/webhook"),  # legacy alias for provider webhook
     # bsq: the US Schedule C and Pay Sales Tax screens became the HST page
     ("POST", "/api/reports/sales-tax/pay"),
+    ("GET", "/api/tax/return"),
+    ("GET", "/api/tax/return/csv"),
     ("GET", "/api/tax/schedule-c"),
     ("GET", "/api/tax/schedule-c/csv"),
     # Forgot your password (#719): the desktop launcher posts this for its

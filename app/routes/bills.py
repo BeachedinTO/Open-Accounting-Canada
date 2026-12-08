@@ -349,7 +349,7 @@ def _post_bill_lines(
             is_billable=line_data.is_billable,
             use_tax=getattr(line_data, "use_tax", None),
             is_taxable=getattr(line_data, "is_taxable", None) is not False,
-            line_order=line_data.line_order or i,
+            line_order=i,
         )
         db.add(bill_line)
 
