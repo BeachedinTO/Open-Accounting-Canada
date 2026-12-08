@@ -34,13 +34,8 @@ def test_system_info_reports_version(client):
 
 
 def test_system_info_desktop_flag(client, monkeypatch):
-<<<<<<< HEAD
     # bsq: Open Accounting Canada is a fork, so SlowBooks Pro's update check
     # (which offers SlowBooks Pro's own installer) is off unless turned on.
-=======
-    # A desktop install always hears about new versions: an install that
-    # never asks never learns of the next release.
->>>>>>> v2.32.3
     monkeypatch.setenv("SLOWBOOKS_DESKTOP", "1")
     assert client.get("/api/system").json()["desktop"] is True
     assert client.get("/api/system").json()["update_check_enabled"] is False

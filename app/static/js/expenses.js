@@ -448,7 +448,7 @@ const ExpensesPage = {
         await CustomerJob.load();
         // Expense and cost-of-goods accounts: materials are bought against
         // 5100 Materials Cost as often as against an expense (W-L18).
-        const expenseAccts = PurchaseAccounts.filter(accounts);
+        const expenseAccts = PurchaseAccounts.withBalanceSheet(accounts, ...((x && x.lines) || []).map(l => l.account_id));
         const paidFrom = ExpensesPage.paidFromAccounts(accounts, x && x.paid_from_account_id);
         const hstOn = await HstField.enabled();
         ExpensesPage._hstOn = hstOn;

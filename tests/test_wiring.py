@@ -265,18 +265,15 @@ def test_collector_finds_something():
 _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     ("POST", "/api/mercury/webhook"),  # signed balance events from Mercury
     ("POST", "/api/stripe/webhook"),  # legacy alias for provider webhook
-<<<<<<< HEAD
     # bsq: the US Schedule C and Pay Sales Tax screens became the HST page
     ("POST", "/api/reports/sales-tax/pay"),
     ("GET", "/api/tax/schedule-c"),
     ("GET", "/api/tax/schedule-c/csv"),
-=======
     # Forgot your password (#719): the desktop launcher posts this for its
     # own window with a secret the page never sees; the page only calls
     # window.pywebview.api.reset_admin_password.
     ("POST", "/api/auth/reset-at-computer"),
     ("GET", "/api/auth/reset-at-computer"),  # the names, asked the same way
->>>>>>> v2.32.3
     # A garnishment order is ended, never deleted; DELETE stays so an API
     # client is told why (405) and where to go (POST .../end).
     ("DELETE", "/api/deductions/garnishments/{order_id}"),

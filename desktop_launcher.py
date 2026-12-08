@@ -953,13 +953,8 @@ PICKER_HTML = """<!DOCTYPE html>
 </head>
 <body>
 <div class="wrap">
-<<<<<<< HEAD
   <h1>Open Accounting Canada</h1>
-  <div class="sub">Choose a company to open, or create a new one.</div>
-=======
-  <h1>SlowBooks Pro 2026</h1>
   <div class="sub">Choose a company to open, create a new one, or open a backup.</div>
->>>>>>> v2.32.3
   <div id="list"></div>
   <div class="newco">
     <input id="newname" placeholder="New company name (e.g. Acme Consulting)">
@@ -1667,14 +1662,14 @@ class DocumentViewerApi:
 
 
 # The window's title (W-206): the product's name on the picker, and
-# "<company> — SlowBooks Pro 2026" while a company is open, as the page's
+# "<company> — Open Accounting Canada" while a company is open, as the page's
 # own document.title reads (app.js showCompany). WebView2 and macOS's
 # WebKit window never take a page's title, so the page hands the company's
 # name over (set_window_title) and the picker puts the plain one back.
 # Nothing finds the window by its title: a second launch is caught by the
 # port (_server_already_running), the gate's tools find it by its process
 # (Windows) or owner name (macOS), and DevTools targets by the page's title.
-WINDOW_TITLE = "SlowBooks Pro 2026"
+WINDOW_TITLE = "Open Accounting Canada"
 
 
 def window_title_for(company: str = "") -> str:
@@ -1756,11 +1751,8 @@ class PickerApi:
         try:
             import webview
 
-<<<<<<< HEAD
-            webview.create_window(title or "Open Accounting Canada", html=html)
-=======
             webview.create_window(
-                title or "SlowBooks Pro 2026",
+                title or "Open Accounting Canada",
                 html=html,
                 zoomable=True,
                 text_select=True,
@@ -1788,13 +1780,13 @@ class PickerApi:
         ):
             return {
                 "success": False,
-                "error": "Only a print page of this SlowBooks Pro can be opened here",
+                "error": "Only a print page of this Open Accounting Canada can be opened here",
             }
         try:
             import webview
 
             webview.create_window(
-                title or "SlowBooks Pro 2026", url, zoomable=True, text_select=True
+                title or "Open Accounting Canada", url, zoomable=True, text_select=True
             )
         except Exception as exc:
             return {"success": False, "error": str(exc)}
@@ -1829,7 +1821,6 @@ class PickerApi:
             return {"success": False, "error": "That is not a PDF"}
         try:
             mac_print_pdf(data, str(title or ""))
->>>>>>> v2.32.3
         except Exception as exc:
             return {"success": False, "error": str(exc)}
         return {"success": True}
@@ -1900,17 +1891,13 @@ class PickerApi:
                 url, api = _write_viewer(dest, title).as_uri(), DocumentViewerApi(dest)
             except OSError:
                 url, api = dest.as_uri(), None
-<<<<<<< HEAD
-            webview.create_window(title or "Open Accounting Canada", url, js_api=api)
-=======
             webview.create_window(
-                title or "SlowBooks Pro 2026",
+                title or "Open Accounting Canada",
                 url,
                 js_api=api,
                 zoomable=True,
                 text_select=True,
             )
->>>>>>> v2.32.3
         except Exception as exc:
             return {"success": False, "error": str(exc)}
         result = {"success": True, "path": str(dest)}
@@ -2683,12 +2670,8 @@ def _show_error_box(message: str, mailto: str | None = None) -> None:
                     "-e",
                     "on run argv",
                     "-e",
-<<<<<<< HEAD
-                    'display alert "Open Accounting Canada" message (item 1 of argv) as critical',
-=======
-                    'display alert "SlowBooks Pro 2026" message (item 1 of argv) '
+                    'display alert "Open Accounting Canada" message (item 1 of argv) '
                     "as critical" + buttons,
->>>>>>> v2.32.3
                     "-e",
                     "end run",
                     "--",
@@ -2712,7 +2695,7 @@ def _show_error_box(message: str, mailto: str | None = None) -> None:
                 clicked = ctypes.windll.user32.MessageBoxW(
                     0,
                     message + "\n\nEmail support about this now?",
-                    "SlowBooks Pro 2026",
+                    "Open Accounting Canada",
                     MB_YESNO | MB_ICONERROR,
                 )
                 if clicked == IDYES:
@@ -3347,11 +3330,7 @@ def run_window(port: int, log_fh=None) -> int:
     geometry = restore_window_geometry(load_window_geometry(geometry_path), placement)
     api = PickerApi(port, log_fh)
     api._window = webview.create_window(
-<<<<<<< HEAD
-        "Open Accounting Canada",
-=======
         WINDOW_TITLE,
->>>>>>> v2.32.3
         html=PICKER_HTML,
         js_api=api,
         width=geometry["width"],
@@ -4167,7 +4146,7 @@ def mac_print_pdf(data: bytes, title: str) -> None:
             operation = document.printOperationForPrintInfo_scalingMode_autoRotate_(
                 info, Quartz.kPDFPrintPageScaleNone, True
             )
-            operation.setJobTitle_(title or "SlowBooks Pro 2026")
+            operation.setJobTitle_(title or "Open Accounting Canada")
             panel = operation.printPanel()
             panel.setOptions_(
                 panel.options()
@@ -4381,14 +4360,8 @@ def main() -> int:
         # --serve-lan is Server Edition; every other path is the native app.
         deployment = "Server Edition" if args.serve_lan else "native"
         _show_error_box(
-<<<<<<< HEAD
             "Open Accounting Canada hit an unexpected error and could not start.\n\n"
             f"Details were written to:\n{log_path}"
-=======
-            "SlowBooks Pro hit an unexpected error and could not start.\n\n"
-            f"Details were written to:\n{log_path}",
-            mailto=_support_mailto(log_path, deployment),
->>>>>>> v2.32.3
         )
         return 1
 

@@ -189,18 +189,13 @@ def test_purchase_account_pickers_offer_cost_of_goods_sold():
     assert (
         "PurchaseAccounts.filter(accounts, v.default_expense_account_id)" in vendor_form
     )
-<<<<<<< HEAD
-    expense_form = _method(_js("expenses.js"), "async showForm(id = null)")  # bsq: opens a saved cheque too
-    assert "PurchaseAccounts.filter(accounts)" in expense_form
-=======
     # #766: a bill, an expense or a card charge also offers the balance-sheet
     # accounts (a loan's principal, an escrow asset); the vendor default and
     # the purchase order keep the cost accounts
     assert "withBalanceSheet(accounts, ...keepIds)" in pick
     assert "isBalanceSheet(a)" in pick
-    expense_form = _method(_js("expenses.js"), "async showForm()")
-    assert "PurchaseAccounts.withBalanceSheet(accounts)" in expense_form
->>>>>>> v2.32.3
+    expense_form = _method(_js("expenses.js"), "async showForm(id = null)")
+    assert "PurchaseAccounts.withBalanceSheet(" in expense_form
     card_form = _method(_js("cc_charges.js"), "async showForm()")
     assert "account_type=expense" not in card_form
     # #745: a saved charge's account is kept in the picker (the keep ids)

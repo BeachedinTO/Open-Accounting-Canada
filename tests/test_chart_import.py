@@ -511,14 +511,9 @@ def test_the_control_registry_is_seventeen_accounts():
     Job Costs (#897)."""
     from app.services.control_accounts import CONTROL_ACCOUNTS
 
-<<<<<<< HEAD
-    # bsq: 16 with 1350 HST Recoverable (ITCs) added.
-    assert len(CONTROL_ACCOUNTS) == 16
-=======
-    assert len(CONTROL_ACCOUNTS) == 17
+    assert len(CONTROL_ACCOUNTS) == 18  # bsq: and 1350 HST Recoverable
     assert "2010" in CONTROL_ACCOUNTS
     assert "3900" in CONTROL_ACCOUNTS
->>>>>>> v2.32.3
     assert "3200" in CONTROL_ACCOUNTS
 
 

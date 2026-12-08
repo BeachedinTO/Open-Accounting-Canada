@@ -68,19 +68,10 @@ PrivilegesRequiredOverrideCurrentUserRecommended=Install for &me only (no admini
 Type: filesandordirs; Name: "{app}\_internal"
 
 [Files]
-<<<<<<< HEAD
-; bsq: every Canadian build keeps the upstream version number (2.23.5), and
-; without ignoreversion Inno Setup keeps an installed SlowBooksPro.exe of the
-; same version, so an update replaced the screens but not the program:
-; a new screen talking to the old server ("customer_id is not a field").
-; Always replace the bundle.
-Source: "dist\SlowBooksPro\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
-=======
 ; ignoreversion: every build is stamped x.y.z.0 (version_info.py), so a
 ; same-version reinstall kept the old SlowBooksPro.exe ("Same version.
 ; Skipping.") while replacing everything else (#643).
 Source: "dist\SlowBooksPro\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
->>>>>>> v2.32.3
 ; The license the wizard showed, kept beside the program.
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"
 ; Microsoft's Evergreen WebView2 bootstrapper (~2 MB), downloaded by CI.
@@ -99,11 +90,6 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription
 
 [Run]
 Filename: "{tmp}\MicrosoftEdgeWebView2Setup.exe"; Parameters: "/silent /install"; \
-<<<<<<< HEAD
-  StatusMsg: "Installing the Microsoft WebView2 runtime (app window component)..."; \
-  Check: not IsWebView2Installed; Flags: waituntilterminated
-Filename: "{app}\SlowBooksPro.exe"; Description: "Launch Open Accounting Canada"; Flags: nowait postinstall skipifsilent
-=======
   StatusMsg: "Installing or updating the Microsoft WebView2 runtime (app window component)..."; \
   Check: not IsWebView2Current; AfterInstall: ReportWebView2; Flags: waituntilterminated
 ; A Server Edition host (the SlowBooksProServer task exists) gets its server
@@ -115,9 +101,8 @@ Filename: "{app}\SlowBooksPro.exe"; Description: "Launch Open Accounting Canada"
 Filename: "{sys}\schtasks.exe"; Parameters: "/Run /TN SlowBooksProServer"; \
   StatusMsg: "Starting the Server Edition task..."; \
   Check: IsAdminInstallMode and ServerTaskExists; Flags: runhidden waituntilterminated
-Filename: "{app}\SlowBooksPro.exe"; Description: "Launch SlowBooks Pro 2026"; Flags: nowait postinstall skipifsilent; \
+Filename: "{app}\SlowBooksPro.exe"; Description: "Launch Open Accounting Canada"; Flags: nowait postinstall skipifsilent; \
   Check: not ServerTaskExists
->>>>>>> v2.32.3
 
 [Code]
 // The WebView2 runtime the app's window needs: MIN_WEBVIEW2 in

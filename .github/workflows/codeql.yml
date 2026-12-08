@@ -4,13 +4,9 @@ on:
   push:
     branches: [main, release-candidate, feat/v2.8]
   pull_request:
-<<<<<<< HEAD
-    branches: [main, server-edition, feat/v2.8]
-=======
     branches: [main, release-candidate, server-edition, feat/v2.8]
   schedule:
     - cron: "0 6 * * 1"  # Weekly on Monday at 6am UTC
->>>>>>> v2.32.3
 
 jobs:
   analyze:
