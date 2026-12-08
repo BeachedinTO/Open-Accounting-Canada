@@ -813,3 +813,31 @@ def books_fixture(client, seed_accounts, db_session):
     ensure_seeded(db_session)
     db_session.commit()
     return seed_books(client, seed_accounts)
+
+
+# ---- bsq: SlowBooks Pro's own tests run on SlowBooks Pro's defaults ----
+# Open Accounting Canada starts a company at 13% HST, CAD and recoverable
+# purchase tax. SlowBooks Pro's tests are written for 0% and USD, so they get
+# those; the Canadian tests (test_bsq_* and the files bsq changed) keep ours.
+_BSQ_CHANGED_TESTS = set(
+    """backups_per_company batch_payment_currency bill_edit bill_edit_browser
+    bill_payment_print_check browser_keyboard browser_report_links
+    browser_report_views cash_flow_indirect chart_import credit_memo_documents
+    desktop_mode dialog_contrast document_currency field_names iif_bill_tax
+    invoice_apply_credit multi_currency purchase_forms purchase_postings
+    receivables_reports sales_tax_payment statement_home_currency system_routes
+    tax_rate_four_places toolbar_navigation vendor_1099_type vendor_credits
+    vendor_page w9_on_file windows_version_info wiring""".split()
+)
+
+
+@pytest.fixture(autouse=True)
+def _upstream_defaults(request, monkeypatch):
+    name = request.module.__name__.rsplit(".", 1)[-1].removeprefix("test_")
+    if name.startswith("bsq_") or name in _BSQ_CHANGED_TESTS:
+        return
+    from app.models.settings import DEFAULT_SETTINGS
+
+    monkeypatch.setitem(DEFAULT_SETTINGS, "default_tax_rate", "0.0")
+    monkeypatch.setitem(DEFAULT_SETTINGS, "purchase_tax_recoverable", "false")
+    monkeypatch.setitem(DEFAULT_SETTINGS, "home_currency", "USD")

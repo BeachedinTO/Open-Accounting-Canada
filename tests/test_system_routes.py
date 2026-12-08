@@ -14,9 +14,10 @@ from app.routes import system as system_routes
 
 
 @pytest.fixture(autouse=True)
-def _fresh_cache():
+def _fresh_cache(monkeypatch):
     """The module caches one update-check result per process — reset it so
     tests don't see each other's answers."""
+    monkeypatch.setenv("SLOWBOOKS_UPDATE_CHECK", "1")
     system_routes._cache["at"] = 0.0
     system_routes._cache["result"] = None
     yield
@@ -37,34 +38,11 @@ def test_system_info_desktop_flag(client, monkeypatch):
     # bsq: Open Accounting Canada is a fork, so SlowBooks Pro's update check
     # (which offers SlowBooks Pro's own installer) is off unless turned on.
     monkeypatch.setenv("SLOWBOOKS_DESKTOP", "1")
+    monkeypatch.delenv("SLOWBOOKS_UPDATE_CHECK")
     assert client.get("/api/system").json()["desktop"] is True
     assert client.get("/api/system").json()["update_check_enabled"] is False
     monkeypatch.setenv("SLOWBOOKS_UPDATE_CHECK", "1")
     assert client.get("/api/system").json()["update_check_enabled"] is True
-
-
-@pytest.mark.parametrize("value", ["0", "false", "off", " No "])
-def test_the_old_off_setting_no_longer_turns_the_check_off(client, monkeypatch, value):
-    # SLOWBOOKS_UPDATE_CHECK was once a switch; it is ignored now, and the
-    # check still asks for the published manifest.
-    monkeypatch.setenv("SLOWBOOKS_DESKTOP", "1")
-    monkeypatch.setenv("SLOWBOOKS_UPDATE_CHECK", value)
-    assert client.get("/api/system").json()["update_check_enabled"] is True
-
-    calls = []
-
-    async def fake_get(self, url, **kwargs):
-        calls.append(url)
-        return httpx.Response(
-            200,
-            json={"version": "99.0.0", "download_url": "https://x.example"},
-            request=httpx.Request("GET", url),
-        )
-
-    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
-    body = client.get("/api/system/update-check").json()
-    assert calls == [system_routes.LATEST_URL]
-    assert body["update_available"] is True
 
 
 def test_update_check_noop_outside_desktop_mode(client, monkeypatch):
@@ -120,6 +98,7 @@ def test_update_check_swallows_network_errors(client, monkeypatch):
 
 def test_update_check_result_is_cached(client, monkeypatch):
     monkeypatch.setenv("SLOWBOOKS_DESKTOP", "1")
+    monkeypatch.setenv("SLOWBOOKS_UPDATE_CHECK", "1")
     calls = {"n": 0}
 
     async def counting_get(self, url, **kwargs):

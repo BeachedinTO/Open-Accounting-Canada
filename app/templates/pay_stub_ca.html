@@ -4,7 +4,8 @@
 <title>Pay stub</title>
 <style>
   /* bsq: laid out like the QuickBooks Desktop (Canada) employee pay stub */
-  @page { size: letter; margin: 0.6in; }
+{% include '_print_text.html' %}
+  @page { size: {{ 'A4' if paper_size == 'a4' else 'letter' }}; margin: 0.6in; }
   body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 9.5pt; color: #111; }
   .addr { display: flex; justify-content: space-between; margin-bottom: 22px; }
   .addr div { line-height: 1.35; }

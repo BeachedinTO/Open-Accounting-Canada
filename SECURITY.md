@@ -81,7 +81,7 @@ release that fixed them. Thank you to the reporters.
 
 ## Known considerations
 
-- Slowbooks is designed to run on a **local network or single machine** — session auth provides single-user protection but is not a substitute for network-level security on the public internet. Run behind a TLS-terminating reverse proxy for external access
+- SlowBooks is designed to run on a **local network or single machine** — session auth provides single-user protection but is not a substitute for network-level security on the public internet. Run behind a TLS-terminating reverse proxy for external access
 - OAuth tokens (Stripe, QBO) are stored in the database — secure your database access accordingly
 - SMTP passwords are stored in the settings table — same as above
 - The session secret is auto-generated to `.slowbooks-session.key` on first run — do not commit this file

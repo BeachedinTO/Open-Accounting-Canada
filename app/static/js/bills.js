@@ -986,7 +986,7 @@ const BillsPage = {
         // silently — W-M1).
         if (!ZeroTotal.ask('Bill', BillsPage.recalc())) return;
         if (BillsPage.recalc() <= 0) {
-            toast('Enter what the vendor charged: an amount on an expense line, or a quantity and rate on an item.', 'error');
+            toast('Enter what the vendor charged: an amount on an expense line, or an amount, or a quantity and rate, on an item.', 'error');
             return;
         }
         if (missing) {

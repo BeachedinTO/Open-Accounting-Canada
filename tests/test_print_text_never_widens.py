@@ -893,7 +893,41 @@ def reports(client, acc, db, w):
     ]
 
 
+def canadian_pay_stub(client, acc, db, w):
+    # bsq: the Ontario pay stub
+    e = send(
+        client,
+        "post",
+        "/api/payroll/ca/employees",
+        {
+            "first_name": w("firstname"),
+            "last_name": w("lastname"),
+            "sin": "046454286",  # the made-up sample number
+            "birth_date": "1990-01-01",
+            "hire_date": "2025-01-06",
+            "address1": w("addrone"),
+            "address2": w("addrtwo"),
+            "city": w("city"),
+            "postal_code": w("postal"),
+            "pay_rate": 20,
+        },
+    )
+    run = send(
+        client,
+        "post",
+        "/api/payroll/ca/runs",
+        {
+            "period_start": "2027-01-04",
+            "period_end": "2027-01-17",
+            "pay_date": "2027-01-22",
+            "lines": [{"employee_id": e["id"], "hours": 80}],
+        },
+    )
+    return [f"/api/payroll/ca/runs/{run['id']}/stubs/{run['stubs'][0]['id']}/pdf"]
+
+
 MAKERS = {
+    "canadian pay stub": canadian_pay_stub,
     "invoice": invoice,
     "sales receipt": sales_receipt,
     "estimate": estimate,

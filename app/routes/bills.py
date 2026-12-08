@@ -125,7 +125,7 @@ def _bill_html(db: Session, bill_id: int) -> tuple[Bill, str]:
     bill = db.query(Bill).filter(Bill.id == bill_id).first()
     if not bill:
         raise HTTPException(status_code=404, detail="Bill not found")
-    # bsq: each line's Customer:Job, as QuickBooks prints it (the job
+    # bsq: each line's Customer:Job, printed under its description (the job
     # named after its customer is just the customer)
     from app.models.jobs import Job
 
@@ -137,8 +137,6 @@ def _bill_html(db: Session, bill_id: int) -> tuple[Bill, str]:
             line_jobs[ln.id] = (
                 cust if (job.name or "").lower() == cust.lower() else f"{cust}:{job.name}".strip(":")
             )
-    expense_lines = [ln for ln in bill.lines if not ln.item_id and ln.quantity == 1]
-    item_lines = [ln for ln in bill.lines if ln not in expense_lines]
     from app.services.payment_terms import (
         document_discount_line,
         document_discount_taken,
@@ -149,8 +147,6 @@ def _bill_html(db: Session, bill_id: int) -> tuple[Bill, str]:
         get_all_settings(db),
         bill=bill,
         line_jobs=line_jobs,
-        expense_lines=expense_lines,
-        item_lines=item_lines,
         discount_line=document_discount_line(bill),
         # the discount already taken, shown in place of the offer (#664)
         discount_taken=document_discount_taken(db, bill),

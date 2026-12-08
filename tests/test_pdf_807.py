@@ -324,6 +324,7 @@ TEMPLATES_ONLY = [
     "pay_application_pdf.html",
     "lien_waiver_pdf.html",
     "paystub_pdf.html",
+    "pay_stub_ca.html",
     "giving_statement_pdf.html",
     "collection_letter.html",
     "acknowledgment_letter.html",
