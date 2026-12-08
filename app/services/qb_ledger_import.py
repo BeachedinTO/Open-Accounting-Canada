@@ -67,17 +67,10 @@ from app.services.safe_errors import DataProblem
 from app.services.settings_service import use_account_numbers
 
 SOURCE_TYPE = "qb_ledger_import"
-<<<<<<< HEAD
-# bsq: the columns every layout has. The money is Debit and Credit, or (as
-# QuickBooks Desktop Canada prints the report by default) one Amount
-# column, a debit positive and a credit negative.
-LEDGER_COLUMNS = ("Type", "Date", "Num", "Name", "Memo", "Split")
-# bsq: QuickBooks Canada writes dates 2025-01-31
-_DATE_FORMATS = ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d")
-=======
 # QuickBooks' Type for a journal entry on this report
 GENERAL_JOURNAL_TYPES = frozenset({"General Journal", "Journal", "Journal Entry"})
-LEDGER_COLUMNS = ("Type", "Date", "Num", "Name", "Memo", "Split", "Debit", "Credit")
+# bsq: the money is Debit and Credit, or one Amount column
+LEDGER_COLUMNS = ("Type", "Date", "Num", "Name", "Memo", "Split")
 _DATE_FORMATS = ("%m/%d/%Y", "%m/%d/%y", "%Y-%m-%d")  # ISO: an .xlsx upload
 # SlowBooks is US-only, and a date is read as QuickBooks Desktop writes one
 # in the United States, month/day/year (#663): a file with any other date is
@@ -108,7 +101,6 @@ _LOOK_AT_THE_ROWS = (
     "amounts as it saves a file), or export the report from QuickBooks "
     "again, and import that."
 )
->>>>>>> v2.32.3
 _HOW = (
     "Export it from QuickBooks Desktop as Reports > Accountant & Taxes > "
     "Transaction Detail by Account, one year of dates per file (Excel > Create "
@@ -127,7 +119,6 @@ def is_ledger_header(cols: dict | None) -> bool:
     )
 
 
-<<<<<<< HEAD
 def _debit_credit(cell, row) -> tuple[Decimal, Decimal]:
     """A row's debit and credit, from Debit/Credit or from Amount."""
     debit, credit = _money(cell(row, "Debit")), _money(cell(row, "Credit"))
@@ -135,7 +126,6 @@ def _debit_credit(cell, row) -> tuple[Decimal, Decimal]:
         return debit, credit
     amount = _money(cell(row, "Amount"))
     return (amount, Decimal("0")) if amount > 0 else (Decimal("0"), -amount)
-=======
 def has_account_sections(rows: list[list[str]], header_at: int, cols: dict) -> bool:
     """Recognize ledger grouping even when an added Account column masks it.
 
@@ -176,7 +166,6 @@ def has_account_sections(rows: list[list[str]], header_at: int, cols: dict) -> b
         ):
             return True
     return False
->>>>>>> v2.32.3
 
 
 def _money(raw: str) -> Decimal:
@@ -298,10 +287,7 @@ def parse_ledger(rows: list[list[str]], header_at: int, cols: dict):
                 # the report's grand total, read against every line below
                 grand_seen = True
                 try:
-                    grand_total = (
-                        _money(cell(row, "Debit")),
-                        _money(cell(row, "Credit")),
-                    )
+                    grand_total = _debit_credit(cell, row)
                 except Exception:
                     notes.append(f"Row {n}: the report's TOTAL could not be read")
                 continue
@@ -317,28 +303,18 @@ def parse_ledger(rows: list[list[str]], header_at: int, cols: dict):
                     path = ":".join(name for _, name, _ in stack)
                     got_d, got_c = stack[-1][2]
                     try:
-<<<<<<< HEAD
-                        if "Debit" in cols:
-                            totals.append(
-                                (
-                                    path,
-                                    _money(cell(row, "Debit")),
-                                    _money(cell(row, "Credit")),
-                                )
-                            )
-                        else:
-                            # one Amount: the section's net, checked as such
-                            totals.append((path, _money(cell(row, "Amount")), None))
-=======
-                        debit = _money(cell(row, "Debit"))
-                        credit = _money(cell(row, "Credit"))
->>>>>>> v2.32.3
+                        debit, credit = _debit_credit(cell, row)
                     except Exception:
                         notes.append(
                             f"Row {n}: the total for {text[6:]} could not be read"
                         )
                     else:
-                        if (got_d, got_c) != (debit, credit):
+                        # bsq: one Amount column: the section's net
+                        if "Debit" not in cols:
+                            same = got_d - got_c == debit - credit
+                        else:
+                            same = (got_d, got_c) == (debit, credit)
+                        if not same:
                             cut["sections"].append(
                                 {
                                     "path": path,
@@ -373,12 +349,7 @@ def parse_ledger(rows: list[list[str]], header_at: int, cols: dict):
             unreadable.append(f"Row {n}: the date ({raw!r}) is not month/day/year")
             continue
         try:
-<<<<<<< HEAD
             debit, credit = _debit_credit(cell, row)
-            day = _date(cell(row, "Date"))
-=======
-            debit, credit = _money(cell(row, "Debit")), _money(cell(row, "Credit"))
->>>>>>> v2.32.3
         except Exception:
             look = True
             unreadable.append(
@@ -410,33 +381,6 @@ def parse_ledger(rows: list[list[str]], header_at: int, cols: dict):
                 "trans": cell(row, "Trans #"),
             }
         )
-<<<<<<< HEAD
-    # QuickBooks' own totals: a section's lines (and its sub-accounts') add
-    # up to the total it printed, or the file is not what it says
-    for path, debit, credit in totals:
-        mine = [
-            ln
-            for ln in lines
-            if ln["path"] == path or ln["path"].startswith(path + ":")
-        ]
-        got_d = sum((ln["debit"] for ln in mine), Decimal("0"))
-        got_c = sum((ln["credit"] for ln in mine), Decimal("0"))
-        if credit is None:
-            if got_d - got_c != debit:
-                errors.append(
-                    f"The lines under {path} come to {got_d - got_c:,.2f}, and "
-                    f"QuickBooks' total says {debit:,.2f}: the file looks cut short "
-                    "or edited. Export it again."
-                )
-            continue
-        if (got_d, got_c) != (debit, credit):
-            errors.append(
-                f"The lines under {path} come to {got_d:,.2f} debit and "
-                f"{got_c:,.2f} credit, and QuickBooks' total says {debit:,.2f} and "
-                f"{credit:,.2f}: the file looks cut short or edited. Export it again."
-            )
-    return lines, errors, notes
-=======
     if unreadable:
         words = _unreadable_words(len(unreadable), day_first, look)
         return [], [words] + unreadable, notes, {}
@@ -449,7 +393,11 @@ def parse_ledger(rows: list[list[str]], header_at: int, cols: dict):
         cut["ends_in"] = ":".join(name for _, name, _ in stack)
     elif lines and not grand_seen:
         cut["no_total"] = last_closed
-    if grand_total is not None and tuple(every) != grand_total:
+    if grand_total is not None and (
+        every[0] - every[1] != grand_total[0] - grand_total[1]
+        if "Debit" not in cols
+        else tuple(every) != grand_total
+    ):
         # every section adds up, and the report's own total says more: a
         # section was taken out whole, or the file edited
         cut["grand"] = {
@@ -465,7 +413,6 @@ def parse_ledger(rows: list[list[str]], header_at: int, cols: dict):
 
 def _off(group) -> Decimal:
     return sum((ln["debit"] - ln["credit"] for ln in group), Decimal("0"))
->>>>>>> v2.32.3
 
 
 def group_journals(lines: list[dict]) -> tuple[list[list[dict]], list[str]]:
@@ -475,32 +422,6 @@ def group_journals(lines: list[dict]) -> tuple[list[list[dict]], list[str]]:
     and not the other: two halves of the same type and day that balance
     each other are one entry. A transaction that still does not balance is
     named."""
-<<<<<<< HEAD
-    def off(group):
-        return sum((ln["debit"] - ln["credit"] for ln in group), Decimal("0"))
-
-    # bsq: with QuickBooks' Trans # column every line names its transaction,
-    # so a transaction is exactly its lines
-    if lines and all(ln.get("trans") for ln in lines):
-        by_trans: OrderedDict = OrderedDict()
-        for ln in lines:
-            by_trans.setdefault(ln["trans"], []).append(ln)
-        journals, errors = [], []
-        for group in by_trans.values():
-            if off(group) == 0:
-                journals.append(group)
-            else:
-                first = group[0]
-                errors.append(
-                    f"{first['type']} (QuickBooks Trans # {first['trans']}) of "
-                    f"{first['date']:%Y-%m-%d} does not balance ({off(group):,.2f} over "
-                    f"{len(group)} lines). If its date is before the start of the "
-                    "fiscal year in the report, export one fiscal year at a time."
-                )
-        journals.sort(key=lambda j: (j[0]["date"], j[0]["row"]))
-        return journals, errors
-
-=======
     journals, unbalanced = group_transactions(lines)
     return journals, [_unbalanced_words(group) for group in unbalanced]
 
@@ -527,7 +448,15 @@ def group_transactions(
 ) -> tuple[list[list[dict]], list[list[dict]]]:
     """(journals, unbalanced): the balanced journals group_journals makes,
     and the lines of each transaction that still does not balance."""
->>>>>>> v2.32.3
+    # bsq: with QuickBooks' Trans # column every line names its transaction,
+    # so a transaction is exactly its lines
+    if lines and all(ln.get("trans") for ln in lines):
+        by_trans: OrderedDict = OrderedDict()
+        for ln in lines:
+            by_trans.setdefault(ln["trans"], []).append(ln)
+        balanced = [g for g in by_trans.values() if _off(g) == 0]
+        balanced.sort(key=lambda j: (j[0]["date"], j[0]["row"]))
+        return balanced, [g for g in by_trans.values() if _off(g) != 0]
     by_key: OrderedDict = OrderedDict()
     for ln in lines:
         by_key.setdefault((ln["type"], ln["date"], ln["num"]), []).append(ln)

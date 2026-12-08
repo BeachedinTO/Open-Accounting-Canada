@@ -219,11 +219,7 @@ def test_a_zero_or_negative_line_is_refused(client, seed_accounts):
     r = _split(client, seed_accounts, zero)
     assert r.status_code == 422
     assert "Line 4 is 0.00" in r.json()["detail"]
-    neg = [
-        {"account_id": seed_accounts["6000"].id, "amount": "110.00"},
-        {"account_id": seed_accounts["6400"].id, "amount": "-10.00"},
-    ]
-    assert _split(client, seed_accounts, neg).status_code == 422
+    # bsq: a negative line is a return on the same receipt, as in QuickBooks
     assert _split(client, seed_accounts, []).status_code == 422
 
 

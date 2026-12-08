@@ -4,12 +4,8 @@
 # One step, no bill to pay later; the Scan Receipt flow lands here.
 # ============================================================================
 
-<<<<<<< HEAD
 import re
-from decimal import Decimal
-=======
 from decimal import ROUND_HALF_UP, Decimal
->>>>>>> v2.32.3
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
@@ -25,7 +21,7 @@ from app.services.bank_posting import assert_not_reconciled, release_statement_l
 from app.services.check_numbers import refuse_duplicate
 from app.services import pending_attachments
 from app.services.closing_date import check_closing_date
-<<<<<<< HEAD
+from app.services.purchase_posting import _line_label, refuse_control_account
 from app.services.purchase_posting import (
     get_itc_account_id,
     is_itc_line,
@@ -33,11 +29,9 @@ from app.services.purchase_posting import (
     resolve_job,
     split_lines_out,
     split_paid_amount,
-    split_purchase_lines,
 )
-=======
-from app.services.purchase_posting import _line_label, refuse_control_account
->>>>>>> v2.32.3
+
+router = APIRouter(prefix="/api/expenses", tags=["expenses"])
 
 router = APIRouter(prefix="/api/expenses", tags=["expenses"])
 
@@ -81,24 +75,15 @@ def _serialize(
 ) -> ExpenseResponse:
     if voided is None:
         voided = txn.id in _void_ids(db, [txn.id])
-<<<<<<< HEAD
-    # bsq: the HST line (1350) is not the expense; the amount is what was
-    # paid, from the paid-from credit.
-    debit_line = next(
-        (ln for ln in txn.lines if ln.debit > 0 and not is_itc_line(ln)), None
-    )
-    # the money out: the bank or card line (a split may carry a credit line
-    # of its own, a return, before it)
+    # the expense's lines are the ledger's lines other than the money out and
+    # the HST (bsq), in the order posted; a return is a credit line
+    ordered = sorted(txn.lines, key=lambda x: x.id)
     credit_line = next(
-        (ln for ln in txn.lines if ln.credit > 0 and ln.account is not None and ln.account.bank_kind),
-        None,
-    ) or next((ln for ln in txn.lines if ln.credit > 0), None)
-=======
-    # the expense's lines are the ledger's debit lines, in the order posted
-    debit_lines = sorted((ln for ln in txn.lines if ln.debit > 0), key=lambda x: x.id)
+        (ln for ln in reversed(ordered) if ln.credit > 0 and ln.account is not None
+         and ln.account.account_type in PAID_FROM_TYPES), None,
+    ) or next((ln for ln in reversed(ordered) if ln.credit > 0), None)
+    debit_lines = [ln for ln in ordered if ln is not credit_line and not is_itc_line(ln)]
     debit_line = debit_lines[0] if debit_lines else None
-    credit_line = next((ln for ln in txn.lines if ln.credit > 0), None)
->>>>>>> v2.32.3
     vendor = (
         db.query(Vendor).filter(Vendor.id == txn.source_id).first()
         if txn.source_id
@@ -106,15 +91,12 @@ def _serialize(
     )
     desc = txn.description or ""
     payee = vendor.name if vendor else desc.removeprefix("Expense: ").strip()
-    split = split_lines_out(db, txn)
-    # bsq: a payroll liability cheque lists its payroll items, not expense lines
     from app.services import payroll_liabilities as _pl
 
     items = _pl.payments_for(db, txn.id)
-    if items:
-        split = [{"account_name": _pl.LABELS.get(p.item, p.item), "customer_job": "",
-                  "memo": (f"{p.period_start:%b %d} - {p.period_end:%b %d, %Y}" if p.period_start and p.period_end else ""),
-                  "amount": float(p.amount)} for p in items]
+    others = [ln for ln in txn.lines if ln.account is not None
+              and not ln.account.bank_kind and not is_itc_line(ln)]
+    by_line = {ln.id: row for ln, row in zip(others, split_lines_out(db, txn))}
     return ExpenseResponse(
         id=txn.id,
         date=txn.date,
@@ -123,9 +105,21 @@ def _serialize(
         expense_account_id=debit_line.account_id if debit_line else None,
         lines=[
             ExpenseLineOut(
+                account_id=debit_line.account_id,
+                account_name=_pl.LABELS.get(p.item, p.item),
+                amount=float(p.amount),
+                description=(
+                    f"{p.period_start:%b %d} - {p.period_end:%b %d, %Y}"
+                    if p.period_start and p.period_end else ""
+                ),
+                line_order=i,
+            )
+            for i, p in enumerate(items)
+        ] if items else [
+            ExpenseLineOut(
                 account_id=ln.account_id,
                 account_name=ln.account.name if ln.account else "",
-                amount=float(ln.debit),
+                amount=float(ln.debit - ln.credit),
                 description=ln.description or "",
                 class_id=ln.class_id,
                 job_id=ln.job_id,
@@ -134,30 +128,21 @@ def _serialize(
                 function=ln.function,
                 is_billable=bool(ln.is_billable),
                 line_order=i,
+                customer_job=by_line.get(ln.id, {}).get("customer_job", ""),
+                billed=by_line.get(ln.id, {}).get("billed", False),
             )
             for i, ln in enumerate(debit_lines)
         ],
         expense_account_name=(
-            "Payroll Liabilities" if items else
-            f"Split ({len(split)} lines)" if len(split) > 1
-            else (debit_line.account.name if debit_line and debit_line.account else "")
+            "Payroll Liabilities" if items
+            else debit_line.account.name if debit_line and debit_line.account else ""
         ),
         paid_from_account_name=(
             credit_line.account.name if credit_line and credit_line.account else ""
         ),
-<<<<<<< HEAD
-        paid_from_account_id=credit_line.account_id if credit_line else None,
-        class_id=txn.class_id,
         amount=float(credit_line.credit) if credit_line else 0.0,
         tax_amount=float(itc_amount_of(txn)),
-        reference=txn.reference or "",
-        # a split's lines carry their own descriptions
-        memo=(debit_line.description or "") if debit_line and len(split) <= 1 else "",
-        status="void" if voided else "recorded",
-        lines=split,
         kind="payroll_liabilities" if items else "expense",
-=======
-        amount=float(sum((ln.debit for ln in debit_lines), Decimal("0"))),
         reference=txn.reference or "",
         # the memo typed on the expense, kept on its own (#648); a split's
         # debit lines carry their own (#599)
@@ -174,7 +159,6 @@ def _serialize(
         paid_from_account_id=credit_line.account_id if credit_line else None,
         class_id=txn.class_id,
         job_id=txn.job_id,
->>>>>>> v2.32.3
     )
 
 
@@ -315,14 +299,6 @@ def void_expense(expense_id: int, db: Session = Depends(get_db)):
     return _serialize(txn, db, True)
 
 
-<<<<<<< HEAD
-def _build(db: Session, data: ExpenseCreate):
-    """The journal for a cheque / debit / cash / e-transfer purchase:
-    (lines, header job, vendor, payee, paid-from account)."""
-    amount = Decimal(str(data.amount))
-    if amount <= 0:
-        raise HTTPException(status_code=400, detail="Amount must be positive")
-=======
 def _line_specs(data: ExpenseCreate) -> list[dict]:
     """The expense's lines as plain dicts, checked: the older single
     expense_account_id + amount is one line; `lines` must add up to the
@@ -366,10 +342,6 @@ def _line_specs(data: ExpenseCreate) -> list[dict]:
                 status_code=422,
                 detail=f"Line {n} is 0.00 and posts nothing; enter its share or remove the line",
             )
-        if part < 0:
-            raise HTTPException(
-                status_code=422, detail=f"Line {n}: the amount must be positive"
-            )
         specs.append(
             {
                 "account_id": ln.account_id,
@@ -377,6 +349,7 @@ def _line_specs(data: ExpenseCreate) -> list[dict]:
                 "description": (ln.description or "").strip() or None,
                 "class_id": ln.class_id,
                 "job_id": ln.job_id,
+                "customer_id": ln.customer_id,
                 "cost_code_id": ln.cost_code_id,
                 "cost_type": ln.cost_type,
                 "is_billable": ln.is_billable,
@@ -384,7 +357,10 @@ def _line_specs(data: ExpenseCreate) -> list[dict]:
                 "set_function": "function" in ln.model_fields_set,
             }
         )
-    total = sum((sp["amount"] for sp in specs), Decimal("0"))
+    tax = Decimal(str(data.tax_amount or 0))
+    total = sum((sp["amount"] for sp in specs), Decimal("0")) + tax
+    if total <= 0:
+        raise HTTPException(status_code=400, detail="Amount must be positive")
     if data.amount is not None and Decimal(str(data.amount)) != total:
         raise HTTPException(
             status_code=422,
@@ -396,19 +372,10 @@ def _line_specs(data: ExpenseCreate) -> list[dict]:
     return specs
 
 
-@router.post("", response_model=ExpenseResponse, status_code=201)
-def create_expense(
-    data: ExpenseCreate,
-    db: Session = Depends(get_db),
-    allow_duplicate_check_number: bool = Query(False),
-):
-    check_closing_date(db, data.date)
-    # files attached on the form before this save (#796): checked before
-    # anything is written, attached with the expense below
-    pending = pending_attachments.take(db, data.pending_attachments)
-
+def _build(db: Session, data: ExpenseCreate):
+    """The journal for a cheque / debit / cash / e-transfer purchase:
+    (lines, header job, vendor, payee, memo, paid-from account)."""
     specs = _line_specs(data)
-    amount = sum((sp["amount"] for sp in specs), Decimal("0"))
     expense_accounts = {}
     for n, sp in enumerate(specs, 1):
         acct = db.query(Account).filter(Account.id == sp["account_id"]).first()
@@ -424,7 +391,6 @@ def create_expense(
             ),
         )
         expense_accounts[acct.id] = acct
->>>>>>> v2.32.3
 
     paid_from = (
         db.query(Account).filter(Account.id == data.paid_from_account_id).first()
@@ -436,19 +402,10 @@ def create_expense(
             status_code=400,
             detail="Paid-from must be a bank, cash, or credit card account",
         )
-<<<<<<< HEAD
-=======
     if paid_from.id in expense_accounts:
         raise HTTPException(
             status_code=400, detail="Expense and paid-from accounts must differ"
         )
->>>>>>> v2.32.3
-
-    # a check whose number the bank account already has (#481): the 409
-    # the person answers, keep the number or edit it
-    refuse_duplicate(
-        db, paid_from.id, data.reference, allow=allow_duplicate_check_number
-    )
 
     vendor = None
     if data.vendor_id is not None:
@@ -460,20 +417,24 @@ def create_expense(
     memo = (data.memo or "").strip()
     # the bank line shows in the register: the memo, else the payee
     line_desc = memo or payee
-<<<<<<< HEAD
-    paid_line = {
-        "account_id": paid_from.id,
-        "debit": Decimal("0"),
-        "credit": amount,
-        "description": line_desc,
-    }
-=======
+    # bsq: HST is not part of the expense; it posts to 1350
+    tax = Decimal(str(data.tax_amount or 0))
+    if data.lines is None:
+        paid = specs[0]["amount"]
+        specs[0]["amount"], itc = split_paid_amount(db, paid, tax)
+        header_job = resolve_job(db, data.job_id, data.customer_id)
+    else:
+        paid = sum((sp["amount"] for sp in specs), Decimal("0")) + tax
+        itc = split_paid_amount(db, paid, tax)[1]
+        header_job = data.job_id
+
     journal_lines = []
     for sp in specs:
+        part = sp["amount"]
         line = {
             "account_id": sp["account_id"],
-            "debit": sp["amount"],
-            "credit": Decimal("0"),
+            "debit": part if part > 0 else Decimal("0"),
+            "credit": -part if part < 0 else Decimal("0"),
             "description": sp["description"] or line_desc,
             "cost_code_id": sp["cost_code_id"],
             "cost_type": line_cost_type(db, sp["cost_code_id"], sp["cost_type"]),
@@ -481,58 +442,14 @@ def create_expense(
         }
         # a line's own class and job; left out, the expense's (the ledger
         # fills them in)
-        for key in ("class_id", "job_id"):
-            if sp[key] is not None:
-                line[key] = sp[key]
+        if sp["class_id"] is not None:
+            line["class_id"] = sp["class_id"]
+        job_id = resolve_job(db, sp["job_id"], sp.get("customer_id"))
+        if job_id is not None:
+            line["job_id"] = job_id
         if sp["set_function"]:
             line["function"] = sp["function"]
         journal_lines.append(line)
-    journal_lines.append(
-        {
-            "account_id": paid_from.id,
-            "debit": Decimal("0"),
-            "credit": amount,
-            "description": line_desc,
-        }
-    )
->>>>>>> v2.32.3
-
-    if data.lines:
-        # bsq: split over several expense types and customers
-        debit_lines, itc = split_purchase_lines(
-            db, amount, data.tax_amount, data.lines, line_desc, paid_from.id
-        )
-        journal_lines = debit_lines
-        header_job = None
-    else:
-        expense_account = (
-            db.query(Account).filter(Account.id == data.expense_account_id).first()
-            if data.expense_account_id
-            else None
-        )
-        if expense_account is None:
-            raise HTTPException(status_code=404, detail="Expense account not found")
-        if paid_from.id == expense_account.id:
-            raise HTTPException(
-                status_code=400, detail="Expense and paid-from accounts must differ"
-            )
-        net, itc = split_paid_amount(db, amount, data.tax_amount)
-        journal_lines = [
-            {
-                "account_id": expense_account.id,
-                "debit": net,
-                "credit": Decimal("0"),
-                "description": line_desc,
-                "cost_code_id": data.cost_code_id,
-                "is_billable": data.is_billable,
-                **(
-                    {"function": data.function}
-                    if "function" in data.model_fields_set
-                    else {}
-                ),
-            }
-        ]
-        header_job = resolve_job(db, data.job_id, data.customer_id)
     if itc:
         journal_lines.append(
             {
@@ -542,14 +459,35 @@ def create_expense(
                 "description": f"HST input tax credit - {line_desc}".rstrip(" -"),
             }
         )
-    journal_lines.append(paid_line)
-    return journal_lines, header_job, vendor, payee
+    journal_lines.append(
+        {
+            "account_id": paid_from.id,
+            "debit": Decimal("0"),
+            "credit": paid,
+            "description": line_desc,
+        }
+    )
+    return journal_lines, header_job, vendor, payee, memo, paid_from
 
 
 @router.post("", response_model=ExpenseResponse, status_code=201)
-def create_expense(data: ExpenseCreate, db: Session = Depends(get_db)):
+def create_expense(
+    data: ExpenseCreate,
+    db: Session = Depends(get_db),
+    allow_duplicate_check_number: bool = Query(False),
+):
     check_closing_date(db, data.date)
-    journal_lines, header_job, vendor, payee = _build(db, data)
+    # files attached on the form before this save (#796): checked before
+    # anything is written, attached with the expense below
+    pending = pending_attachments.take(db, data.pending_attachments)
+
+    journal_lines, header_job, vendor, payee, memo, paid_from = _build(db, data)
+    # a check whose number the bank account already has (#481): the 409
+    # the person answers, keep the number or edit it
+    refuse_duplicate(
+        db, paid_from.id, data.reference, allow=allow_duplicate_check_number
+    )
+
     txn = create_journal_entry(
         db,
         data.date,
@@ -573,7 +511,6 @@ def create_expense(data: ExpenseCreate, db: Session = Depends(get_db)):
     return _serialize(txn, db)
 
 
-<<<<<<< HEAD
 @router.put("/{expense_id}", response_model=ExpenseResponse)
 def update_expense(expense_id: int, data: ExpenseCreate, db: Session = Depends(get_db)):
     """bsq: open a cheque and change it, as in QuickBooks. The journal is
@@ -600,7 +537,7 @@ def update_expense(expense_id: int, data: ExpenseCreate, db: Session = Depends(g
     check_closing_date(db, txn.date)
     check_closing_date(db, data.date)
 
-    journal_lines, header_job, vendor, payee = _build(db, data)
+    journal_lines, header_job, vendor, payee, memo, _ = _build(db, data)
     billed_before = billed_snapshot(db, txn.id)
     # a match to a bank statement line stays when the money out is the same
     from app.models.banking import BankTransaction
@@ -613,7 +550,7 @@ def update_expense(expense_id: int, data: ExpenseCreate, db: Session = Depends(g
     keep_match = (
         old_paid is not None
         and old_paid.account_id == data.paid_from_account_id
-        and Decimal(str(old_paid.credit)) == Decimal(str(data.amount))
+        and Decimal(str(old_paid.credit)) == journal_lines[-1]["credit"]
     )
     was_cleared = bool(old_paid is not None and old_paid.cleared)
     if keep_match:
@@ -639,6 +576,7 @@ def update_expense(expense_id: int, data: ExpenseCreate, db: Session = Depends(g
         job_id=header_job,
         existing_transaction=txn,
     )
+    txn.memo = memo
     restore_billed(db, txn.id, billed_before)
     if keep_match and (matched or was_cleared):
         db.flush()
@@ -655,7 +593,8 @@ def update_expense(expense_id: int, data: ExpenseCreate, db: Session = Depends(g
     db.commit()
     db.refresh(txn)
     return _serialize(txn, db)
-=======
+
+
 @router.post("/{expense_id}/replace", response_model=ExpenseResponse)
 def replace_expense(
     expense_id: int,
@@ -669,4 +608,3 @@ def replace_expense(
     from app.services.replace_transaction import replace
 
     return replace(db, "expense", expense_id, data, allow_duplicate_check_number)
->>>>>>> v2.32.3

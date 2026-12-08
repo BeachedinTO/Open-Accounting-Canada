@@ -15,20 +15,17 @@ from app.services.accounting import create_journal_entry, get_cc_account_id
 from app.services.bank_posting import void_document
 from app.services.bank_register import voided_transaction_ids
 from app.services.closing_date import check_closing_date
-<<<<<<< HEAD
+from app.services import pending_attachments
 from app.services.purchase_posting import (
     get_itc_account_id,
     is_itc_line,
     itc_amount_of,
+    refuse_control_account,
     resolve_job,
     split_lines_out,
     split_paid_amount,
     split_purchase_lines,
 )
-=======
-from app.services import pending_attachments
-from app.services.purchase_posting import refuse_control_account
->>>>>>> v2.32.3
 from app.models.transactions import Transaction
 
 router = APIRouter(prefix="/api/cc-charges", tags=["cc-charges"])
@@ -108,15 +105,6 @@ def create_cc_charge(data: CCChargeCreate, db: Session = Depends(get_db)):
             detail=f"{card.name} is not a credit-card (liability) account",
         )
 
-<<<<<<< HEAD
-=======
-    expense_account = db.query(Account).filter(Account.id == data.account_id).first()
-    if not expense_account:
-        raise HTTPException(status_code=404, detail="Expense account not found")
-    # never A/R, A/P, Undeposited Funds or Inventory (#785)
-    refuse_control_account(expense_account, "The card charge")
-
->>>>>>> v2.32.3
     amount = Decimal(str(data.amount))
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be positive")
@@ -127,6 +115,9 @@ def create_cc_charge(data: CCChargeCreate, db: Session = Depends(get_db)):
         journal_lines, itc = split_purchase_lines(
             db, amount, data.tax_amount, data.lines, line_desc, cc_account_id
         )
+        # never A/R, A/P, Undeposited Funds or Inventory (#785)
+        for line in journal_lines:
+            refuse_control_account(db.get(Account, line["account_id"]), "The card charge")
         header_job = None
     else:
         expense_account = (
@@ -136,6 +127,7 @@ def create_cc_charge(data: CCChargeCreate, db: Session = Depends(get_db)):
         )
         if not expense_account:
             raise HTTPException(status_code=404, detail="Expense account not found")
+        refuse_control_account(expense_account, "The card charge")
         net, itc = split_paid_amount(db, amount, data.tax_amount)
         journal_lines = [
             {
