@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.database import get_db
 from app.models.accounts import Account
+from app.models.bsq_deposits import DepositLine
 from app.models.payments import Payment, PaymentAllocation
 from app.models.transactions import Transaction, TransactionLine
 from app.routes._helpers import clamp_pagination
@@ -100,6 +101,51 @@ def _payment_line(tl: TransactionLine, txn: Transaction, d: dict):
         method=d.get("method", ""),
         document=d.get("document", ""),
     )
+
+
+def _typed_rows(db: Session, txn: Transaction) -> list[PendingDepositResponse]:
+    """bsq: the typed lines and cash back, shaped like the payment rows so the
+    deposit's window and slip list everything that makes up the total."""
+    rows = (
+        db.query(DepositLine, Account.name)
+        .join(Account, Account.id == DepositLine.account_id)
+        .filter(DepositLine.transaction_id == txn.id)
+        .order_by(DepositLine.id)
+        .all()
+    )
+    return [
+        PendingDepositResponse(
+            transaction_line_id=0,
+            transaction_id=txn.id,
+            date=txn.date,
+            description=f"{name}: {r.memo}" if r.memo else name,
+            source_type="deposit_line",
+            amount=float(r.amount),
+            received_from=r.received_from,
+            check_number=r.check_number,
+            method=r.method,
+        )
+        for r, name in rows
+    ]
+
+
+def _check_other_account(db: Session, account_id: int, bank_id: int) -> None:
+    account = db.get(Account, account_id)
+    if account is None:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if account_id == bank_id:
+        raise HTTPException(
+            status_code=400,
+            detail="A line can't use the same account you are depositing to.",
+        )
+    if account.account_number in ("1100", "1200", "2000"):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{account.name} can't be typed on a deposit line. Record a "
+                "customer's money with Receive Payment, then add it with Payments."
+            ),
+        )
 
 
 @router.get("/pending", response_model=list[PendingDepositResponse])
@@ -191,7 +237,8 @@ def get_deposit(deposit_id: int, db: Session = Depends(get_db)):
         items=len(taken) or None,
         voided=txn.id in dead_transaction_ids(db, [txn]),
         reconciled=reconciled(txn),
-        payments=[_payment_line(tl, t, details.get(t.id, {})) for tl, t in taken],
+        payments=[_payment_line(tl, t, details.get(t.id, {})) for tl, t in taken]
+        + ([] if txn.id in dead_transaction_ids(db, [txn]) else _typed_rows(db, txn)),
     )
 
 
@@ -285,35 +332,62 @@ def create_deposit(data: DepositCreate, db: Session = Depends(get_db)):
                     "Reload Make Deposits and tick them again."
                 ),
             )
-        total = _q(sum((Decimal(str(ln.debit)) for ln in chosen), Decimal("0")))
+    else:
+        waiting = {}
+
+    # bsq: typed lines and cash back
+    bank_id = data.deposit_to_account_id
+    for item in data.other_lines:
+        _check_other_account(db, item.account_id, bank_id)
+        if _q(item.amount) == 0:
+            raise HTTPException(status_code=400, detail="A deposit line has no amount")
+    back = Decimal("0")
+    if data.cash_back:
+        _check_other_account(db, data.cash_back.account_id, bank_id)
+        back = _q(data.cash_back.amount)
+
+    if data.line_ids or data.other_lines:
+        payments_total = _q(sum((Decimal(str(ln.debit)) for ln in chosen), Decimal("0")))
+        others_total = _q(sum((_q(i.amount) for i in data.other_lines), Decimal("0")))
+        total = payments_total + others_total - back
         if data.total is not None and _q(data.total) != total:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    f"The payments ticked add up to ${total:,.2f}, not "
+                    f"The payments and lines add up to ${total:,.2f}, not "
                     f"${_q(data.total):,.2f}. Reload Make Deposits and try again."
                 ),
             )
+    elif back:
+        raise HTTPException(status_code=400, detail="Cash back needs something deposited")
     else:
-        total = _q(data.total or 0)
+        payments_total = total = _q(data.total or 0)
+        others_total = Decimal("0")
 
     if total <= 0:
         raise HTTPException(status_code=400, detail="Deposit amount must be positive")
 
-    journal_lines = [
-        {
-            "account_id": data.deposit_to_account_id,
-            "debit": total,
-            "credit": Decimal("0"),
-            "description": f"Deposit to {bank_account.name}",
-        },
-        {
-            "account_id": uf_id,
-            "debit": Decimal("0"),
-            "credit": total,
-            "description": f"Deposit to {bank_account.name}",
-        },
-    ]
+    note = f"Deposit to {bank_account.name}"
+
+    def _line(account_id, debit=Decimal("0"), credit=Decimal("0"), text=note):
+        return {"account_id": account_id, "debit": debit, "credit": credit, "description": text}
+
+    # The bank line stays first: the deposit list reads it as the amount.
+    journal_lines = [_line(bank_id, debit=total)]
+    if payments_total:
+        journal_lines.append(_line(uf_id, credit=payments_total))
+    for item in data.other_lines:
+        amount = _q(item.amount)
+        text = item.memo or item.received_from or note
+        journal_lines.append(
+            _line(item.account_id, credit=amount, text=text)
+            if amount > 0
+            else _line(item.account_id, debit=-amount, text=text)
+        )
+    if back:
+        journal_lines.append(
+            _line(data.cash_back.account_id, debit=back, text=data.cash_back.memo or "Cash back")
+        )
 
     txn = create_journal_entry(
         db,
@@ -327,6 +401,18 @@ def create_deposit(data: DepositCreate, db: Session = Depends(get_db)):
     )
     for line in chosen:
         line.deposit_transaction_id = txn.id
+    for item in data.other_lines:
+        db.add(DepositLine(
+            transaction_id=txn.id, account_id=item.account_id,
+            received_from=item.received_from, memo=item.memo,
+            check_number=item.check_number, method=item.method, amount=_q(item.amount),
+        ))
+    if back:
+        db.add(DepositLine(
+            transaction_id=txn.id, account_id=data.cash_back.account_id,
+            received_from="Cash back", memo=data.cash_back.memo,
+            check_number="", method="", amount=-back,
+        ))
 
     db.commit()
     return {

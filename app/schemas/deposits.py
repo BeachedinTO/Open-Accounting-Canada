@@ -2,7 +2,7 @@ from datetime import date as dt_date
 from decimal import Decimal
 from typing import Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from app.schemas.common import StrictModel
 
 
@@ -51,6 +51,21 @@ class DepositDetailResponse(DepositResponse):
     payments: list[PendingDepositResponse] = []
 
 
+class DepositOtherLine(StrictModel):
+    account_id: int
+    amount: Decimal
+    received_from: str = Field("", max_length=200)
+    memo: str = Field("", max_length=500)
+    check_number: str = Field("", max_length=50)
+    method: str = Field("", max_length=50)
+
+
+class DepositCashBack(StrictModel):
+    account_id: int
+    amount: Decimal = Field(gt=0)
+    memo: str = Field("", max_length=500)
+
+
 class DepositCreate(StrictModel):
     deposit_to_account_id: int
     date: dt_date
@@ -61,3 +76,5 @@ class DepositCreate(StrictModel):
     class_id: Optional[int] = None
     job_id: Optional[int] = None
     line_ids: list[int] = []
+    other_lines: list[DepositOtherLine] = []
+    cash_back: Optional[DepositCashBack] = None

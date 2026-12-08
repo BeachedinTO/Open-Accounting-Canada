@@ -41,6 +41,7 @@ _ENTITY_TYPE_DIRS = {
     # to equity — an Expense can only be paid from an asset or liability),
     # and its receipt belongs in the company file with it (#281).
     "journal_entry": "journal_entry",
+    "deposit": "deposit",  # bsq: the deposit slip or cheque images
 }
 
 # Whitelist of MIME types we accept for attachments. An attachment is served
