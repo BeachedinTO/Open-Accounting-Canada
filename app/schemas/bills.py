@@ -56,14 +56,11 @@ class BillLineCreate(StrictModel):
     purchase_order_line_id: Optional[int] = None
     function: Optional[str] = None
     is_billable: bool = False
-<<<<<<< HEAD
     # bsq: HST on this line (QuickBooks' tax code H); left out, it is taxed
     is_taxable: Optional[bool] = None
-=======
     # Use tax (construction): null follows the job's sales tax rule, true
     # accrues it on this line anyway, false never does.
     use_tax: Optional[bool] = None
->>>>>>> v2.32.3
     description: Optional[str] = None
     quantity: Optional[float] = None
     rate: Optional[float] = None
@@ -141,11 +138,8 @@ class BillLineResponse(BaseModel):
     purchase_order_line_id: Optional[int] = None
     function: Optional[str] = None
     is_billable: bool = False
-<<<<<<< HEAD
     is_taxable: bool = True
-=======
     use_tax: Optional[bool] = None
->>>>>>> v2.32.3
     description: Optional[str] = None
     quantity: Decimal = Decimal("0")
     rate: RateOut = Decimal("0")

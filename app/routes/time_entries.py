@@ -28,7 +28,17 @@ from app.services.safe_errors import safe_message
 router = APIRouter(prefix="/api/time-entries", tags=["time-entries"])
 
 
-<<<<<<< HEAD
+def _acting_user(db: Session) -> str:
+    """Who is approving, as the audit log names them.
+
+    get_db stamps the signed-in principal on the Session's info dict — the
+    same name every audit row for this request carries. In desktop
+    single-user mode a session may have no username, so get_db falls back
+    to "operator"; we fall back the same way here so the approver on the
+    entry and the audit trail never disagree."""
+    return db.info.get("acting_username") or "operator"
+
+
 # ── bsq: weekly timesheet, as QuickBooks' Timesheet ───────────────────────
 # One employee, one week (Monday to Sunday). Each row is a Customer:Job, a
 # service item, a payroll item, notes and a Billable tick, with hours on
@@ -222,17 +232,6 @@ def save_timesheet(data: TimesheetIn, db: Session = Depends(get_db)):
         db.add(te)
     db.commit()
     return _timesheet(db, data.employee_id, start)
-=======
-def _acting_user(db: Session) -> str:
-    """Who is approving, as the audit log names them.
-
-    get_db stamps the signed-in principal on the Session's info dict — the
-    same name every audit row for this request carries. In desktop
-    single-user mode a session may have no username, so get_db falls back
-    to "operator"; we fall back the same way here so the approver on the
-    entry and the audit trail never disagree."""
-    return db.info.get("acting_username") or "operator"
->>>>>>> v2.32.3
 
 
 def _resp(entry: TimeEntry) -> TimeEntryResponse:
@@ -339,14 +338,11 @@ def update_time_entry(
             status_code=400,
             detail="Time entry is locked to a pay run and cannot be edited",
         )
-<<<<<<< HEAD
     if entry.billed_invoice_line_id is not None:
         raise HTTPException(
             status_code=400,
             detail="This time is billed on an invoice. Take it off the invoice first.",
         )
-    fields = data.model_dump(exclude_unset=True)
-=======
     # Already posted to its job as labor cost: editing the hours or
     # the job here would leave the job's posted cost out of step with the
     # entry behind it. Reject the edit, mirroring the pay-run lock above.
@@ -361,7 +357,6 @@ def update_time_entry(
     # approve route records). The field is still accepted so a client can
     # round-trip the whole entry, but only to resend the current status —
     # any real change must go through /submit, /approve or /reject.
->>>>>>> v2.32.3
     if "status" in fields:
         requested = fields.pop("status")
         if requested != entry.status.value:
@@ -389,12 +384,11 @@ def delete_time_entry(entry_id: int, db: Session = Depends(get_db)):
             status_code=400,
             detail="Time entry is locked to a pay run and cannot be deleted",
         )
-<<<<<<< HEAD
     if entry.billed_invoice_line_id is not None:
         raise HTTPException(
             status_code=400,
             detail="This time is billed on an invoice. Take it off the invoice first.",
-=======
+        )
     # Posted to its job as labor cost: deleting it would orphan the
     # job's posted cost. Reject or reverse by rejecting the entry first
     # (which voids the job cost), the same as the pay-run lock above.
@@ -402,7 +396,6 @@ def delete_time_entry(entry_id: int, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=400,
             detail="Time entry is costed to a job and cannot be deleted",
->>>>>>> v2.32.3
         )
     db.delete(entry)
     db.commit()

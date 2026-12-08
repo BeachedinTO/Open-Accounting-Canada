@@ -72,20 +72,6 @@ class MissingControlAccount(LookupError):
 #
 # Every entry here is resolved by literal number somewhere in app/. Renaming
 # one is safe; renumbering it is not, which is what the route guard enforces.
-<<<<<<< HEAD
-CONTROL_ACCOUNTS: dict[str, tuple[str, str]] = {
-    "1000": ("Checking", "the default bank account for deposits and payments"),
-    "1100": ("Accounts Receivable", "what customers owe — every invoice and payment"),
-    "1200": ("Undeposited Funds", "payments received but not yet deposited"),
-    "1300": ("Inventory", "the inventory asset behind item purchases and sales"),
-    "1350": (
-        "HST Recoverable (ITCs)",
-        "GST/HST paid on purchases, claimed back as input tax credits",
-    ),
-    "2000": ("Accounts Payable", "what you owe vendors — every bill and bill payment"),
-    "2100": ("Credit Card", "credit-card charges and the card's balance"),
-    "2200": ("HST Payable", "GST/HST collected on invoices and receipts"),
-=======
 #
 # The TYPE is load-bearing too. A number is only a control account when the
 # account also carries the type the posting code expects: Opening Balance
@@ -106,6 +92,11 @@ CONTROL_ACCOUNTS: dict[str, tuple[str, str, str]] = {
         "asset",
         "the inventory asset behind item purchases and sales",
     ),
+    "1350": (
+        "HST Recoverable (ITCs)",
+        "asset",
+        "GST/HST paid on purchases, claimed back as input tax credits",
+    ),
     "2000": (
         "Accounts Payable",
         "liability",
@@ -119,11 +110,10 @@ CONTROL_ACCOUNTS: dict[str, tuple[str, str, str]] = {
     ),
     "2100": ("Credit Card", "liability", "credit-card charges and the card's balance"),
     "2200": (
-        "Sales Tax Payable",
+        "HST Payable",
         "liability",
-        "sales tax collected on invoices and receipts",
+        "GST/HST collected on invoices and receipts",
     ),
->>>>>>> v2.32.3
     "3200": (
         "Retained Earnings",
         "equity",

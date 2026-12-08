@@ -21,15 +21,13 @@
 # from its own customers and owes the state: debiting it with tax paid to a
 # supplier made Pay Sales Tax offer $0.33 where $59.57 was owed (macbase1 F9).
 #
-<<<<<<< HEAD
 # bsq (Canada): with the setting `purchase_tax_recoverable` on, tax on a
 # purchase is GST/HST the business claims back as an input tax credit. It is
 # then NOT part of the cost: the lines post at their pre-tax amounts and the
 # whole tax posts to 1350 HST Recoverable (ITCs), an asset, debited on a bill
 # and credited on a vendor credit. It still never touches 2200. Off (the
 # default), everything above is unchanged.
-# ============================================================================
-=======
+#
 # Use tax (construction). On a job whose contractor pays the tax on its
 # materials (the job's Sales tax setting), a material line on a bill the
 # vendor charged no sales tax on owes use tax: the bill's own journal adds DR
@@ -50,7 +48,6 @@
 # refused the same way. A line already saved on one of them keeps it through
 # an edit that leaves the line's account alone; a bookkeeper moves it. A
 # purchase order itself and vendor credits resolve as they did.
->>>>>>> v2.32.3
 
 from decimal import Decimal
 from typing import Optional, Sequence

@@ -134,10 +134,7 @@ _LINKS = {
     "job_deposit_void": "/#/journal/{txn}",
     "payroll": "/#/payroll/{id}",
     "payroll_void": "/#/payroll/{id}",
-<<<<<<< HEAD
     "qb_open_ar": "/#/journal/{txn}",
-=======
->>>>>>> v2.32.3
     "credit_memo": "/#/credit-memos/{id}",
     "credit_memo_void": "/#/credit-memos/{id}",
     "in_kind_gift": "/#/in-kind-gifts/{id}",

@@ -39,7 +39,6 @@ def _is_desktop() -> bool:
 
 
 def _update_check_enabled() -> bool:
-<<<<<<< HEAD
     """bsq: off. Open Accounting Canada is a fork: SlowBooks Pro's update
     check would offer SlowBooks Pro's own installer, which is not this
     program (and the request tells dl.slowbookspro.com the install's IP
@@ -47,11 +46,6 @@ def _update_check_enabled() -> bool:
     SLOWBOOKS_UPDATE_CHECK=1 in .env turns the original check back on."""
     setting = os.environ.get("SLOWBOOKS_UPDATE_CHECK", "0").strip().lower()
     return _is_desktop() and setting not in _OFF
-=======
-    """On for every desktop install, so an install on an old version hears
-    about the new one. No setting turns it off."""
-    return _is_desktop()
->>>>>>> v2.32.3
 
 
 def _is_server_mode() -> bool:

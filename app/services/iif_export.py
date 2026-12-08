@@ -440,15 +440,11 @@ def export_customers(db: Session) -> str:
         # QuickBooks "Customer:Job" — every job goes out as a CUST row under
         # its customer, which is exactly what the importer splits back.
         for job in sorted(getattr(c, "jobs", None) or [], key=lambda j: j.name):
-<<<<<<< HEAD
             if (job.name or "").lower() == (c.name or "").lower():
                 continue  # bsq: the customer's own job is the customer row
-            lines += _iif_line(["CUST", _iif_text(f"{c.name}:{job.name}")] + [""] * 14)
-=======
             lines += _iif_line(
                 ["CUST", _iif_text(f"{c.qb_name}:{job.name}")] + [""] * 14
             )
->>>>>>> v2.32.3
     return lines
 
 

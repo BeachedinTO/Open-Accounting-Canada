@@ -4,11 +4,8 @@ from typing import Optional
 
 from pydantic import BaseModel
 from app.schemas.common import StrictModel
-<<<<<<< HEAD
 from app.schemas.expenses import PurchaseLineCreate
-=======
 from app.schemas.attachments import PendingAttachmentIds
->>>>>>> v2.32.3
 
 
 class CCChargeCreate(StrictModel):

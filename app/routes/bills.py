@@ -125,7 +125,6 @@ def _bill_html(db: Session, bill_id: int) -> tuple[Bill, str]:
     bill = db.query(Bill).filter(Bill.id == bill_id).first()
     if not bill:
         raise HTTPException(status_code=404, detail="Bill not found")
-<<<<<<< HEAD
     # bsq: each line's Customer:Job, as QuickBooks prints it (the job
     # named after its customer is just the customer)
     from app.models.jobs import Job
@@ -140,26 +139,21 @@ def _bill_html(db: Session, bill_id: int) -> tuple[Bill, str]:
             )
     expense_lines = [ln for ln in bill.lines if not ln.item_id and ln.quantity == 1]
     item_lines = [ln for ln in bill.lines if ln not in expense_lines]
-=======
     from app.services.payment_terms import (
         document_discount_line,
         document_discount_taken,
     )
 
->>>>>>> v2.32.3
     return bill, _render(
         "bill_pdf.html",
         get_all_settings(db),
         bill=bill,
-<<<<<<< HEAD
         line_jobs=line_jobs,
         expense_lines=expense_lines,
         item_lines=item_lines,
-=======
         discount_line=document_discount_line(bill),
         # the discount already taken, shown in place of the offer (#664)
         discount_taken=document_discount_taken(db, bill),
->>>>>>> v2.32.3
     )
 
 
@@ -338,25 +332,6 @@ def _post_bill_lines(
                 vendor.default_expense_account_id
             )
 
-<<<<<<< HEAD
-        db.add(
-            BillLine(
-                bill_id=bill.id,
-                item_id=line_data.item_id,
-                account_id=posting_acct,
-                description=line_data.description,
-                quantity=line_data.quantity,
-                rate=line_data.rate,
-                amount=amt,
-                job_id=line_data.job_id,
-                class_id=line_data.class_id,
-                cost_code_id=line_data.cost_code_id,
-                function=line_data.function,
-                is_billable=line_data.is_billable,
-                is_taxable=getattr(line_data, "is_taxable", None) is not False,
-                line_order=line_data.line_order or i,
-            )
-=======
         bill_line = BillLine(
             bill_id=bill.id,
             item_id=line_data.item_id,
@@ -373,8 +348,8 @@ def _post_bill_lines(
             function=line_data.function,
             is_billable=line_data.is_billable,
             use_tax=getattr(line_data, "use_tax", None),
-            line_order=i,
->>>>>>> v2.32.3
+            is_taxable=getattr(line_data, "is_taxable", None) is not False,
+            line_order=line_data.line_order or i,
         )
         db.add(bill_line)
 

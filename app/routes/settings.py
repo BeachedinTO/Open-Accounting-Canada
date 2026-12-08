@@ -88,14 +88,11 @@ ENUM_SETTINGS = {
     ),
     "ask_password_on_start": frozenset({"true", "false"}),
     "invoice_show_logo": frozenset({"true", "false"}),
-<<<<<<< HEAD
     "purchase_tax_recoverable": frozenset({"true", "false"}),
-=======
     "invoice_logo_only": frozenset({"true", "false"}),
     # the Amount Due box beside Bill To (#680): shown unless turned off
     "invoice_show_amount_due": frozenset({"true", "false"}),
     "company_logo_in_app": frozenset({"true", "false"}),
->>>>>>> v2.32.3
     "class_warn_blank": frozenset({"true", "false"}),
     "new_lines_taxable": frozenset({"true", "false"}),
     "use_account_numbers": frozenset({"true", "false"}),

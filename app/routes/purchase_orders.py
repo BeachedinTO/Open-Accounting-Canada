@@ -858,16 +858,6 @@ def convert_to_bill(
     terms = (vendor.terms if vendor else None) or "Net 30"
     ap_id = get_ap_account_id(db)  # a missing A/P account is said first (#119)
 
-<<<<<<< HEAD
-    # Round per line so the bill's JE debit matches the rounded AP credit
-    # rebuilt from po.total below.
-    lines = list(po.lines)
-    amounts = [_q(Decimal(str(ln.quantity)) * Decimal(str(ln.rate))) for ln in lines]
-    tax_amount = _q(po.tax_amount or 0)
-    # bsq: with recoverable purchase tax (HST ITCs) the shares are 0 and
-    # `itc` is the whole tax, posted to 1350 instead.
-    tax_shares, itc = purchase_tax_split(db, tax_amount, amounts)
-=======
     # The bill's money comes from this period's amounts, not the whole PO, so
     # a partial bill posts only what is billed now. Tax follows the subtotal
     # at the PO's rate (POs have no per-line tax flag); for a full first bill
@@ -877,8 +867,9 @@ def convert_to_bill(
     tax_rate = Decimal(str(po.tax_rate or 0))
     tax_amount = _q(subtotal * tax_rate)
     total = _q(subtotal + tax_amount)
-    tax_shares = spread(tax_amount, amounts)
->>>>>>> v2.32.3
+    # bsq: with recoverable purchase tax (HST ITCs) the shares are 0 and
+    # `itc` is the whole tax, posted to 1350 instead.
+    tax_shares, itc = purchase_tax_split(db, tax_amount, amounts)
 
     # Where each line posts, decided before anything is written so a refused
     # line leaves no bill behind.
@@ -1025,7 +1016,6 @@ def convert_to_bill(
                 )
 
     if journal_lines:
-<<<<<<< HEAD
         if itc:
             journal_lines.append(
                 {
@@ -1035,9 +1025,7 @@ def convert_to_bill(
                     "description": f"HST input tax credit - PO {po.po_number}",
                 }
             )
-=======
         # A/P takes the net; retainage held rides on 2050 (#553).
->>>>>>> v2.32.3
         journal_lines.append(
             {
                 "account_id": ap_id,

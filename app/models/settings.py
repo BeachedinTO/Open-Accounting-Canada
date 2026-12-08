@@ -96,7 +96,6 @@ DEFAULT_SETTINGS = {
     # next start asks for the password (services/auth.py). Off by default.
     "ask_password_on_start": "false",
     "default_terms": "Net 30",
-<<<<<<< HEAD
     "default_tax_rate": "13",  # bsq: Ontario HST
     # bsq (Canada): "true" posts tax on bills and vendor credits to 1350 HST
     # Recoverable (ITCs) instead of adding it to what the purchase cost.
@@ -108,8 +107,6 @@ DEFAULT_SETTINGS = {
     "invoice_customer_job": "false",
     # bsq: WSIB premium per $100 of insurable earnings (bsq's rate: 4.31)
     "wsib_rate": "0",
-=======
-    "default_tax_rate": "0.0",
     # Construction: the use tax a contractor self-assesses on materials it
     # buys untaxed for a "contractor pays" job, a PERCENT like
     # default_tax_rate. Empty is the default tax rate.
@@ -121,7 +118,6 @@ DEFAULT_SETTINGS = {
     # item that says is_taxable keeps what it says; a tax-exempt customer
     # still makes every line untaxed.
     "new_lines_taxable": "true",
->>>>>>> v2.32.3
     "invoice_prefix": "",
     "invoice_next_number": "1001",
     "estimate_prefix": "E-",
