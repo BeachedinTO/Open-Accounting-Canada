@@ -226,13 +226,8 @@ const SalesReceiptsPage = {
                 <h3 style="margin:16px 0 8px; font-size:14px; color:var(--gray-600);">Line Items</h3>
                 <table class="line-items-table">
                     <thead><tr>
-<<<<<<< HEAD
-                        <th scope="col">Item</th><th scope="col">Description</th><th scope="col" class="col-qty">Qty</th>
-                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="HST applies to this line">HST</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
-=======
                         <th scope="col">Item</th><th scope="col">Description</th>${SalesReceiptsPage.costCells() ? SalesCost.headHtml() : ''}<th scope="col" class="col-qty">Qty</th>
-                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
->>>>>>> v2.32.3
+                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="HST applies to this line">HST</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
                     </tr></thead>
                     <tbody id="sr-lines">
                         ${sr.lines.map((l, i) => SalesReceiptsPage.lineRowHtml(i, l, items)).join('')}

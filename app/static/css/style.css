@@ -4149,7 +4149,6 @@ tbody tr.row--dim > td.amount { color: var(--text-muted); }
     }
 }
 
-<<<<<<< HEAD
 /* bsq: Open Accounting Canada logo — banner on the splash/About box, the
    round emblem beside the name in the top bar. The box can be taller than
    the window now: scroll it, and keep its top (the logo) on screen. */
@@ -4230,7 +4229,7 @@ tbody tr.row--dim > td.amount { color: var(--text-muted); }
 a.home-item { text-decoration: none; }
 .home-item:hover { border-color: var(--panel-border); background: var(--content-bg); }
 .home-item__icon { font-size: 28px; line-height: 1; }
-=======
+
 /* Enter Bill: the vendor's summary beside the form (#601); below the form
    on a narrow window. */
 .bill-with-summary { display: flex; gap: 16px; align-items: flex-start; }
@@ -4382,4 +4381,3 @@ select {
     -webkit-user-select: text;
     user-select: text;
 }
->>>>>>> v2.32.3

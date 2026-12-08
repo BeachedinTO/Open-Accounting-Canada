@@ -212,22 +212,8 @@ const VendorsPage = {
                     </table>`}
             </div>
 
-<<<<<<< HEAD
-            <!-- recent payments -->
-            <div>
-                <h4 style="font-size:11px;text-transform:uppercase;color:var(--text-muted);margin:0 0 4px 0">Recent payments (${payments.length})</h4>
-                <p style="font-size:12px; margin:0 0 6px 0;">Paid this year: <strong>${formatCurrency(paidThisYear)}</strong> &middot; all time: <strong>${formatCurrency(paidAllTime)}</strong>
-                    <a class="btn btn-sm btn-secondary" style="margin-left:8px;" href="/api/vendors/${vendor.id}/payments/csv" download>Save CSV</a></p>
-                ${payments.length === 0 ? '<p style="color:var(--text-muted);font-size:13px;margin:0">No payments yet</p>' :
-                    `<table class="data-table" style="font-size:12px">
-                        <thead><tr><th scope="col">Date</th><th scope="col">Method</th><th scope="col">Cheque #</th><th scope="col" class="amount">Amount</th></tr></thead>
-                        <tbody>${payRows}</tbody>
-                    </table>`}
-            </div>`;
-=======
             <!-- payment history (#569): the three kinds in one list -->
             <div id="vend-history-${id}">${VendorsPage._historyHtml(id, history)}</div>`;
->>>>>>> v2.32.3
 
         // The page's own address (#/vendors/3, App.routes): Back from a
         // report opened below returns here, a reload keeps the page.

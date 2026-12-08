@@ -84,16 +84,10 @@ const App = {
         '/tax':           { page: 'tax',             label: 'HST Return',         render: () => TaxPage.render() },
         // Phase 6: Ambitious
         '/companies':     { page: 'companies',       label: 'Companies',          render: () => CompaniesPage.render() },
-<<<<<<< HEAD
         // bsq: Canadian payroll (payroll_ca.js); the US pages stay in the code
         '/employees':     { page: 'employees',       label: 'Employees',          render: () => PayrollCAPage.renderEmployees() },
         '/payroll':       { page: 'payroll',         label: 'Payroll',            render: () => PayrollCAPage.render() },
-        '/payroll/:id':   { page: 'payroll',         label: 'Pay Run',            render: (id) => App.withDocument(() => PayrollCAPage.render(), () => PayrollCAPage.view(id)) },
-=======
-        '/employees':     { page: 'employees',       label: 'Employees',          render: () => EmployeesPage.render() },
-        '/payroll':       { page: 'payroll',         label: 'Payroll',            render: () => PayrollPage.render() },
-        '/payroll/:id':   { page: 'payroll',         label: 'Pay Run',            document: true, render: (id) => App.withDocument(() => PayrollPage.render(), () => PayrollPage.view(id)) },
->>>>>>> v2.32.3
+        '/payroll/:id':   { page: 'payroll',         label: 'Pay Run',            document: true, render: (id) => App.withDocument(() => PayrollCAPage.render(), () => PayrollCAPage.view(id)) },
         // Tier 1/2/3: Payroll & HR
         '/hr/onboarding':   { page: 'hr-onboarding',   label: 'Onboarding',       render: () => OnboardingPage.render() },
         '/hr/time-entries': { page: 'hr-time-entries', label: 'Time Entries',      render: () => TimeEntriesPage.render() },
@@ -1207,12 +1201,8 @@ const App = {
         'BankingPage.finishReconcile', 'BankingPage.abandonReconcile', 'BankingPage.matchLine', 'BankingPage.showMatch',
         'BankingPage.excludeLine', 'BankingPage.findMatches', 'BankingPage.addAll', 'BankingPage.postLegacy',
         'BankingPage.dismissLegacy', 'BankingPage.syncSimpleFIN', 'BankingPage.disconnectSimpleFIN',
-<<<<<<< HEAD
-        'BankingPage.showSimpleFINHistory', 'BankRulesPage.deleteRule', 'BankRulesPage.applyAll', 'TaxPage.showRecord', 'TaxPage.voidReturn',
-=======
         'BankingPage.showSimpleFINHistory', 'BankingPage.refreshSimpleFIN', 'BankingPage.showSimpleFINMove',
-        'BankingPage.showSimpleFINUpdateToken', 'BankRulesPage.deleteRule', 'BankRulesPage.applyAll', 'TaxPage.showPaySalesTax',
->>>>>>> v2.32.3
+        'BankingPage.showSimpleFINUpdateToken', 'BankRulesPage.deleteRule', 'BankRulesPage.applyAll', 'TaxPage.showRecord', 'TaxPage.voidReturn',
         'ReportsPage.sendCollectionLetters', 'ReportsPage.batchEmailStatements', 'ReportsPage.emailGivingStatements',
         'ReportsPage.applyLateFees', 'ReportsPage.deleteSaved', 'ReportsPage.voidDuplicate',
         'ReportsPage.dismissDuplicate', 'ReportsPage.restoreDuplicate', 'IIFPage.importFile',
@@ -2908,12 +2898,8 @@ const App = {
         const companyEl = $('#status-company');
         if (companyEl) companyEl.textContent = `Company: ${name}`;
         // the window / tab title and the topbar brand say whose books these are
-<<<<<<< HEAD
         document.title = `${name} — Open Accounting Canada`;
-=======
-        document.title = `${name} — SlowBooks Pro 2026`;
         App.setWindowTitle(name);
->>>>>>> v2.32.3
         const brand = $('#topbar-company');
         if (brand) brand.textContent = name;
     },

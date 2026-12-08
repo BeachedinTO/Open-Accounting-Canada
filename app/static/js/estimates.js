@@ -88,20 +88,8 @@ const EstimatesPage = {
                 <strong>Status:</strong> ${statusBadge(est.status)}
                 ${EstimatesPage.voidedNoteHtml(est)}
             </div>
-<<<<<<< HEAD
-            <div class="table-container"><table>
-                <thead><tr><th scope="col">Description</th><th scope="col" class="amount">Qty</th><th scope="col" class="amount">Rate</th><th scope="col" class="amount">Amount</th></tr></thead>
-                <tbody>${linesHtml}</tbody>
-            </table></div>
-            <div class="invoice-totals">
-                <div class="total-row"><span class="label">Subtotal</span><span class="value">${formatCurrency(est.subtotal)}</span></div>
-                <div class="total-row"><span class="label">HST</span><span class="value">${formatCurrency(est.tax_amount)}</span></div>
-                <div class="total-row grand-total"><span class="label">Total</span><span class="value">${formatCurrency(est.total)}</span></div>
-            </div>
-=======
             ${bodyHtml}
             ${construction && est.terms ? `<p style="margin-top:12px;white-space:pre-wrap;"><strong>Terms, inclusions and exclusions</strong>\n${escapeHtml(est.terms)}</p>` : ''}
->>>>>>> v2.32.3
             ${est.notes ? `<p style="margin-top:12px;color:var(--gray-500);">${escapeHtml(est.notes)}</p>` : ''}
             ${InvoicesPage.attachmentsPanelHtml('estimate', est.id)}
             ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('estimate', est.id)}
@@ -362,13 +350,8 @@ const EstimatesPage = {
                 <h3 style="margin:16px 0 8px; font-size:14px; color:var(--gray-600);">Line Items</h3>
                 <div class="table-container table-container--scroll"><table class="line-items-table">
                     <thead><tr>
-<<<<<<< HEAD
-                        <th scope="col">Item</th><th scope="col">Description</th>${CostCodes.headHtml()}<th scope="col" title='Unit cost (budget side)'>Cost</th><th scope="col" class="col-qty">Qty</th>
-                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="HST applies to this line">HST</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
-=======
                         ${lineMarkup ? EstimatesPage.markupHeadHtml() : `<th scope="col">Item</th><th scope="col">Description</th>${EstimatesPage.pkgHead()}${EstimatesPage.kindHead()}${CostCodes.headHtml()}${CostTypes.headHtml()}${EstimatesPage.costHead()}${EstimatesPage.unitHead()}<th scope="col" class="col-qty">Qty</th>
-                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>`}
->>>>>>> v2.32.3
+                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="HST applies to this line">HST</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>`}
                     </tr></thead>
                     <tbody id="est-lines">
                         ${est.lines.map((l, i) => EstimatesPage.lineRowHtml(i, l, items)).join('')}

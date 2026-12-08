@@ -422,19 +422,13 @@ const InvoicesPage = {
                 <tbody>${linesHtml}</tbody>
             </table></div>
             <div class="invoice-totals">
-<<<<<<< HEAD
-                <div class="total-row"><span class="label">Subtotal</span><span class="value">${money(inv.subtotal)}</span></div>
-                <div class="total-row"><span class="label">HST</span><span class="value">${money(inv.tax_amount)}</span></div>
-                <div class="total-row grand-total"><span class="label">Total</span><span class="value">${money(inv.total)}</span></div>
-=======
                 ${zeroTotal ? '' : `<div class="total-row"><span class="label">Subtotal</span><span class="value">${money(inv.subtotal)}</span></div>
-                <div class="total-row"><span class="label">Tax</span><span class="value">${money(inv.tax_amount)}</span></div>
+                <div class="total-row"><span class="label">HST</span><span class="value">${money(inv.tax_amount)}</span></div>
                 <div class="total-row grand-total"><span class="label">Total</span><span class="value">${money(inv.total)}</span></div>`}
                 ${held > 0 && !lineless ? `<div class="total-row"><span class="label">Retainage withheld this period</span><span class="value">-${money(inv.retainage_held)}</span></div>` : ''}
                 ${held < 0 && !lineless ? `<div class="total-row"><span class="label">Retainage reduction this period</span><span class="value">${money((-held).toFixed(2))}</span></div>` : ''}
                 ${Number(inv.retainage_released) && !lineless ? `<div class="total-row"><span class="label">Retainage released</span><span class="value">${money(inv.retainage_released)}</span></div>` : ''}
                 ${(held || Number(inv.retainage_released)) && !(lineless && inv.status === 'void') ? `<div class="total-row"><span class="label">Current payment due</span><span class="value">${money((Number(inv.total) - Number(inv.retainage_held) + Number(inv.retainage_released)).toFixed(2))}</span></div>` : ''}
->>>>>>> v2.32.3
                 <div class="total-row"><span class="label">Paid</span><span class="value">${money(inv.amount_paid)}</span></div>
                 <div class="total-row grand-total"><span class="label">Balance Due</span><span class="value">${money(inv.balance_due)}</span></div>
             </div>
@@ -924,13 +918,8 @@ const InvoicesPage = {
                 <h3 style="margin:16px 0 8px; font-size:14px; color:var(--gray-600);">Line Items</h3>
                 <table class="line-items-table">
                     <thead><tr>
-<<<<<<< HEAD
-                        <th scope="col">Item</th><th scope="col">Description</th>${InvoicesPage.lineClasses() ? Nonprofit.classHeadHtml() : ''}<th scope="col" class="col-qty">Qty</th>
-                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="HST applies to this line">HST</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
-=======
                         <th scope="col">Item</th><th scope="col">Description</th>${InvoicesPage.lineClasses() ? Nonprofit.classHeadHtml() : ''}${InvoicesPage.costCells() ? SalesCost.headHtml() : ''}<th scope="col" class="col-qty">Qty</th>
-                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
->>>>>>> v2.32.3
+                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="HST applies to this line">HST</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
                     </tr></thead>
                     <tbody id="inv-lines">
                         ${inv.lines.map((l, i) => InvoicesPage.lineRowHtml(i, l, items)).join('')}
@@ -957,15 +946,12 @@ const InvoicesPage = {
                 </div>
             </form>`, { onClose: () => PendingFiles.discard() });
         if (!id && inv.customer_id) InvoicesPage.customerSelected(inv.customer_id);
-<<<<<<< HEAD
         else if (id && inv.customer_id) InvoicesPage.checkBillable(inv.customer_id, true);
-=======
         // the Tax exempt switch follows a change of job (#864)
         TaxExempt.watchJob($('#invoice-form'), () => InvoicesPage.recalc());
         // opened from a grant's page (a nonprofit's): the switch starts at
         // that grant's
         if (!id && inv.job_id && Terms.isNonprofit()) TaxExempt.followJob($('#invoice-form'), () => InvoicesPage.recalc());
->>>>>>> v2.32.3
         // the totals carry the document's currency; follow a change of it
         $('#invoice-form [name="currency"]')?.addEventListener('change', () => InvoicesPage.recalc());
         typeof LineOrder !== 'undefined' && LineOrder.attach('#inv-lines', { add: () => InvoicesPage.addLine(), changed: () => InvoicesPage.recalc() });
@@ -1206,12 +1192,8 @@ const InvoicesPage = {
         // code and type do (#1055); the data attributes still hold them
         // where no cell is drawn.
         const dim = (v) => (v == null ? '' : escapeHtml(String(v)));
-<<<<<<< HEAD
-        return `<tr data-line="${idx}" data-job-id="${dim(line.job_id)}" data-class-id="${dim(line.class_id)}" data-cost-code-id="${dim(line.cost_code_id)}"${line.billable_cost_id ? ` data-billable-cost-id="${dim(line.billable_cost_id)}" title="A billable cost"` : ''}${line.billable_time_id ? ` data-billable-time-id="${dim(line.billable_time_id)}" title="Billable time"` : ''}>
-=======
         const costAttrs = InvoicesPage.costCells() ? SalesCost.dataAttrs(line) : `data-cost-code-id="${dim(line.cost_code_id)}" data-cost-type="${dim(line.cost_type)}"`;
-        return `<tr data-line="${idx}" data-job-id="${dim(line.job_id)}" data-class-id="${dim(line.class_id)}" ${costAttrs}>
->>>>>>> v2.32.3
+        return `<tr data-line="${idx}" data-job-id="${dim(line.job_id)}" data-class-id="${dim(line.class_id)}" ${costAttrs}${line.billable_cost_id ? ` data-billable-cost-id="${dim(line.billable_cost_id)}" title="A billable cost"` : ''}${line.billable_time_id ? ` data-billable-time-id="${dim(line.billable_time_id)}" title="Billable time"` : ''}>
             <td><select class="line-item" onchange="InvoicesPage.itemSelected(${idx})">
                 ${ItemQuickAdd.options(items, line.item_id)}</select></td>
             <td><input class="line-desc" value="${escapeHtml(line.description || '')}"></td>
@@ -1234,18 +1216,13 @@ const InvoicesPage = {
 
     removeLine(idx) {
         const row = $(`[data-line="${idx}"]`);
-<<<<<<< HEAD
         const freed = row && (row.dataset.billableCostId || row.dataset.billableTimeId);
-        if (row) row.remove();
-        InvoicesPage.recalc();
+        // the shared Remove line: names follow, and the keyboard stays on the form
+        if (!row || !LineOrder.removeLine(row, () => InvoicesPage.recalc())) InvoicesPage.recalc();
         // a billable cost taken off the invoice can be chosen again
         if (freed && !document.querySelector('#invoice-form')?.dataset.editing) {
             InvoicesPage.checkBillable($('#inv-customer-select')?.value, true);
         }
-=======
-        // the shared Remove line: names follow, and the keyboard stays on the form
-        if (!row || !LineOrder.removeLine(row, () => InvoicesPage.recalc())) InvoicesPage.recalc();
->>>>>>> v2.32.3
     },
 
     itemSelected(idx) {
@@ -1321,13 +1298,9 @@ const InvoicesPage = {
                 // save clears it (the server refuses one it is asked to keep)
                 job_id: JobPicker.ownJob(form, row.dataset.jobId ? parseInt(row.dataset.jobId) : null),
                 class_id: InvoicesPage.lineClassFromRow(row),
-<<<<<<< HEAD
-                cost_code_id: row.dataset.costCodeId ? parseInt(row.dataset.costCodeId) : null,
+                ...InvoicesPage.lineCostFromRow(row, form),
                 ...(row.dataset.billableCostId ? { billable_cost_id: parseInt(row.dataset.billableCostId) } : {}),
                 ...(row.dataset.billableTimeId ? { billable_time_id: parseInt(row.dataset.billableTimeId) } : {}),
-=======
-                ...InvoicesPage.lineCostFromRow(row, form),
->>>>>>> v2.32.3
                 line_order: i,
             });
         });

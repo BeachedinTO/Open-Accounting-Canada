@@ -73,15 +73,11 @@ const VendorCreditsPage = {
     _vendors: [],
     lineCount: 0,
 
-<<<<<<< HEAD
-    async showForm() {
-        const hstPct = typeof bsqPurchaseHstPercent === 'function' ? await bsqPurchaseHstPercent() : 0;
-=======
     // `keepIds`: the accounts a replaced credit's lines already post to, kept
     // in the picker whatever their type or state (#745); the filter leaves
     // every other inactive account out
     async showForm(...keepIds) {
->>>>>>> v2.32.3
+        const hstPct = typeof bsqPurchaseHstPercent === 'function' ? await bsqPurchaseHstPercent() : 0;
         const [vendors, items, accounts] = await Promise.all([
             API.get('/vendors?active_only=true'),
             API.get('/items?active_only=true'),

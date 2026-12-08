@@ -679,7 +679,6 @@ const SettingsPage = {
                             <input name="default_tax_rate" type="number" min="0" max="100" step="0.0001"
                                 title="A percent from 0 to 100, up to four decimal places: 8.875 means 8.875%"
                                 value="${escapeHtml(SettingsPage._ratePercent(s.default_tax_rate))}"></div>
-<<<<<<< HEAD
                         <div class="form-group"><label>Tax on Purchases</label>
                             <select name="purchase_tax_recoverable"
                                 title="Recoverable: tax on bills and vendor credits posts to 1350 HST Recoverable (ITCs), to claim on the HST return">
@@ -690,7 +689,6 @@ const SettingsPage = {
                             <input name="wsib_rate" type="number" min="0" max="100" step="0.01"
                                 title="Your WSIB premium rate, e.g. 4.31. Each pay run charges it on gross pay as an employer cost."
                                 value="${escapeHtml(s.wsib_rate || '0')}"></div>
-=======
                         ${s.company_type === 'construction' ? `<div class="form-group"><label for="use-tax-rate">Use tax rate (%)</label>
                             <input id="use-tax-rate" name="use_tax_rate" type="number" min="0" max="100" step="0.0001"
                                 title="What material bills on a job whose contractor pays the tax accrue to Use Tax Payable. Blank: the default tax rate."
@@ -708,7 +706,6 @@ const SettingsPage = {
                                 Refuse a sale of more than is on hand
                             </label>
                         </div>
->>>>>>> v2.32.3
                         <div class="form-group"><label>${`${T('Invoice')} Prefix`}</label>
                             <input name="invoice_prefix" value="${escapeHtml(s.invoice_prefix || '')}" placeholder="e.g. INV-"></div>
                         <div class="form-group"><label>${`Next ${T('Invoice')} #`}</label>

@@ -601,11 +601,7 @@ const JobsPage = {
         }
         const listed = { invoice: T('Invoice'), bill: 'Bill', expense: 'Expense', cc_charge: 'Card charge', manual: 'Journal',
             credit_memo: 'Credit memo', vendor_credit: 'Vendor credit', vendor_credit_void: 'Void vendor credit',
-<<<<<<< HEAD
-            sales_receipt: 'Sales receipt', deposit: 'Deposit', check: 'Cheque',
-            job_cost: `${T('Job')} cost`, job_cost_void: `Void ${T('Job').toLowerCase()} cost`, expense_void: 'Void expense', bill_void: 'Void bill' }[t] || (t || 'Entry');
-=======
-            sales_receipt: Terms.text('Sales receipt'), deposit: 'Deposit', check: 'Check',
+            sales_receipt: Terms.text('Sales receipt'), deposit: 'Deposit', check: 'Cheque',
             job_cost: `${T('Job')} cost`, job_cost_void: `Void ${T('Job').toLowerCase()} cost`, expense_void: 'Void expense', bill_void: 'Void bill', payroll: 'Payroll', payroll_void: 'Void payroll' }[t];
         if (listed) return listed;
         if (!t) return 'Entry';
@@ -616,7 +612,6 @@ const JobsPage = {
     // capital past its first letter (a name such as QuickBooks).
     _inSentence(word) {
         return /[A-Z]/.test(word.slice(1)) ? word : word.toLowerCase();
->>>>>>> v2.32.3
     },
 
     async toggle(key) { JobsPage._open.has(key) ? JobsPage._open.delete(key) : JobsPage._open.add(key); await JobsPage.setTab('costs'); },

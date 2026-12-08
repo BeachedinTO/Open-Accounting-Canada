@@ -750,17 +750,11 @@
             'style="background:#fff;color:#111;padding:28px 28px 24px;border-radius:8px;' +
             'min-width:380px;max-width:440px;width:100%;' +
             'box-shadow:0 20px 60px rgba(0,0,0,0.4);">' +
-<<<<<<< HEAD
-            '<h2 style="margin:0 0 6px;font-size:22px;">Set up Open Accounting Canada</h2>' +
-            '<p style="margin:0 0 8px;color:#555;font-size:13px;line-height:1.5;">' +
-            "Just enough to get you in. You can configure everything else later." +
-            "</p>" +
-=======
             // The setup's teaching lines sit behind one tortoise beside its
             // heading (#977): the lead, the Settings line and Legal entity.
             '<div style="display:flex;align-items:center;gap:4px;margin:0 0 8px;">' +
-            '<h2 style="margin:0;font-size:22px;">Set up SlowBooks Pro 2026</h2>' +
-            hintList("Set up SlowBooks Pro 2026", [
+            '<h2 style="margin:0;font-size:22px;">Set up Open Accounting Canada</h2>' +
+            hintList("Set up Open Accounting Canada", [
                 { text: "Just enough to get you in. You can configure everything else later." },
                 {
                     text:
@@ -776,7 +770,6 @@
                 },
             ]) +
             "</div>" +
->>>>>>> v2.32.3
             existingNotice +
             // On a served host the setup form is one choice among the
             // companies, like the sign-in: a company nobody has set up yet,

@@ -334,13 +334,7 @@ const PaymentsPage = {
                         <input name="amount" class="money" type="number" step="0.01" min="0.01" required oninput="PaymentsPage._autoApply()"></div>
                     <div class="form-group"><label>Method</label>
                         <select name="method">
-<<<<<<< HEAD
-                            <option value="">--</option>
-                            <option value="Check">Cheque</option><option>Cash</option>
-                            <option>Credit Card</option><option value="ACH/EFT">E-transfer / EFT</option><option>Other</option>
-=======
                             <option value="">--</option>${methodOpts}
->>>>>>> v2.32.3
                         </select></div>
                     <div class="form-group"><label>Cheque #</label>
                         <input name="check_number"></div>

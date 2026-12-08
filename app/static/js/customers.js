@@ -280,8 +280,6 @@ const CustomersPage = {
 
             ${creditsHtml}
 
-<<<<<<< HEAD
-=======
             ${subsHtml}
 
             <!-- reseller permits -->
@@ -289,7 +287,6 @@ const CustomersPage = {
                 <h4 style="font-size:11px;text-transform:uppercase;color:var(--text-muted);margin:0 0 4px 0">Reseller permits</h4>
                 ${permitsBody}
             </div>
->>>>>>> v2.32.3
 
             <!-- jobs (projects) -->
             <div style="margin-bottom:14px">

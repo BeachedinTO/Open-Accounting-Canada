@@ -15,16 +15,16 @@ const CCChargesPage = {
             html += '<div class="empty-state"><p>No credit card charges recorded yet</p></div>';
         } else {
             html += `<div class="table-container"><table>
-                <thead><tr><th scope="col">Date</th><th scope="col">Reference</th><th scope="col">Payee</th><th scope="col">Account</th><th scope="col">Card</th>
+                <thead><tr><th scope="col">Date</th><th scope="col">Payee</th><th scope="col">Account</th><th scope="col">Card</th><th scope="col">Reference</th>
                 <th scope="col" class="amount">HST</th><th scope="col" class="amount">Amount</th><th scope="col"></th></tr></thead><tbody>`;
             for (const c of charges) {
                 const voided = c.status === 'void';
                 html += `<tr style="${voided ? 'color:var(--gray-400); text-decoration:line-through;' : ''}">
                     <td>${formatDate(c.date)}</td>
-                    <td>${escapeHtml(c.reference || '')}</td>
                     <td>${escapeHtml(c.description || '')}</td>
                     <td>${escapeHtml(c.account_name || '')}</td>
                     <td>${escapeHtml(c.card_account_name || '')}</td>
+                    <td>${escapeHtml(c.reference || '')}</td>
                     <td class="amount">${c.tax_amount ? formatCurrency(c.tax_amount) : ''}</td>
                     <td class="amount">${formatCurrency(c.amount)}</td>
                     <td style="text-decoration:none;"><button class="btn btn-sm btn-secondary" onclick="CCChargesPage.showFiles(${c.id})">Files</button>
@@ -52,24 +52,16 @@ const CCChargesPage = {
             `<option value="${a.id}" ${String(a.id) === startCard ? 'selected' : ''}>${accountLabel(a)}</option>`
         ).join('');
         const classGroup = await classFormGroupHtml();
-<<<<<<< HEAD
         // bsq: the type of expense and the customer go on each line, the
         // same lines as the Expenses form
         await CustomerJob.load();
         const hstOn = await HstField.enabled();
         const vendors = await API.get('/vendors?active_only=true').catch(() => []);
         const payeeList = `<datalist id="cc-payees">${vendors.map(v => `<option value="${escapeHtml(v.name)}">`).join('')}</datalist>`;
-
-        openModal('Enter Credit Card Charge', `
-            <form id="cc-form" onsubmit="CCChargesPage.save(event)">
-=======
-        const jobGroup = await jobFormGroupHtml(null);
-        const acctOpts = PurchaseAccounts.options(accounts);
         PendingFiles.reset();  // files attached before the first save (#796)
 
         openModal('Enter Credit Card Charge', `
-            <form onsubmit="CCChargesPage.save(event)" onkeydown="CCChargesPage._keys(event)">
->>>>>>> v2.32.3
+            <form id="cc-form" onsubmit="CCChargesPage.save(event)" onkeydown="CCChargesPage._keys(event)">
                 <div class="form-grid">
                     <div class="form-group"><label>Date *</label>
                         <input name="date" type="date" required value="${todayISO()}"></div>
@@ -77,36 +69,25 @@ const CCChargesPage = {
                         <input name="payee" list="cc-payees" autocomplete="off">${payeeList}</div>
                     <div class="form-group"><label>Card *</label>
                         <select name="card_account_id" required>${cardOpts}</select></div>
-<<<<<<< HEAD
                     <div class="form-group"><label>Amount charged (with HST) *</label>
-                        <input name="amount" type="number" step="0.01" required title="Filled in from the lines and HST; type over it to enter the total from the statement"></div>
+                        <input name="amount" class="money" type="number" step="0.01" required title="Filled in from the lines and HST; type over it to enter the total from the statement"></div>
                     ${HstField.html(hstOn)}
-=======
-                    <div class="form-group"><label>Amount *</label>
-                        <input name="amount" class="money" type="number" step="0.01" required></div>
->>>>>>> v2.32.3
                     <div class="form-group"><label>Reference</label>
                         <input name="reference"></div>
                     ${classGroup}${Nonprofit.functionFormGroupHtml()}
                     <div class="form-group full-width"><label>Memo</label>
                         <textarea name="memo" rows="1"></textarea></div>
                 </div>
-<<<<<<< HEAD
                 ${SplitPurchase.tableHtml(accounts, '')}
-=======
                 ${PendingFiles.stripHtml()}
->>>>>>> v2.32.3
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Save Charge</button>
                     <button type="submit" class="btn btn-primary" data-write data-save-new
                         title="Save this charge and start the next one on the same card (Ctrl+Enter)" aria-keyshortcuts="Control+Enter">Save &amp; New</button>
                 </div>
-<<<<<<< HEAD
-            </form>`, { wide: true });
+            </form>`, { wide: true, onClose: () => PendingFiles.discard() });
         SplitPurchase.wire(document.getElementById('cc-form'));
-=======
-            </form>`, { onClose: () => PendingFiles.discard() });
     },
 
     // The card a statement's charges go on, picked once for the batch
@@ -137,62 +118,60 @@ const CCChargesPage = {
     async replace(id) {
         const entry = await API.get(`/journal/${id}`);
         if (entry.voided) { toast('This charge is void; there is nothing to change.', 'error'); return; }
-        const spent = (entry.lines || []).find(l => l.debit > 0) || {};
-        await CCChargesPage.showForm(spent.account_id);
+        // the debit lines are the expense lines, and 1350 is the HST
+        const accounts = await API.get('/accounts');
+        const itc = accounts.find(a => a.account_number === '1350');
+        const debits = (entry.lines || []).filter(l => l.debit > 0);
+        const spent = debits.filter(l => !itc || l.account_id !== itc.id);
+        const hst = debits.filter(l => itc && l.account_id === itc.id).reduce((sum, l) => sum + Number(l.debit), 0);
+        await CCChargesPage.showForm(...spent.map(l => l.account_id));
         const form = document.querySelector('#modal-body form');
         if (!form) return;
         const card = (entry.lines || []).find(l => l.credit > 0) || {};
         const payee = (entry.description || '').startsWith('CC Charge: ') ? entry.description.slice(11) : '';
         Replace.set(form, 'date', entry.date);
         Replace.set(form, 'payee', payee);
-        Replace.set(form, 'account_id', spent.account_id);
         Replace.set(form, 'card_account_id', card.account_id);
-        Replace.set(form, 'amount', Number(spent.debit || 0).toFixed(2));
+        Replace.set(form, 'amount', Number(card.credit || 0).toFixed(2));
+        form.amount.dataset.manual = '1';
+        if (form.tax_amount) { form.tax_amount.value = hst ? hst.toFixed(2) : ''; form.tax_amount.dataset.manual = '1'; }
+        SplitPurchase.fillRows(form, spent.map(l => ({ account_id: l.account_id, amount: l.debit, memo: l.description, job_id: l.job_id })), hst > 0);
         Replace.set(form, 'reference', entry.reference || '');
-        Replace.set(form, 'memo', spent.description && spent.description !== payee ? spent.description : '');
+        Replace.set(form, 'memo', '');
         Replace.set(form, 'class_id', entry.class_id || '');
-        Replace.set(form, 'job_id', entry.job_id || '');
-        if (spent.function) Replace.set(form, 'function', spent.function);
+        if (spent[0] && spent[0].function) Replace.set(form, 'function', spent[0].function);
+        SplitPurchase.recalc(form);
         Replace.mark(form, 'cc_charge', id);
         // an edit keeps its own card and is one charge: no Save & New (#1011)
         form.querySelector('[data-save-new]')?.remove();
->>>>>>> v2.32.3
     },
 
     async save(e) {
         e.preventDefault();
         const form = e.target;
-<<<<<<< HEAD
-        if (!(await ClassWarn.ok(form))) return;
-        const split = SplitPurchase.collect(form);
-        if (split.error) { toast(split.error, 'error'); return; }
-=======
         const replacing = typeof Replace !== 'undefined' && Replace.replacing(form);
         // Save & New (#1011): the same charge, then a blank form for the next
         const andNew = !replacing && !!(e.submitter && e.submitter.hasAttribute && e.submitter.hasAttribute('data-save-new'));
+        const split = SplitPurchase.collect(form);
+        if (split.error) { toast(split.error, 'error'); return; }
         // one save at a time: Ctrl+Enter pressed twice posts one charge
         if (CCChargesPage._saving) return;
         CCChargesPage._saving = true;
->>>>>>> v2.32.3
         try {
             if (!(await TxnWarn.ok(form))) return;
             if (!(await ClassWarn.ok(form))) return;
             const r = await API.post('/cc-charges' + (typeof Replace === 'undefined' ? '' : Replace.suffix(form)), {
                 date: form.date.value,
                 payee: form.payee.value || null,
-                card_account_id: parseInt(form.card_account_id.value),
                 lines: split.lines,
-                amount: parseFloat(form.amount.value),
                 tax_amount: HstField.value(form),
+                card_account_id: parseInt(form.card_account_id.value),
+                amount: parseFloat(form.amount.value),
                 reference: form.reference.value || null,
                 memo: form.memo.value || null,
                 class_id: classIdFromForm(form),
                 ...Nonprofit.formPayload(form),
-<<<<<<< HEAD
-=======
-                job_id: jobIdFromForm(form),
                 pending_attachments: PendingFiles.ids(),
->>>>>>> v2.32.3
             });
             PendingFiles.saved();
             if (replacing) toastPosted(`Charge voided and replaced by charge #${r.transaction_id}`);

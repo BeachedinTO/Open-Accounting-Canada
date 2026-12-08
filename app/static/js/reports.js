@@ -390,27 +390,6 @@ const ReportsPage = {
             <div class="page-header"><h2>Reports</h2></div>
             <div class="card-grid" id="starred-reports" style="margin-bottom:20px;">${ReportsPage._starredGrid()}</div>
             ${savedHtml}
-<<<<<<< HEAD
-            <div class="card-grid">
-                ${Terms.isNonprofit() ? ReportsPage._nonprofitCards() : card('profit-loss', T('Profit & Loss'), Terms.text('Income vs expenses for a period'))}
-                ${card('profit-loss-by-class', T('P&L by Class'), Terms.text('Income vs expenses split by class'))}
-                ${card('profit-loss-unclassified', `${T('P&L')} Unclassified`, Terms.text('Income and expenses with no class yet — the end-of-month cleanup list'))}
-                ${card('job-budget-vs-actual', T('Job Budget vs Actual'), Terms.text('Budget, committed, actual, projected, variance per job'))}
-                ${card('job-profitability', T('Job Profitability'), Terms.text('Income, costs and margin per job'))}
-                ${card('profit-loss-by-job', `${T('P&L')} by ${T('Job')}`, Terms.text('Every account down the side, a column per job'))}
-                ${card('financial-statements', 'Financial Statements Pack (PDF)', Terms.text('Profit & Loss + Balance Sheet + Trial Balance, one audit-ready PDF'))}
-                ${card('fixed-asset-reconciliation', 'Fixed Asset Reconciliation', 'Register totals vs GL by asset type')}
-                ${Terms.isNonprofit() ? '' : card('balance-sheet', T('Balance Sheet'), Terms.text('Assets, liabilities, and equity'))}
-                ${card('ar-aging', T('A/R Aging'), 'Outstanding receivables by age')}
-                ${card('ap-aging', 'A/P Aging', 'Outstanding payables by age')}
-                ${card('sales-tax', 'HST Collected', 'HST charged, by invoice')}
-                ${card('general-ledger', 'General Ledger', 'All journal entries by account')}
-                ${card('income-by-customer', T('Income by Customer'), Terms.isNonprofit() ? 'Contribution totals per donor' : 'Sales totals per customer')}
-                ${card('customer-statement', T('Customer Statement'), Terms.text('Invoice/payment history PDF'))}
-                ${card('trial-balance', 'Trial Balance', 'Debits and credits by account')}
-                ${card('cash-flow', 'Cash Flow', 'Operating, investing, financing')}
-                ${card('budget-vs-actual', 'Budget vs Actual', 'Monthly budget variance analysis')}
-=======
             <div style="display:flex; align-items:center; gap:10px; margin:0 0 8px;">
                 <button type="button" class="btn btn-sm btn-secondary" id="all-reports-toggle" aria-expanded="${open}" aria-controls="all-reports" onclick="ReportsPage.toggleAll()">${open ? '▾' : '▸'} All reports</button>
             </div>
@@ -451,7 +430,7 @@ const ReportsPage = {
             ...(Terms.isNonprofit() ? [] : [card('balance-sheet', T('Balance Sheet'), Terms.text('Assets, liabilities, and equity'))]),
             card('ar-aging', T('A/R Aging'), 'Outstanding receivables by age'),
             card('ap-aging', 'A/P Aging', 'Outstanding payables by age'),
-            card('sales-tax', 'Sales Tax', 'Tax collected by invoice'),
+            card('sales-tax', 'HST Collected', 'HST charged, by invoice'),
             card('general-ledger', 'General Ledger', 'All journal entries by account'),
             card('income-by-customer', T('Income by Customer'), Terms.isNonprofit() ? 'Contribution totals per donor' : 'Sales totals per customer'),
             card('past-customers', Terms.text('Past customers'), Terms.text('Past customers: a mailing list by service address and last job date')),
@@ -467,7 +446,6 @@ const ReportsPage = {
             card('reclassify', 'Reclassify Transactions', 'Move many lines from one account to another, or onto a class, as one audited change'),
             card('possible-duplicates', 'Possible Duplicates', 'Bank and card entries that look entered twice: same amount, same or similar payee, a few days apart'),
             card('cash-flow', 'Cash Flow', 'Operating, investing, financing'),
-            card('1099-summary', '1099 Summary', 'Vendor payments for 1099 filing'),
             card('budget-vs-actual', 'Budget vs Actual', 'Monthly budget variance analysis'),
         ];
         // The job reports are construction-only cards (a Business or
@@ -560,7 +538,6 @@ const ReportsPage = {
             return `<div class="report-section" data-section="${s.key}">
                 <h3 id="report-section-${s.key}" class="report-section-head" style="font-size:13px; text-transform:uppercase; letter-spacing:0.5px; color:var(--text-muted); margin:16px 0 8px;">${escapeHtml(s.head)}</h3>
                 <div class="card-grid" aria-labelledby="report-section-${s.key}">${mine.map(c => c.html).join('')}</div>
->>>>>>> v2.32.3
             </div>`;
         }).join('');
     },
@@ -2149,14 +2126,9 @@ const ReportsPage = {
     },
 
     async salesTax(prefill) {
-<<<<<<< HEAD
-        await ReportsPage.openPeriodModal("HST Collected", "this_year_to_date", async (_period, range) => {
-            const data = await API.get(`/reports/sales-tax?start_date=${range.start}&end_date=${range.end}`);
-=======
         const basisOpts = ReportsPage._basisOpts(prefill);
-        await ReportsPage.openPeriodModal("Sales Tax Report", ReportsPage.defaultPeriod(), async (_period, range, params) => {
+        await ReportsPage.openPeriodModal("HST Collected", ReportsPage.defaultPeriod(), async (_period, range, params) => {
             const data = await API.get(`/reports/sales-tax?start_date=${range.start}&end_date=${range.end}${ReportsPage._basisQs(params)}`);
->>>>>>> v2.32.3
             // Credit memos come back as negative rows; a document with
             // nothing taxable shows no rate rather than "8.25%, $0.00".
             const rows = data.items.map(i =>
@@ -2399,11 +2371,7 @@ const ReportsPage = {
             return `${ReportsPage._exportButtons('income-by-customer', qs)}
                 <p style="margin-bottom:12px; color:var(--gray-500);">${formatDate(data.start_date)} &mdash; ${formatDate(data.end_date)}${ReportsPage._basisWords(data)}. ${hint(escapeHtml(Terms.text('Sales is what was sold, before tax, and ties to the income on the Profit & Loss for the same dates. On the accrual basis a credit memo takes its credit off Sales on its date.')), T('Income by Customer'))}</p>
                 <div class="table-container"><table>
-<<<<<<< HEAD
-                    <thead><tr><th scope="col">${T('Customer')}</th><th scope="col" class="amount">${T('Invoices')}</th><th scope="col" class="amount">Sales</th><th scope="col" class="amount">HST</th><th scope="col" class="amount">Paid</th><th scope="col" class="amount">Balance</th></tr></thead>
-                    <tbody>${rows || '<tr><td colspan="6" style="text-align:center; color:var(--gray-400);">No sales data</td></tr>'}</tbody>
-=======
-                    <thead><tr><th scope="col">${T('Customer')}</th><th scope="col" class="amount">${escapeHtml(T('Invoices & Receipts'))}</th><th scope="col" class="amount">Sales</th>${otherHead}<th scope="col" class="amount">Sales Tax</th><th scope="col" class="amount">Paid</th><th scope="col" class="amount">${escapeHtml(data.balance_heading || 'Balance')}</th></tr></thead>
+                    <thead><tr><th scope="col">${T('Customer')}</th><th scope="col" class="amount">${escapeHtml(T('Invoices & Receipts'))}</th><th scope="col" class="amount">Sales</th>${otherHead}<th scope="col" class="amount">HST</th><th scope="col" class="amount">Paid</th><th scope="col" class="amount">${escapeHtml(data.balance_heading || 'Balance')}</th></tr></thead>
                     <tbody>${rows || `<tr><td colspan="${cols}" style="text-align:center; color:var(--gray-400);">No sales data</td></tr>`}</tbody>
                 </table></div>
                 ${data.row_rule ? `<p class="report-note" style="margin-top:8px; color:var(--gray-500);">${escapeHtml(Terms.text(data.row_rule))}</p>` : ''}`;
@@ -2514,7 +2482,6 @@ const ReportsPage = {
                 <div class="table-container"><table>
                     <thead><tr><th scope="col">${T('Customer')}</th><th scope="col">Company</th><th scope="col">Phone</th><th scope="col">Service address</th><th scope="col">${Terms.text('First job')}</th><th scope="col">${Terms.text('Last job')}</th><th scope="col" class="amount">${T('Jobs')}</th><th scope="col" class="amount">Lifetime sales</th><th scope="col">${Terms.text('Last job')}</th></tr></thead>
                     <tbody>${rows}</tbody>
->>>>>>> v2.32.3
                 </table></div>`;
             ReportsPage._refocusRow(content);
         } catch (err) {

@@ -191,11 +191,8 @@ const BillsPage = {
     _checkMemoHtml(p) {
         const byCheck = !p.method || p.method === 'check' || !!p.check_number;
         if (p.is_voided || !byCheck) return '';
-<<<<<<< HEAD
-        return `<button class="btn btn-sm btn-secondary" onclick="window.open('/api/checks/print?bill_payment_id=${p.id}','_blank')">Print Cheque</button> `;
-=======
         return `<div class="form-group" style="margin-bottom:12px;">
-                <label for="bill-payment-memo">Check memo</label>
+                <label for="bill-payment-memo">Cheque memo</label>
                 <input id="bill-payment-memo" value="${escapeHtml(p.notes || '')}" ${typeof App !== 'undefined' && App.isLocked && App.isLocked() ? 'disabled' : ''}>
             </div>`;
     },
@@ -224,7 +221,7 @@ const BillsPage = {
         // (the read-only role: the memo field is locked for it below)
         const saves = withMemo && !(typeof App !== 'undefined' && App.isLocked && App.isLocked());
         const open = saves ? `BillsPage.printPaymentCheck(${p.id}, '${url}')` : `window.open('${url}','_blank')`;
-        return `<button class="btn btn-sm btn-secondary" onclick="${open}">Print Check</button> `;
+        return `<button class="btn btn-sm btn-secondary" onclick="${open}">Print Cheque</button> `;
     },
 
     // ==== Print Checks: the checks Pay Bills wrote, in one go (#603) ====
@@ -252,8 +249,8 @@ const BillsPage = {
         const on = c => !!ticked && ticked.has(c.bill_payment_id);
         const rows = list.checks.map(c => `
             <tr class="batch-check-row" data-id="${c.bill_payment_id}">
-                <td><input type="checkbox" class="batch-check"${on(c) ? ' checked' : ''} aria-label="Print the check to ${escapeHtml(c.payee)}" onchange="BillsPage.renumberChecks()"></td>
-                <td><input class="batch-number" inputmode="numeric" style="width:90px;" aria-label="Check number for ${escapeHtml(c.payee)}"></td>
+                <td><input type="checkbox" class="batch-check"${on(c) ? ' checked' : ''} aria-label="Print the cheque to ${escapeHtml(c.payee)}" onchange="BillsPage.renumberChecks()"></td>
+                <td><input class="batch-number" inputmode="numeric" style="width:90px;" aria-label="Cheque number for ${escapeHtml(c.payee)}"></td>
                 <td>${escapeHtml(c.payee)}</td>
                 <td>${formatDate(c.date)}</td>
                 <td class="amount">${formatCurrency(c.amount)}</td>
@@ -261,21 +258,21 @@ const BillsPage = {
             </tr>`).join('');
         const body = list.checks.length
             ? `<div class="table-container"><table>
-                    <thead><tr><th scope="col" style="width:30px;"><input type="checkbox" id="batch-select-all"${list.checks.every(on) ? ' checked' : ''} aria-label="Select all" title="Select all" onchange="BillsPage.toggleAllChecks()"></th><th scope="col">Check #</th><th scope="col">Pay to</th>
+                    <thead><tr><th scope="col" style="width:30px;"><input type="checkbox" id="batch-select-all"${list.checks.every(on) ? ' checked' : ''} aria-label="Select all" title="Select all" onchange="BillsPage.toggleAllChecks()"></th><th scope="col">Cheque #</th><th scope="col">Pay to</th>
                     <th scope="col">Date</th><th scope="col" class="amount">Amount</th><th scope="col">Memo</th></tr></thead>
                     <tbody>${rows}</tbody></table></div>`
-            : '<p style="color:var(--text-muted);">No checks are waiting to be printed on this account. Pay Bills by check with Check # left blank to queue them here.</p>';
+            : '<p style="color:var(--text-muted);">No cheques are waiting to be printed on this account. Pay Bills by cheque with Cheque # left blank to queue them here.</p>';
         return `
             <div class="form-grid">
                 <div class="form-group"><label for="batch-account">Bank account</label>
                     <select id="batch-account" onchange="BillsPage.showPrintChecks(this.value)">${opts}</select></div>
-                <div class="form-group"><label for="batch-start">Starting check #</label>
+                <div class="form-group"><label for="batch-start">Starting cheque #</label>
                     <input id="batch-start" inputmode="numeric" value="${escapeHtml(list.next_check_number)}" oninput="BillsPage.renumberChecks()"></div>
             </div>
             ${body}
             <div class="form-actions">
                 <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
-                ${list.checks.length ? '<button type="button" id="batch-print" class="btn btn-primary" onclick="BillsPage.printSelectedChecks()">Print Checks</button>' : ''}
+                ${list.checks.length ? '<button type="button" id="batch-print" class="btn btn-primary" onclick="BillsPage.printSelectedChecks()">Print Cheques</button>' : ''}
             </div>`;
     },
 
@@ -287,10 +284,10 @@ const BillsPage = {
             const accounts = await API.get('/accounts?bank=1&active_only=true');
             const banks = accounts.filter(a => a.bank_kind === 'bank');
             const id = accountId || (banks[0] && banks[0].id);
-            if (!id) { toast('There is no bank account to print checks on', 'error'); return; }
+            if (!id) { toast('There is no bank account to print cheques on', 'error'); return; }
             const list = await API.get(`/checks/unprinted?bank_account_id=${id}`);
             const ticked = new Set((tickIds || []).map(x => parseInt(x)));
-            openModal('Print Checks', BillsPage._printChecksHtml(banks, id, list, ticked));
+            openModal('Print Cheques', BillsPage._printChecksHtml(banks, id, list, ticked));
             BillsPage.renumberChecks();
         } catch (err) { toast(err.message, 'error'); }
     },
@@ -320,8 +317,8 @@ const BillsPage = {
         const checks = [...document.querySelectorAll('.batch-check-row')]
             .filter(r => r.querySelector('.batch-check').checked)
             .map(r => ({ bill_payment_id: parseInt(r.dataset.id), check_number: r.querySelector('.batch-number').value.trim() }));
-        if (!checks.length) { toast('Check the checks to print', 'error'); return; }
-        if (checks.some(c => !/^\d+$/.test(c.check_number))) { toast('Every check to print needs a number (digits only)', 'error'); return; }
+        if (!checks.length) { toast('Tick the cheques to print', 'error'); return; }
+        if (checks.some(c => !/^\d+$/.test(c.check_number))) { toast('Every cheque to print needs a number (digits only)', 'error'); return; }
         const button = document.getElementById('batch-print');
         if (button) button.disabled = true;
         const accountId = parseInt(document.getElementById('batch-account').value);
@@ -337,7 +334,7 @@ const BillsPage = {
                 try { body = await res.json(); } catch (e) { body = null; }
                 const detail = body && typeof body === 'object' ? body.detail : undefined;
                 const blank = detail === undefined || detail === null || detail === '';
-                const err = new Error(blank ? `Could not print the checks (HTTP ${res.status})` : API.errorMessage(detail, 'Could not print the checks'));
+                const err = new Error(blank ? `Could not print the cheques (HTTP ${res.status})` : API.errorMessage(detail, 'Could not print the cheques'));
                 err.status = res.status;
                 err.detail = detail;
                 throw err;
@@ -348,19 +345,18 @@ const BillsPage = {
             const blob = await CheckNumberWarn.send(send);
             if (!blob) { if (button) button.disabled = false; return; }
             const desktop = window.SlowbooksDesktop;
-            if (!(desktop && await desktop.saveFile(blob, 'Checks.pdf'))) {
+            if (!(desktop && await desktop.saveFile(blob, 'Cheques.pdf'))) {
                 const url = URL.createObjectURL(blob);
                 window.open(url, '_blank');
                 setTimeout(() => URL.revokeObjectURL(url), 60000);
             }
-            toast(checks.length === 1 ? 'Check printed' : `${checks.length} checks printed`);
+            toast(checks.length === 1 ? 'Cheque printed' : `${checks.length} cheques printed`);
             // the printed checks have their numbers and are off the list
             await BillsPage.showPrintChecks(accountId);
         } catch (err) {
             toast(err.message, 'error');
             if (button) button.disabled = false;
         }
->>>>>>> v2.32.3
     },
 
     _items: [],
@@ -420,7 +416,7 @@ const BillsPage = {
         const l = line || {};
         const acctOpts = PurchaseAccounts.options(BillsPage._accounts, l.account_id || BillsPage._defaultExpenseAccountId);
         const taxed = line ? l.is_taxable !== false : (BillsPage._taxRate || 0) > 0;
-        return `<tr class="bill-exp-row">
+        return `<tr class="bill-exp-row" data-line-id="${l.id || ''}" data-po-line="${l.purchase_order_line_id || ''}">
                 <td><select class="bx-acct"><option value="">Choose...</option>${acctOpts}</select></td>
                 <td style="text-align:center;"><input type="checkbox" class="bx-tax" title="HST charged on this line (tax code H)"${taxed ? ' checked' : ''} onchange="BillsPage.recalc()"></td>
                 <td><input class="bx-amt" type="number" step="0.01" value="${line ? Number(l.amount || (Number(l.quantity) * Number(l.rate))).toFixed(2) : ''}" oninput="BillsPage.recalc()"></td>
@@ -527,8 +523,7 @@ const BillsPage = {
                         ${VendorQuickAdd.html(vendors, { id: 'bill-vendor', onchange: 'BillsPage.vendorSelected(this.value)' })}
                         <div id="bill-vendor-address" aria-label="Vendor address" style="white-space:pre-line; font-size:12px; color:var(--gray-600); margin-top:4px; min-height:1em;"></div></div>
                     <div class="form-group"><label>Date *</label>
-<<<<<<< HEAD
-                        <input name="date" type="date" required value="${bill ? bill.date : todayISO()}"></div>
+                        <input name="date" type="date" required value="${bill ? bill.date : todayISO()}" onchange="BillsPage.termsHint()"></div>
                     <div class="form-group"><label>Ref. No.</label>
                         <input name="bill_number" placeholder="the vendor's invoice #, or left blank" value="${bill ? escapeHtml(bill.bill_number || '') : ''}"></div>
                     <div class="form-group"><label>Amount Due</label>
@@ -536,23 +531,15 @@ const BillsPage = {
                     <div class="form-group"><label>Bill Due</label>
                         <input name="due_date" type="date" title="Left blank, the due date follows from the terms" value="${bill && bill.due_date ? bill.due_date : ''}"></div>
                     <div class="form-group"><label>Terms</label>
-                        <select name="terms" title="The vendor's terms; the due date follows from them">
-                            ${termChoices.map(t =>
-                                `<option ${t===terms?'selected':''}>${escapeHtml(t)}</option>`).join('')}
-                        </select></div>
+                        <select name="terms" title="The vendor's terms; the due date follows from them" onchange="BillsPage.termsHint()">
+                            ${PaymentTerms.optionsHtml(terms, null, !bill || bill.payment_term_id != null)}
+                        </select>
+                        <div class="hint" id="bill-terms-hint"></div></div>
                     <div class="form-group"><label>HST (%)</label>
                         <input name="tax_rate" type="number" step="0.0001" min="0" max="100"
                             title="HST the vendor charged, as a percent (13 in Ontario; 0 for a supplier who charges none). Claimed back as an input tax credit."
                             value="${+((BillsPage._taxRate || 0) * 100).toFixed(4)}"
                             oninput="BillsPage._taxRate = (parseFloat(this.value) || 0) / 100; BillsPage.recalc()"></div>
-=======
-                        <input name="date" type="date" required value="${bill ? bill.date : todayISO()}" onchange="BillsPage.termsHint()"></div>
-                    <div class="form-group"><label>Terms</label>
-                        <select name="terms" title="The vendor's terms; the due date follows from them" onchange="BillsPage.termsHint()">
-                            ${PaymentTerms.optionsHtml(terms, null, !bill || bill.payment_term_id != null)}
-                        </select>
-                        <div class="hint" id="bill-terms-hint"></div></div>
->>>>>>> v2.32.3
                     ${classGroup}${jobGroup}
                     ${currencyFormGroupsHtml(bill ? bill.currency : undefined, bill ? bill.exchange_rate : undefined)}
                 </div>
@@ -564,11 +551,7 @@ const BillsPage = {
                 <button type="button" class="btn btn-sm btn-secondary" style="margin-top:8px;" onclick="BillsPage.addExp()">+ Add expense line</button>
                 <h3 style="margin:16px 0 8px;font-size:14px;">Items <span style="font-weight:400;color:var(--gray-600);font-size:12px;">(products with a quantity and price; leave blank if none)</span></h3>
                 <div class="table-container table-container--scroll"><table class="line-items-table bill-lines-table">
-<<<<<<< HEAD
-                    <thead><tr><th scope="col">Item</th><th scope="col" title="Where the line is recorded">Account</th><th scope="col">Description</th><th scope="col" title="The customer or job this cost is for">${T('Customer')}:${T('Job')}</th>${CostCodes.headHtml()}${Nonprofit.headHtml()}<th scope="col" title="Billable to the job's customer">Bill?</th><th scope="col" class="col-qty">Qty</th><th scope="col" class="col-rate">Rate</th><th scope="col" class="col-amount">Amount</th></tr></thead>
-=======
-                    <thead><tr><th scope="col">Item</th><th scope="col" title="Where the line is recorded">Account</th><th scope="col">Description</th>${CostCodes.headHtml()}${CostTypes.headHtml()}${BillsPage.useTaxHeadHtml()}${Nonprofit.headHtml()}<th scope="col" title="${Terms.text("Billable to the job's customer")}">Bill?</th><th scope="col" class="col-qty">Qty</th><th scope="col" class="col-rate">Rate</th><th scope="col" class="col-amount">Amount</th></tr></thead>
->>>>>>> v2.32.3
+                    <thead><tr><th scope="col">Item</th><th scope="col" title="Where the line is recorded">Account</th><th scope="col">Description</th><th scope="col" title="The customer or job this cost is for">${T('Customer')}:${T('Job')}</th>${CostCodes.headHtml()}${CostTypes.headHtml()}${BillsPage.useTaxHeadHtml()}${Nonprofit.headHtml()}<th scope="col" title="${Terms.text("Billable to the job's customer")}">Bill?</th><th scope="col" class="col-qty">Qty</th><th scope="col" class="col-rate">Rate</th><th scope="col" class="col-amount">Amount</th></tr></thead>
                     <tbody id="bill-lines">${bill ? '' : BillsPage.lineHtml(0)}</tbody>
                 </table></div>
                 <button type="button" class="btn btn-sm btn-secondary" style="margin-top:8px;" onclick="BillsPage.addLine()">+ Add Line</button>
@@ -592,11 +575,8 @@ const BillsPage = {
         if (bill) {
             const vendorSel = document.getElementById('bill-vendor');
             if (vendorSel) vendorSel.value = bill.vendor_id;
-<<<<<<< HEAD
             BillsPage.showAddress(vendors.find(v => v.id == bill.vendor_id));
-=======
             BillsPage.showVendorSummary(bill.vendor_id);
->>>>>>> v2.32.3
             BillsPage.lineCount = 0;
             bill.lines.forEach(l => BillsPage._isExpenseLine(l) ? BillsPage.addExp(l) : BillsPage.addLine(l));
             if (!document.querySelector('#bill-exp-lines tr')) BillsPage.addExp();
@@ -633,20 +613,12 @@ const BillsPage = {
         const rate = line && !amountOnly ? Number(l.rate) : '';
         const amount = line ? Number(l.amount).toFixed(2) : '';
         const acctOpts = PurchaseAccounts.options(BillsPage._accounts, stock ? null : (l.account_id || BillsPage._defaultExpenseAccountId));
-<<<<<<< HEAD
-        return `<tr data-billline="${idx}"${l.is_taxable === false ? ' data-taxed="false"' : ''}>
-                <td><select class="line-item" onchange="BillsPage.itemSelected(this)"><option value="">--</option>${itemOpts}</select></td>
-                <td><select class="line-account"${stock ? ' disabled title="Stock items are recorded in Inventory"' : ''}><option value="">Choose...</option>${acctOpts}</select></td>
-                <td><input class="line-desc" value="${escapeHtml(l.description || '')}"></td>
-                <td><select class="line-cj" aria-label="${T('Customer')}:${T('Job')}">${CustomerJob.options(l.job_id)}</select></td>
-                ${CostCodes.cellHtml('line-cost-code', l.cost_code_id)}${Nonprofit.cellHtml('line-function', l.function, l.class_id)}
-=======
-        return `<tr data-billline="${idx}" data-line-id="${l.id || ''}" data-po-line="${l.purchase_order_line_id || ''}">
+        return `<tr data-billline="${idx}" data-line-id="${l.id || ''}" data-po-line="${l.purchase_order_line_id || ''}"${l.is_taxable === false ? ' data-taxed="false"' : ''}>
                 <td><select class="line-item" onchange="BillsPage.itemSelected(this)">${ItemQuickAdd.options(BillsPage._items, l.item_id)}</select></td>
                 <td>${AccountQuickAdd.picker(`<select class="line-account"${stock ? ' disabled title="Stock items are recorded in Inventory"' : ''}><option value="">Choose...</option>${acctOpts}</select>`, 'bill', { disabled: stock })}</td>
                 <td><input class="line-desc" value="${escapeHtml(l.description || '')}"></td>
+                <td><select class="line-cj" aria-label="${T('Customer')}:${T('Job')}">${CustomerJob.options(l.job_id)}</select></td>
                 ${CostCodes.cellHtml('line-cost-code', l.cost_code_id)}${CostTypes.cellHtml('line-cost-type', l.cost_type)}${BillsPage.useTaxCellHtml(l)}${Nonprofit.cellHtml('line-function', l.function, l.class_id)}
->>>>>>> v2.32.3
                 <td style="text-align:center;"><input type="checkbox" class="line-billable" title="Billable"${l.is_billable ? ' checked' : ''}></td>
                 <td><input class="line-qty" type="number" step="0.0001" value="${qty}" oninput="BillsPage.qtyChanged(this)"></td>
                 <td><input class="line-rate money" type="number" step="0.0001" value="${rate}" oninput="BillsPage.recalc()"></td>
@@ -801,15 +773,9 @@ const BillsPage = {
     recalc() {
         let subtotal = 0, taxed = 0, expenses = 0;
         $$('#bill-lines tr').forEach(row => {
-<<<<<<< HEAD
-            const amount = PurchaseLines.cents(PurchaseLines.lineAmount(row));
-            subtotal += amount;
-            if (row.dataset.taxed !== 'false') taxed += amount;
-            const amountCell = row.querySelector('.line-amount');
-            if (amountCell) amountCell.textContent = formatCurrency(amount);
-=======
             const amount = BillsPage.lineAmount(row);
             subtotal += amount;
+            if (row.dataset.taxed !== 'false') taxed += amount;
             // a priced line's Amount box shows quantity x rate and takes no
             // typing; one with neither is the box itself
             const amountInput = row.querySelector('.line-amt');
@@ -818,7 +784,6 @@ const BillsPage = {
                 amountInput.readOnly = priced;
                 if (priced) amountInput.value = amount.toFixed(2);
             }
->>>>>>> v2.32.3
         });
         $$('#bill-exp-lines tr').forEach(row => {
             const amount = PurchaseLines.cents(parseFloat(row.querySelector('.bx-amt').value) || 0);
@@ -955,6 +920,8 @@ const BillsPage = {
             if (!amt && !acct.value && !memo) return;  // a blank row
             if (!missing && !acct.value && amt > 0) missing = { n: lines.length + 1, sel: acct };
             lines.push({
+                ...(row.dataset.lineId ? { id: parseInt(row.dataset.lineId) } : {}),
+                purchase_order_line_id: row.dataset.poLine ? parseInt(row.dataset.poLine) : null,
                 item_id: null,
                 account_id: acct.value ? parseInt(acct.value) : null,
                 description: memo,
@@ -972,19 +939,14 @@ const BillsPage = {
         $$('#bill-lines tr').forEach((row, i) => {
             // a blank Items row is left out
             if (nExp && !row.querySelector('.line-item')?.value && !(row.querySelector('.line-desc')?.value)
-                && !PurchaseLines.lineAmount(row)) return;
+                && !BillsPage.lineAmount(row)) return;
             const acct = row.querySelector('.line-account');
             const accountId = acct && !acct.disabled && acct.value ? parseInt(acct.value) : null;
-<<<<<<< HEAD
-            if (!missing && acct && !acct.disabled && !accountId && PurchaseLines.lineAmount(row) > 0) {
-                missing = { n: nExp + i + 1, sel: acct };
-=======
             // a construction line with a cost code or type posts to that
             // code's or type's account when it names none (the server resolves it)
             const costed = CostTypes.accountFor(CostCodes.fromRow(row, 'line-cost-code'), CostTypes.fromRow(row, 'line-cost-type'));
             if (!missing && acct && !acct.disabled && !accountId && !costed && BillsPage.lineAmount(row) > 0) {
-                missing = { n: i + 1, sel: acct };
->>>>>>> v2.32.3
+                missing = { n: nExp + i + 1, sel: acct };
             }
             // a priced line sends its quantity and rate; one with neither
             // sends its amount alone and the server stores it as 1 x amount
@@ -1000,25 +962,16 @@ const BillsPage = {
                 item_id: ItemQuickAdd.itemId(row.querySelector('.line-item')),
                 account_id: accountId,
                 description: row.querySelector('.line-desc')?.value || '',
-<<<<<<< HEAD
                 ...CustomerJob.parse(row.querySelector('.line-cj')?.value),
-                quantity: parseFloat(row.querySelector('.line-qty')?.value) || 1,
-                rate: parseFloat(row.querySelector('.line-rate')?.value) || 0,
-=======
                 ...priced,
->>>>>>> v2.32.3
                 cost_code_id: CostCodes.fromRow(row, 'line-cost-code'),
                 cost_type: CostTypes.fromRow(row, 'line-cost-type'),
                 class_id: Nonprofit.fundFromRow(row, 'line-function'),
                 ...Nonprofit.linePayload(row, 'line-function'),
                 is_billable: !!row.querySelector('.line-billable')?.checked,
-<<<<<<< HEAD
+                use_tax: BillsPage.useTaxFromRow(row),
                 is_taxable: line_taxed(row),
                 line_order: nExp + i,
-=======
-                use_tax: BillsPage.useTaxFromRow(row),
-                line_order: i,
->>>>>>> v2.32.3
             });
         });
         return { lines, missing };
@@ -1033,11 +986,7 @@ const BillsPage = {
         // silently — W-M1).
         if (!ZeroTotal.ask('Bill', BillsPage.recalc())) return;
         if (BillsPage.recalc() <= 0) {
-<<<<<<< HEAD
             toast('Enter what the vendor charged: an amount on an expense line, or a quantity and rate on an item.', 'error');
-=======
-            toast('Enter what the vendor charged: an amount, or a quantity and rate, on at least one line.', 'error');
->>>>>>> v2.32.3
             return;
         }
         if (missing) {
@@ -1056,13 +1005,9 @@ const BillsPage = {
                 vendor_id: vendorId,
                 bill_number: form.bill_number.value.trim() || null,
                 date: form.date.value,
-<<<<<<< HEAD
-                terms: form.terms.value,
-                ...(form.due_date && form.due_date.value ? { due_date: form.due_date.value } : {}),
-=======
                 terms: termSel.terms,
                 payment_term_id: termSel.payment_term_id,
->>>>>>> v2.32.3
+                ...(form.due_date && form.due_date.value ? { due_date: form.due_date.value } : {}),
                 notes: form.notes.value || null,
                 class_id: classIdFromForm(form),
                 job_id: jobIdFromForm(form),
