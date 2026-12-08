@@ -35,6 +35,17 @@ BELOW_FLOOR_MESSAGE = (
     f"with {FLOOR_RELEASE}, then upgrade: {FLOOR_RELEASE_URL}"
 )
 
+# bsq: Open Accounting Canada's own revisions branch off 2.23.5, below the
+# floor. Its company files upgrade through the same migrations a new database
+# is built with, then join at ca11f2a3b4c5.
+BSQ_REVISIONS = frozenset(
+    {
+        "ca01b2c3d4e5", "ca02c3d4e5f6", "ca03d4e5f6a7",
+        "ca04e5f6a7b8", "ca05f6a7b8c9", "ca06a7b8c9d0",
+        "ca07b8c9d0e1", "ca08c9d0e1f2", "ca09d0e1f2a3",
+    }
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -79,7 +90,7 @@ def _at_or_past_floor() -> frozenset[str]:
     return frozenset(
         rev.revision
         for rev in script.walk_revisions(base=MIGRATION_FLOOR, head="heads")
-    )
+    ) | BSQ_REVISIONS
 
 
 @lru_cache(maxsize=1)

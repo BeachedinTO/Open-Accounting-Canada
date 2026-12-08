@@ -38,6 +38,9 @@ def _is_desktop() -> bool:
     return os.environ.get("SLOWBOOKS_DESKTOP") == "1"
 
 
+_OFF = ("0", "false", "no", "off")
+
+
 def _update_check_enabled() -> bool:
     """bsq: off. Open Accounting Canada is a fork: SlowBooks Pro's update
     check would offer SlowBooks Pro's own installer, which is not this
