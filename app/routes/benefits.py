@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.models.benefits import (
     BenefitCode,
     BenefitYTD,
@@ -37,6 +38,7 @@ from app.schemas.benefits import (
     ResolvedBenefit,
 )
 from app.services import benefits_engine as engine
+from app.services.terminology import said
 
 router = APIRouter(prefix="/api/benefits", tags=["benefits"])
 
@@ -77,7 +79,9 @@ def list_codes(
 def create_code(data: BenefitCodeCreate, db: Session = Depends(get_db)):
     code_str = data.code.strip().upper()
     if db.query(BenefitCode).filter(BenefitCode.code == code_str).first():
-        raise HTTPException(status_code=409, detail=f"Code {code_str} already exists")
+        raise HTTPException(
+            status_code=409, detail=said("Code {} already exists", code_str)
+        )
     payload = data.model_dump(exclude={"rate"})
     payload["code"] = code_str
     code = BenefitCode(**payload)
@@ -116,7 +120,7 @@ def get_code(code_id: int, db: Session = Depends(get_db)):
 @router.put("/codes/{code_id}", response_model=BenefitCodeResponse)
 def update_code(code_id: int, data: BenefitCodeUpdate, db: Session = Depends(get_db)):
     code = _get_code(db, code_id)
-    changes = data.model_dump(exclude_unset=True)
+    changes = reject_null_updates(BenefitCode, data.model_dump(exclude_unset=True))
     if "code" in changes and changes["code"]:
         new = changes["code"].strip().upper()
         dup = (
@@ -125,7 +129,9 @@ def update_code(code_id: int, data: BenefitCodeUpdate, db: Session = Depends(get
             .first()
         )
         if dup:
-            raise HTTPException(status_code=409, detail=f"Code {new} already exists")
+            raise HTTPException(
+                status_code=409, detail=said("Code {} already exists", new)
+            )
         changes["code"] = new
     for k, v in changes.items():
         setattr(code, k, v)
@@ -273,7 +279,9 @@ def update_group(
     group_id: int, data: EmployeeGroupUpdate, db: Session = Depends(get_db)
 ):
     g = _get_group(db, group_id)
-    for k, v in data.model_dump(exclude_unset=True).items():
+    for k, v in reject_null_updates(
+        EmployeeGroup, data.model_dump(exclude_unset=True)
+    ).items():
         setattr(g, k, v)
     db.commit()
     return _group_response(db, _get_group(db, g.id))
@@ -383,7 +391,9 @@ def update_enrollment(
     a = db.query(EmployeeBenefit).filter(EmployeeBenefit.id == enrollment_id).first()
     if not a:
         raise HTTPException(status_code=404, detail="Enrollment not found")
-    for k, v in data.model_dump(exclude_unset=True).items():
+    for k, v in reject_null_updates(
+        EmployeeBenefit, data.model_dump(exclude_unset=True)
+    ).items():
         setattr(a, k, v)
     db.commit()
     db.refresh(a)

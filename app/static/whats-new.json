@@ -1,4 +1,372 @@
 {
+  "2.32.3": {
+    "title": "A document with an empty tax rate opens, a job's page keeps up with its tabs, a phone-width window fits, and every AI assistant tool states its types",
+    "items": [
+      "An invoice, estimate, credit memo, bill, vendor credit, purchase order or recurring invoice whose tax rate, total or balance was stored empty lists and opens; the empty value reads as 0.",
+      "A job's page reads its figures again when you move from one tab to another, so Overview shows a change order just approved or a pay app just billed.",
+      "On a phone-width window the sidebar starts hidden and can be opened with the \u2630 button in the top bar or the [ key, and the top bar fits the screen.",
+      "Connect to AI assistant: the two general tools that create and update through the API say that their request body is an object or a list, which an assistant's directory checks for."
+    ]
+  },
+  "2.32.2": {
+    "title": "A nonprofit's documents are named by what they are, and a report window scrolls to its last row",
+    "items": [
+      "On a nonprofit, a grant's page has New Pledge or Invoice, which opens the form with that grant chosen.",
+      "On a nonprofit, the invoice form follows its This is a pledge box: the title, the Save button, its questions and its saved message say Invoice when the box is clear and Pledge when it is ticked.",
+      "On a nonprofit, the window that opens a saved document names it as its printed page does, Invoice or Pledge, in its title, its Email and Void buttons and the questions and messages they bring, as do Receive Payments and the Donations window, and the General Ledger and P&L Detail name each document's lines the same way.",
+      "A grant's Cost Detail and Transactions tabs show each document under its own name (Invoice, Pledge or Donation Receipt), and a sales receipt entry reads Donation.",
+      "On a nonprofit, Banking → To review's grant picker, the grant page's empty tabs, an empty Grant Cost Entries list, a donor with no grants and Grant Budget vs Actual say grant where they said job, and a Grant Cost Entry posts to the register as \"Grant cost\". The grant page's Time, Budget and Cost Detail tabs, Grant Cost Entries, an estimate's Accept question, the Banking bar, Past customers, the grant reports' PDF and CSV files, the Grants export, an exempt grant's certificate warning, the note on a reconciled entry, Reclassify Transactions and the other notes on a nonprofit's screens say grant too; a nonprofit whose chart has no 2010 account gets it as 2010 Accrued Grant Costs on its first accrual.",
+      "Profit & Loss by month or by quarter, P&L by Class and P&L by Job scroll to Net Income in a short window: at the grid's last row, the wheel or a swipe moves the report window.",
+      "Reports → Reclassify Transactions keeps the plan Preview the move draws, with its Move button, so the lines can be moved from the window again."
+    ]
+  },
+  "2.32.1": {
+    "title": "A backup opens on another computer, a restore signs everyone out, and API tokens say which company they belong to",
+    "items": [
+      "Open a backup… on the first screen adds a backup file made on another computer to the company list as a company of its own and opens it at its sign-in screen; nothing already on the list is replaced.",
+      "Settings → Backups → Backup / Restore has Restore from a file… for an administrator: a backup file chosen from anywhere is checked and joins this company's list of backups, then restores as any listed backup does.",
+      "Restoring a backup signs everyone out of that company, so everyone signs in again against the users the backup holds.",
+      "Settings → Users and security → API Tokens says a token works in this company only, and on a server that keeps several companies shows the header to send; a token sent for the wrong company is answered with a sentence saying so.",
+      "An inventory adjustment in a chart without 5900 Inventory Adjustments posts to the item's own cost of goods account, as a sale does.",
+      "The email send log opens even when an older failure row holds unusual text.",
+      "The update check is always on in the desktop app and Server Edition; the SLOWBOOKS_UPDATE_CHECK setting no longer turns it off.",
+      "Legal entity on the first-run setup screen shows its list again, and the sign-in screen's long pickers open their list on top of the screen."
+    ]
+  },
+  "2.32.0": {
+    "title": "Connect to AI assistant for every company, the Fast Rack, Books Check, Activity on every document, tax-exempt jobs, and deposits that hold every line",
+    "items": [
+      "Connect to AI assistant, under Settings → Connections: one button connects Claude, Grok or another assistant through the free SlowBooks relay, with nothing to install and no account, email or password; the assistant asks before it makes a record with little on it, never invents values, and Disconnect removes it; when the relay is away, busy or answers oddly a press waits ten seconds at most, says so in a sentence and leaves nothing half-made, Disconnect revokes the connection's tokens even when the connection file is damaged (a busy relay undoes nothing, so press Disconnect again), and on a Mac it now reaches the relay.",
+      "One AI assistant connection reaches every company you add to it: connect once, then an administrator of each other company presses Add <company> to the AI connection in its Settings → Connections → AI assistants; each company gets a bookkeeper token of its own, so every change the assistant makes is in that company's audit log, and the assistant names which company's books it works in on every call. A client company's own administrator can take it off the connection without touching the others, and its access ends at once when the administrator who added it is deactivated or demoted there.",
+      "The Fast Rack: choose and order up to eight buttons for the top bar, from every page and every new-document form, under Settings → My Preferences → Fast Rack or More → Customize Fast Rack…; it follows your sign-in to any computer, and it starts as the bar you know.",
+      "Books Check, a new report: every subledger tied to its control account (the agings and balances to A/R and A/P, Undeposited Funds, Inventory, payroll liabilities, sales tax, retainage) plus the journal's own checks, PASS or the difference with the documents behind it, and a dashboard card that says whether the books agree.",
+      "Activity on every document, job, customer and vendor: what was made, edited field by field (a line that keeps its description or its amount is that line edited, a reorder alone says nothing, lines are named in words and never by an id, a corrected copy says so once with what changed, and an entry never changes after it is shown), voided, emailed, printed, attached or applied, who did it and when, readable by every sign-in.",
+      "Outgoing email now verifies the mail server's security certificate before it sends your password or any mail: a mail server with a self-signed, expired or mismatched certificate will stop accepting mail from SlowBooks Pro until its certificate is fixed, and each send says so in a sentence; with Use TLS off your password never goes to a server that offers sign-in only over a secure connection, and Settings warns beside Use TLS: No that mail goes unencrypted.",
+      "A failed email reads as one plain sentence, the same for everyone and wherever it shows, with none of the mail server's own text in it; the mail server's own reply is shown to an administrator only, as the server sent it, in Recent sends and in Test Email's answer; a temporary refusal no longer reads as a wrong password, and a refused To address is never logged as sent.",
+      "Job cost and journal entries are kept off A/P and A/R with a sentence saying where the money belongs, and a cost whose bill has not come can accrue to 2010 Accrued Job Costs and reverse itself on its date.",
+      "The logo sits at the top of the sidebar, and the name reads SlowBooks Pro everywhere.",
+      "Your company's own logo can show in SlowBooks Pro: in the top bar, on the sign-in screen, on Company Files and in the desktop app's company picker (Settings → Company → Company Logo, off until an administrator turns it on).",
+      "The bank register sorts newest first if you like and opens where you choose; To review keeps each line's Class, Job and Name and Rule… carries them; SimpleFIN refreshes its accounts, moves a mapping to a replacement card and takes a new token without disconnecting.",
+      "The register's category lists name a sub-account with its parent (\"Telephone Expense: 8127\"), Import Bank File offers QuickBooks Web Connect (.qbo) files, Edit entry saves the Job and Customer it shows, and Match opens the open bills (or open invoices, for money in) when nothing matches.",
+      "Find on this screen in the desktop app: Ctrl+F (⌘F) finds the words on the page or in the open dialog, amounts however they are written, and steps through the matches.",
+      "Sales tax exemption on the job: an exempt job holds its certificate (number, state, kind, expiry), estimates, invoices and sales receipts have a Sales tax exempt switch, the PDF says so, and the Sales Tax report lists exempt sales by reason; a tax-exempt customer with a missing or expired exemption certificate gets a warning on the form, on the customer's page and in the API's tax_note, and is never blocked.",
+      "Payment terms can fall due a number of days after the end of the month, such as Net 30 EOM.",
+      "Estimates can be voided, with a reason: a void estimate keeps its number, prints VOID and counts nowhere in the Estimate Closing Rate.",
+      "A sales document made through the API without a tax rate starts at the company's Default Tax Rate, as the forms do (send a tax_rate of 0 for none), and a field ticket's Bill it starts at that rate too.",
+      "For API users: GET /api/journal returns a page of entries, 100 by default and up to 500, covering the current fiscal year when no dates are sent.",
+      "Make Deposits takes lines for money that was never invoiced (a reimbursement, a refund, a rebate), each to its own account, and lists only customer money for deposit.",
+      "Customer deposits and retainers in Record Payment: tick the liability accounts that hold money customers paid ahead (Settings → Connections → Deposits) and a payment can apply it to the customer's invoices, with no money moving; editing a payment keeps its own Deposit To.",
+      "Deposits print onto the bank's pre-printed deposit slips, with a layout for each figure and a test slip.",
+      "Attach a receipt or a supplier's paper on every new bill, expense, card charge, invoice, estimate, sales receipt, purchase order, vendor credit, journal and register entry, before the first save.",
+      "One inventory adjustment holds several items, in the window and through the API.",
+      "Construction estimates can price each line as cost plus a markup (Settings → Estimate style), and a read-only or accountant sign-in never sees the contractor's cost side.",
+      "A new Estimate Closing Rate report: bids won, lost and open, by count and by dollars, by customer and job type, with the days to a decision.",
+      "The Reports page opens on your starred reports with Saved Reports beside them, Budget vs Actual shows every month, and the agings and Sales Tax print to PDF.",
+      "Import invoices from a CSV in SlowBooks' own template, with a dry run first; the QuickBooks Online import reads customers called Members, Donors, Clients and the rest, and says when it reads the Export data zip and not Reports-page downloads; an import cuts a value too long for its column and says so instead of failing.",
+      "The QuickBooks Online import carries the open bills, vendor credits and unapplied bill payments from the A/P Aging Detail report, so A/P Aging and Pay Bills match 2000; account names that start with a street number stay whole; and a refusal over 1100's name says what would go wrong and the ways out.",
+      "Checks: the memo can be the bill's invoice number, its memo or nothing, and the dollar sign can be left off for stock that prints its own.",
+      "Checks can fill the amount with asterisks ($**1,234.56), so nothing can be written ahead of it (Settings → Payroll and checks → Check Printing, off by default).",
+      "Payroll figures each run with its own year's tables, a Washington or Oregon employer share can follow the agency's letter, and salaried Washington staff are charged L&I on 160 hours; a California employer's 2026 Form 940 carries the 1.5% credit reduction.",
+      "Online payments can wait in a clearing account per provider with the fee booked, and a payout clears it against the bank feed.",
+      "An estimate's Email reads a saved estimate_email template under Settings → Email Templates, as an invoice's does.",
+      "Server Edition keeps answering with many people on at once: the sign-in check no longer waits on a database connection on the server's own thread, and the connection pool matches the requests in flight (SLOWBOOKS_DB_POOL_SIZE raises it).",
+      "A show-password eye on every password field: the sign-in page, the Unlock page, the encryption dialogs and the Settings secrets, named for a screen reader.",
+      "A hare mark on the From QuickBooks sections of Interoperability and Migrate Data, and on the migration guide.",
+      "An invoice lists the purchase orders that fill it, from any number of vendors, and a purchase order says which invoice it fills; Create PO from the invoice starts one already linked.",
+      "Save & New on Receive Payments and Quick Enter CC charges, and the card charges form remembers the card picked for the session.",
+      "Print from the Invoices list: Print on each row, and Print all for the list as filtered, each invoice on its own page.",
+      "Checks print the vendor's company name when one is set; Enter Expense's Paid From lists active accounts only and opens on the default deposit account.",
+      "A sale made before its bill is entered is costed at the item's latest purchase cost instead of $0, and the books stay tied when the stock arrives.",
+      "Explanations now sit behind a small tortoise button beside the field or section heading, so pages are cleaner: click it or press Enter to read the note; a screen reader reads it as it opens and the keyboard reaches it; Settings, Banking and Interoperability have one per section, and Find a setting searches the notes.",
+      "Bank feeds: a Memo on each To review line, tick lines and Add selected (which names each line it could not add, and why), Match looking back 90 days, a year or all dates, and Receive payment… or Pay bills… straight from a feed line to settle open invoices or bills.",
+      "The name picked on a feed line, or a rule's vendor, is the register entry's payee; a rule can name a customer for deposits and carry a memo, the row shows what a rule gives, and * in a rule's pattern matches anything, while \\* is a star the bank prints; rules made before keep filing exactly the lines they did.",
+      "Income by Customer and Sales by Item follow the cash basis, with the Profit and Loss's Basis switch, and Income by Customer counts deposits and other entries made straight to an income account (on a No customer row when they name none), counts income lines only, nets credit memos, prints and saves as PDF and CSV, and says how each row adds up (on the cash basis to Paid, with Balance owed now beside it); the giving statement counts the same donor gifts, so the two agree.",
+      "Nonprofits: a donation receipt counts on the giving statement at what was actually received and on the day it came in, a receipt whose payment was voided drops out, and the acknowledgment letter and the receipt's printed page give the same figures.",
+      "In construction mode an invoice line takes a cost code and cost type, so revenue is reported by cost code under one income line; the job's Cost Detail shows revenue on its rows and can hide zero balances.",
+      "An item can post to a liability, asset or equity account, such as a security deposit that is not income; an item's accounts, its inventory asset account included, refuse A/R, A/P, a bank and the other control accounts.",
+      "Quick Entry and Bill Quick Entry take a Class on each line.",
+      "Every line form names each line's fields for a screen reader by the line they are on now, a nonprofit's Split and a pay application's lines included, and keeps the keyboard on the form after Remove line; the document forms ask before saving a document that adds up to $0.00.",
+      "Bills, Bill Quick Entry and memorized bills have Remove line, and Bill Quick Entry moves and inserts lines too.",
+      "A discount that would take an invoice, sales receipt or converted estimate below zero, or a taxable discount larger than the taxable lines above it, is refused in a sentence before anything is saved, not with a server error.",
+      "A field ticket says under its lines why an amount reads Set on save, in the open and to a screen reader; and a refusal that repeats what you typed says it back as typed, while its own words follow a nonprofit's or a contractor's vocabulary.",
+      "Construction: a final pay application can release all the job's retainage and close the job in one document; Release retainage asks for the amount and date in a dialog and dates its bill on the release day; a change order made from signed field tickets bills the tickets' rates; Return unspent on an allowance asks for the amount; and Job Cost Detail spreads a pay application's revenue over the code's cost types.",
+      "Save Budget no longer doubles a budget seeded from an estimate. If a job's budget was doubled by an earlier version, open the job's budget and press Save Budget once, and the reports read it once.",
+      "Printed documents: the dates and terms sit beside the title so the lines start higher, line breaks typed in a description print, a long last line prints whole when it fits and is otherwise cut once with two lines carried to the totals, long notes and terms run on without stranding the totals, a construction estimate keeps its Total with the acceptance, and statements, deposits, change orders, pay applications and letters keep a row with their closing figures; a word longer than its space (a web address, a tracking number, a long reference on the General Ledger) no longer pushes the figures off the paper.",
+      "Your own layouts for printed documents: a local templates folder, turned on by the server's operator (or a local-templates folder on the desktop), replaces the built-in template of the same name and leaves the rest built in.",
+      "A company whose file was deleted shows as Missing in the companies list, with Remove from list, and a file last opened by a newer version says to update instead of failing.",
+      "On a Mac a landscape report opens the print panel on Landscape.",
+      "The desktop window's title names the open company, and its text (figures, names, notes, the sign-in code) can be selected and copied.",
+      "The Windows portable .zip starts after a plain Extract All, and the page you choose while the app is still loading is the page you get.",
+      "A bank rule can add its vendor: the rule form's Vendor box has + New Vendor, and Rule… on a To review line with a new name typed opens with that name filled in, so one save makes the vendor and its rule.",
+      "Search finds a vendor's or customer's bills, checks, invoices and payments by the name, with exact number and amount matches listed first; the account drill-down shows each line's own memo; and a setting leaves the Amount Due box off invoices.",
+      "The QuickBooks Desktop IIF import brings in customers' bill-to and ship-to addresses, reads a vendor entered street-first, and splits the city, state and ZIP wherever the city line sits."
+    ]
+  },
+  "2.31.14": {
+    "title": "Cash basis after the retainage change, and sentences where there were errors",
+    "items": [
+      "Cash basis and retainage: a payment recorded before 2.31.11 on a pay application or a retainage-release bill is rewritten once at the upgrade so it reads as a fresh posting does; payments on or before the closing date are left as they were, and the start-up log says how many of each. The accrual books do not move.",
+      "A bill, expense or card charge line on Accounts Receivable, Accounts Payable, Undeposited Funds or Inventory is refused with a sentence, from the window or the API; a line already saved there keeps its account until it is moved.",
+      "A quantity, rate or unit cost too large for its column is refused with a sentence instead of an error, on every document with lines.",
+      "The estimate, sales and purchase forms round the way the server does, so a form's total matches the saved document and its PDF to the cent.",
+      "Recurring invoices take only daily, weekly, semimonthly, monthly, quarterly or yearly; anything else is refused with a sentence.",
+      "An invoice shows when and to whom it was last emailed, and a bookkeeper, accountant or read-only sign-in or token can read the email send log, each row naming its document."
+    ]
+  },
+  "2.31.13": {
+    "title": "QuickBooks Online account numbers, and bills that pay a loan",
+    "items": [
+      "QuickBooks Online export with account numbers switched on: the number comes across as the account's number and the rest as its name, every sub-account under a numbered parent is found by the Journal's spelling, and a second upload of the same export makes nothing twice; a number the books already use, or a control number, is left off and the dry run says which.",
+      "A zero-balance account QuickBooks deleted, off the statements and the Trial Balance, is typed from its place in the General Ledger instead of stopping the import; deleted accounts come across inactive with their history. The Account List report uploaded beside the zip is read as the chart, with every account's number, type and description.",
+      "A bill line, an expense line or a card charge can post to a balance-sheet account: Other accounts in the picker holds the loan, escrow, prepaid and equity accounts, so a loan payment entered as a bill splits between interest and principal; bank and card accounts, Accounts Receivable, Accounts Payable, Undeposited Funds and Inventory stay out."
+    ]
+  },
+  "2.31.12": {
+    "title": "Checks laid out field by field, report PDFs that keep every column, and payroll for API tokens",
+    "items": [
+      "Settings → Check Printing has a Field layout table that moves, sizes and bolds the payee, payee address, date, amount, amount in words and memo one at a time, for check stock whose boxes don't all line up with one nudge.",
+      "A pay application that only releases retainage prints and shows as one: a \"Retainage release, PA-x\" line for the amount, no $0.00 total, the same on the customer's pay page.",
+      "Report PDFs keep every column: long job and class names wrap inside their column, so P&L by Job and the other grids print every column and the Total, and the WIP Schedule goes over three pages of columns with the job and contract on each.",
+      "API tokens: an administrator can let a bookkeeper token run payroll (pay runs, tax forms, benefits, deductions, employee records; never bank accounts, documents, E-Verify or the NACHA file) and run the migration imports, each off by default; a tax-form year out of range is refused and a W-2 for an unknown employee is a 404.",
+      "Bringing people onto the Employees list from an import is a tick you set: Migrate Data's dry run names the QuickBooks Online Employee Contact List and asks whether to bring it in, and a QuickBooks time report asks before adding people who are not on the list (an administrator's choice, or a payroll token's; anyone else's import leaves them out and says so).",
+      "The customer payment page prints amounts in the invoice's currency, the way its PDF does.",
+      "Apply Credit's part-way refusal ends the server's sentence before saying what was applied.",
+      "Mac: quitting no longer shows a \"Could not open the native window\" message, and a window on a second display opens where you left it.",
+      "The macOS release build retries hdiutil verify on the runner's transient errors.",
+      "Settings no longer reports unsaved changes when an API token has a ticked box in the token list."
+    ]
+  },
+  "2.31.11": {
+    "title": "Construction, gone through; checks on blank stock",
+    "items": [
+      "Construction, gone through: every schedule-of-values line carries its section, a revenue account and a taxable flag, so revenue by section sits beside cost by section; pay applications are due by the customer's terms, foot on the PDF, charge tax only on taxable lines and true it up to the bid's cent; change orders take the date they take effect; a job's Field tickets tab holds T&M tickets, material slips and delivery tickets; the WIP schedule posts an as-of entry with its reversal; a contractor's dashboard, a Retainage report and Sub Compliance. A company that already keeps construction books upgrades with every figure where it was.",
+      "In every company mode, a misspelled filter on the aging and job reports and the estimate, change-order, pay-application and field-ticket lists is refused with a sentence naming the filters accepted, instead of being dropped.",
+      "Checks on blank stock: Settings → Check Printing → Print on blank check stock puts the company logo, name and address, the bank's name and city, the check number and a MICR line on the face, drawn by the app with no MICR font; each bank account keeps its own bank details, the account number encrypted. Off, checks print exactly as before.",
+      "Every check of a batch prints at the first check's height, so each one tears cleanly on stock perforated in thirds.",
+      "A bank account made inactive in the chart leaves Make Deposits and every Deposit To, and a new deposit, payment or sales receipt into one is refused; a record already on it keeps its account.",
+      "Memorize Bill saves again, and a memorized bill keeps each line's Use tax box; every answer from the API names UTF-8 as its encoding.",
+      "The Expenses list and an expense's View have Edit beside View and Void: Void and Replace, as a report drill-down's Edit, not on a void expense. Edit keeps every saved line's account in the picker, a liability, bank or equity split or an inactive account included, so a memo-only edit leaves the postings as they were."
+    ]
+  },
+  "2.31.10": {
+    "title": "Collections reminders and statements, where deposits go, and the SBP icon",
+    "items": [
+      "Collections: reminder rules that send each open invoice its reminder once, a monthly statement for the customers you flag, and a Collections page of open invoices with the last and next reminder. The automatic daily run is off until an administrator turns it on in Settings and sees who the first run will email.",
+      "Settings → Connections → Deposits: a Default deposit account that Make Deposits opens on, and Deposit into these accounts, which trims the deposit pickers to the bank accounts you actually use. Nothing is hidden anywhere else.",
+      "Checks at the bottom: the two stubs end where stock perforated in thirds tears, as the check-on-top layout already did; the face's fields stay where they were on the face.",
+      "A register entry or expense with a vendor and no payee text prints the vendor's name on the Pay to line.",
+      "The app's icon is the SBP monogram. A Mac updated from an earlier version may keep the old icon in the Dock until SlowBooks Pro is dragged off the Dock and opened again."
+    ]
+  },
+  "2.31.9": {
+    "title": "Checks on top, the payee's address on a check, and a register that opens at today",
+    "items": [
+      "Check Printing has a Check position: the check at the bottom as before, or on top with two vouchers below, the way QuickBooks voucher stock is cut, with the fields where that stock prints them.",
+      "A check prints the vendor's postal address under the amount in words, for window envelopes and pre-printed stock; a vendor with no address prints as before.",
+      "A bank or card register opens at its newest lines and the entry row; filters and saves leave the page where it is.",
+      "The register has a Category column beside Type: the account a line was posted against, or “3 accounts” with the list in its tooltip.",
+      "macOS: the Settings panel stays in the accessibility tree after switching groups."
+    ]
+  },
+  "2.31.8": {
+    "title": "Settings in groups, a Text size setting, and a way back in when the password is forgotten",
+    "items": [
+      "Company Settings is nine groups chosen from a list down the left, one shown at a time, with Find a setting to search them all; Save Settings stays in view.",
+      "A Text size setting (Settings, Preferences): 100%, 115%, 125% or 150%, with the sidebar, the bottom bar and dialog buttons staying on screen at every size; in a small window the top bar folds its less-used entries into a More button.",
+      "Forgot your password? on the sign-in page: in the desktop app an administrator's password can be set again at the computer, or with the recovery key for an encrypted company file.",
+      "Click a line's ✓ cell in a bank or card register to mark it cleared as it posts at the bank; the next reconciliation opens with it ticked.",
+      "The reconcile list sorts by Date, Payee, Ref # or Amount, with check numbers in number order.",
+      "A bank feed with no bank account to import into says so and lets you pick an account you already have.",
+      "Importing QuickBooks Desktop's Transaction Detail by Account report keeps each line's Class, so P&L by Class shows the imported history.",
+      "Pay applications: a job with no schedule of values says to set the contract first; the PDF's original contract sum is right when the sum was typed on the job form; an application with no lines can be deleted.",
+      "Skip to main content is a small arrow button at the start of the top bar, still the first Tab stop, and no longer covers the menu button."
+    ]
+  },
+  "2.31.7": {
+    "title": "Install without an administrator, statement lines that import once, and Retained Earnings on the Balance Sheet",
+    "items": [
+      "The Windows installer no longer needs an administrator: \"Install for me only\" installs into your own account, \"Install for all users\" into Program Files as before, and your books stay in the same place either way.",
+      "A bank statement line imports once: the same month brought in as a CSV and again as the bank's OFX skips every line it already has, and the review list has Exclude all shown.",
+      "A QuickBooks Online import puts payables on Accounts Payable, brings an open invoice across at its full total with what was already paid, and imports the Employee list.",
+      "Reports have an All dates period, and the Balance Sheet shows Retained Earnings and Net Income as two lines.",
+      "Receive Payment's first Deposit To choice reads Undeposited Funds (deposit later); Migrate Data shows that an import is running.",
+      "The customer, vendor and item CSV imports list the columns they read, link a template each, and an item can name its income account.",
+      "On the Budgets page the account column and the month headers stay put while you scroll."
+    ]
+  },
+  "2.31.6": {
+    "title": "Ctrl+F, arithmetic in the amount box, and the big file that would not open",
+    "items": [
+      "Large company files open after an upgrade: the missing ledger indexes are added, and while the app catches up older records at its first start the company picker shows what it is doing instead of giving up after two minutes.",
+      "A QuickBooks Online export whose trial balance spells a sub-account differently from the balance sheet now imports with that account's opening balance; an account the import cannot place is named in the dry run, and any import problem comes back as a readable message instead of HTTP 500.",
+      "The job's Cost Detail tab has Save PDF and Save CSV.",
+      "The bank and card register has a Hide voided box that hides voided entries and their reversals, says how many it hid, and stays as you left it.",
+      "In the desktop app Ctrl+F (⌘F on a Mac) opens Search, and Search finds transactions by memo, reference or check number, or by amount.",
+      "Type +, −, × or ÷ after an amount in any amount box and a calculator tape opens; = or Enter puts the result in, Tab puts it in and moves on, Escape leaves the amount as it was."
+    ]
+  },
+  "2.31.5": {
+    "title": "Real payment terms, a sample company to try, and the window where you left it",
+    "items": [
+      "Payment terms are a list in Settings, the QuickBooks shape: Net N, a day of the month, and an early-payment discount on either; invoices, bills, recurring and memorized documents take their due date and discount from the term, and Receive Payments and Pay Bills offer the discount until its date.",
+      "A Display name for the company prints on invoices, estimates, statements and receipts while the tax and payroll forms keep the legal name; the customer documents can print the logo alone; an invoice shows Amount Due near the top.",
+      "The desktop window opens at the size and place you closed it.",
+      "Every report with Save PDF has a Print button beside it.",
+      "Try a sample company on the Companies page builds a worked example business in its own file, so there is something to look at before your own books are in.",
+      "Form history's Check no longer blames the pay runs after the company name or EIN changed.",
+      "A customer payment and a bill payment take a class, carried on their own posted lines.",
+      "The Journal Entries list sorts by entry date or date entered and narrows to a date range.",
+      "Sidebar sections fold, and the whole sidebar hides and returns with one control (or the [ key).",
+      "Every line in a report's drill-down and on the General Ledger has Edit; a kind with no edit of its own is voided and replaced in one step, each naming the other."
+    ]
+  },
+  "2.31.4": {
+    "title": "Class and job wherever money moves, and payments that cannot double up",
+    "items": [
+      "Two payments sent at the same moment on one invoice no longer both post on a desktop (SQLite) install: the second waits for the first and is refused with the balance, as on PostgreSQL. Bill payments, credit memos, deposits and the other locked paths get the same.",
+      "A bank feed line under review takes a Class, a Job and a Name before it is added; Add all keeps each row's picks; the register's entry row and + Entry have the same boxes.",
+      "A journal line takes its own job beside its class, and a hand-entered journal entry can be edited from the Journal Entries page, not only from a bank register.",
+      "Reclassify Transactions moves a job as well as an account or class; a bank rule carries a class and a job, so a matched line comes in with them.",
+      "A transfer takes a class, shown in the Transfers list; + Entry to a bank or card account keeps the class it showed. A class or job named on a posting must exist."
+    ]
+  },
+  "2.31.3": {
+    "title": "Payroll at the 2026 figures, and a Server Edition that comes back after an update",
+    "items": [
+      "Federal withholding follows the 2026 Publication 15-T schedules; the old ones withheld $196 to $1,166 a year too much. The 2027 Social Security wage base is in place for January.",
+      "Every state's withholding table was set from the state's own 2026 publication, and the California, New York, Oregon and Washington engines were rebuilt from theirs (Paid Leave Oregon was missing). Verify against the publication before filing, as before.",
+      "Form 940 applies the FUTA credit reduction for an employer in a credit-reduction state, and the 1099-NEC threshold is $2,000 for payments made from 2026.",
+      "Server Edition keeps its books under the data folder, copies the desktop books from where the app keeps them, stays running after three days and on battery, and comes back after an update.",
+      "A payroll encryption secret too short to protect anything is refused at startup on every install, the backup script finishes every database, and QuickBooks Desktop ledger exports read whatever the Windows region."
+    ]
+  },
+  "2.31.2": {
+    "title": "A QuickBooks import with no dead ends, and a register that keeps your place",
+    "items": [
+      "A QuickBooks Desktop ledger file with problems is listed with a box to tick each instead of being refused: a transaction that doesn't balance can post with its difference on 3950 Import Differences, a missing account can be created, and a corrected file can replace an earlier partial entry.",
+      "Imported QuickBooks entries read like register entries: the name in Payee, the number in Ref #, and QuickBooks' own type in the Type column.",
+      "The register keeps your dates and your place after you save, the entry row shows with a date set, and your From date is remembered for each account.",
+      "Reading something never changes your books, and the journal's Void sends you to the document whose posting it is.",
+      "Payment and portal links are made with a button, not by reading them, and an API token made as an administrator before 2.29 is refused with what to do instead."
+    ]
+  },
+  "2.31.1": {
+    "title": "Sub-customers, memorized transactions, and stock that comes back out at its own cost",
+    "items": [
+      "Sub-customers: a customer under another, one level deep, shown as \"Parent: Sub\"; a sub billed with its parent posts to the parent's receivable, shows on the parent's statement and aging, and is paid by the parent's payments; the QuickBooks importers keep Parent:Sub.",
+      "Memorized bills and journal entries beside recurring invoices: every QuickBooks frequency, auto-enter or remind, a Due list with Enter now, pause and resume, and one Memorized transactions page for all of them; the app enters due auto-enter memorized bills and journal entries when it opens (once someone signs in, for a company with a password) and once a day, and says what it entered while you were away; recurring invoices still wait for Generate or Enter All Due.",
+      "A bill's void or edit takes its stock back out at the cost it came in at, and a reversal's leftover goes to Cost of Goods Sold, so Inventory always reads quantity times average cost.",
+      "An expense keeps the memo it was given.",
+      "The Invoices list sorts by any column: press a heading, again to reverse.",
+      "A bank feed imports into any bank account in your chart: no need to add it on the Banking page first.",
+      "On Windows, a WebView2 runtime too old for the app's window is named at start, with what to do, instead of a white window; the installer now updates an old one."
+    ]
+  },
+  "2.31.0": {
+    "title": "Split expenses, lines that move, and stock that comes back",
+    "items": [
+      "An expense splits across several accounts, each line with its own job, cost code, class and billable mark; the printed check's stub lists every line.",
+      "Every line form moves a line up or down, drags it, and inserts a line in the middle; Enter Bill shows the vendor's balance, last bills and payments and notes beside the form; a register entry takes attachments.",
+      "A credit memo's lines take their own class and job, and a return puts the cost back with the quantity, at the original sale's cost when the memo names the invoice.",
+      "An item of your own can carry a negative price as a discount, and a sale of more than is on hand says so in the response and the form, or is refused by a new setting.",
+      "The Profit & Loss, Balance Sheet, Trial Balance and P&L Detail can hide zero balances; each piece of a pay run posts to an account you choose, and net pay can wait in 2300 Payroll Liabilities.",
+      "Job reports read a timestamp on the local day, Cc and Bcc addresses are read the way a mail program reads them, a same-version reinstall on Windows replaces the program file, and About credits the artists."
+    ]
+  },
+  "2.30.0": {
+    "title": "Construction from estimate to pay application, and reports on a cash basis",
+    "items": [
+      "Construction: estimating, the contract and its schedule of values, buyout and commitments, change orders, progress billing with retainage, lien waivers, and the WIP, cost-to-complete, change-order and commitment reports.",
+      "Reports on a cash basis: the P&L, Balance Sheet, Trial Balance, General Ledger, P&L Detail and Sales Tax switch between the company default, accrual and cash, and editing a paid document keeps the cash view right.",
+      "The Trial Balance shows bank, card, receivable and payable accounts at their balance as of the end date, the way QuickBooks does.",
+      "Online payments: a clearing account per provider with the fee, payouts recorded and matched to the bank feed, and a void that can record a refunded fee.",
+      "Account numbers are optional on the chart; vendors search and show a payment history; the register keeps its date and links the payee to a vendor; one deposit can carry several donors; email takes Cc and Bcc; a bill's memo prints on its check and Pay Bills prints its checks in one go; the company records its legal entity type.",
+      "The desktop window zooms with Ctrl + / − / 0, Contact support from inside the app, an inventory sale's cost posts to the item's own account, and the QuickBooks ledger import warns about a report over 12 months."
+    ]
+  },
+  "2.29.1": {
+    "title": "Profit & Loss Detail, Bill Quick Entry, and pre-printed checks",
+    "items": [
+      "A Profit & Loss Detail report, a Profit & Loss with one column per month or quarter, totals that open the transactions behind them, and a CSV that keeps the sub-account families.",
+      "Bill Quick Entry keys a stack of vendor bills one after another, invoice Quick Entry can add a customer, and a bill, expense, bank-feed review or bank-rule line can add a new account on the spot.",
+      "A payee added from the bank feed becomes (or matches) a vendor, and the vendor form can set the vendor's bank-feed rule.",
+      "Journal entries and deposits open for editing from the register.",
+      "Pre-printed check stock prints only the values, with an alignment nudge and a test print.",
+      "Settings lists recent email sends and says why one failed; an optional chime when a transaction posts; new lines and items can start untaxed.",
+      "Fixes: the Payables card nets vendor credits, a typed deposit is capped at Undeposited Funds, a late fee follows its invoice's job and void, and two sign-ins on PostgreSQL can no longer deposit one receipt twice or save one bill number twice."
+    ]
+  },
+  "2.29.0": {
+    "title": "A mid-year payroll switch, the fiscal year, and reports by item",
+    "items": [
+      "Payroll takes a mid-year switch: enter each employee's opening year-to-date quarter by quarter, and every form, wage base and stub reads it.",
+      "A processed pay run can be voided, and a draft one discarded.",
+      "Settings sets the first month of the fiscal year; the reports' presets and default period, the dashboard and the nonprofit year to date follow it.",
+      "New reports: Past Customers (a mailing list by service address and last job date), Sales by Item and Purchases by Item.",
+      "Add an item from any line as you type, and find it by a code as well as its name.",
+      "API tokens are never administrators and can be allowed backups; a Mercury bank feed; the sidebar's Open list is a Recent dropdown."
+    ]
+  },
+  "2.28.0": {
+    "title": "Account types and sub-accounts",
+    "items": [
+      "Every account carries a QuickBooks-style detail type, picked on the account form; a new account gets a sensible one from its number and name, and you can change it.",
+      "The Balance Sheet groups current and long-term assets and liabilities; the Profit & Loss puts Other Income and Other Expense below Net Operating Income.",
+      "Sub-accounts nest under their parents on the Chart of Accounts and the statements, with family subtotals, and move from the account form.",
+      "Upgrading moves no figure: every statement shows the same numbers as before, only grouped."
+    ]
+  },
+  "2.27.0": {
+    "title": "A register you can edit, and a bookkeeper's wish list",
+    "items": [
+      "The bank register adds a payee or category as you type, splits a deposit with a fee line, and opens an entry for editing (a reconciled one warns).",
+      "A bill line can be an amount alone; the reconcile screen corrects the statement's ending balance; Reclassify filters by payee.",
+      "Saved invoice messages, one the default, and a giving statement with the ministry's own message and footer.",
+      "A Possible Duplicates report for bank and card accounts, Save CSV on the agings, and a Reconciliation Reports card with pinned Report Center cards.",
+      "An item created with stock on hand posts its value, and a QuickBooks Desktop deposit printed under several check numbers imports."
+    ]
+  },
+  "2.26.0": {
+    "title": "Direct deposit from the page, and last year beside this one",
+    "items": [
+      "A processed pay run makes its direct deposit (ACH) file from the page: Settings → Direct Deposit keeps the bank's numbers, and the run's view has a Direct deposit file button.",
+      "Profit & Loss and Balance Sheet compare to last year: a Prior Year column with $ and % change, on screen and in the PDF and CSV.",
+      "A session ends when its user is deactivated, their role changes or their password changes, and Sign out ends a copied session too.",
+      "An import's whole error list is shown, and saved as a file.",
+      "On Mac, 2.26.0 needs macOS 15 or later."
+    ]
+  },
+  "2.25.0": {
+    "title": "Several companies on one server",
+    "items": [
+      "Server Edition serves every company file in the list: the sign-in screen asks which company, a session works in the company it chose, and two people work in two companies at once.",
+      "A sign-in whose password opens another company switches to it with one click from the topbar, with the role that company gives; the rest ask for their own password.",
+      "Audit log, backups, bank feeds and settings stay per company; a company made under Companies is set up by the administrator who opens it.",
+      "An API token's request names its company with the X-SlowBooks-Company header; --serve-lan brings every listed company up to date first."
+    ]
+  },
+  "2.24.1": {
+    "title": "Checks from the register, and a ledger export caught",
+    "items": [
+      "Print Check for a check written straight into the bank register or entered as an Expense paid from a bank account: the register row and the expense's view print the same 3-per-page voucher as a bill payment's check, each split line on the stub.",
+      "A QuickBooks Transaction Detail by Account export with an added Account column is refused with the export instructions, instead of being read as sales receipts and payments."
+    ]
+  },
+  "2.24.0": {
+    "title": "Working with your accountant",
+    "items": [
+      "An Accountant role: reads everything, posts and voids its own journal entries, nothing else; Settings → Users invites one with a one-time password and an end date.",
+      "Adjusting entries are marked with who posted them; the Adjusting Journal Entries report lists them, and the P&L and Trial Balance can run without them.",
+      "Closing Date Exceptions: every change made into a closed period with the password, before and after.",
+      "The Accountant's Package: statements, ledger, agings, reconciliations, adjustments, exceptions and the audit log in one zip.",
+      "The IIF export carries checks, card charges, transfers, bill payments and journal entries, and the import takes them back; an accountant's journals post as adjusting entries.",
+      "SlowBooks' own Accountant's Copy: Companies → Send to accountant, the accountant works in their own SlowBooks Pro, and Apply accountant's changes brings their entries back once.",
+      "A categorized bank sheet (the Transaction Pro / SaasAnt layout) imports as posted transactions.",
+      "Reclassify Transactions: move many lines to another account, or class, as one audited change.",
+      "Open screens: the pages, registers and reports opened this session are listed at the top of the sidebar.",
+      "Company file encryption on the desktop: a recovery key shown once, unlocked by an administrator's sign-in."
+    ]
+  },
   "2.23.5": {
     "title": "A bookkeeper's first hour",
     "items": [

@@ -5,7 +5,16 @@
 
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException, Request, UploadFile, File, Query
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
@@ -20,7 +29,9 @@ from app.services.csv_export import (
 )
 from app.services.csv_import import import_customers, import_vendors, import_items
 from app.services.chart_import import import_chart
+from app.services.column_fit import add_notes, fit_to_columns
 from app.services.upload_limits import read_limited
+from app.services.request_utils import content_disposition
 
 router = APIRouter(prefix="/api/csv", tags=["csv"])
 
@@ -55,7 +66,7 @@ def _csv_response(
     return Response(
         content=csv_data,
         media_type="text/csv",
-        headers={"Content-Disposition": f"{disposition}; filename={filename}"},
+        headers={"Content-Disposition": content_disposition(filename, disposition)},
     )
 
 
@@ -72,7 +83,11 @@ def csv_export_classes(request: Request, db: Session = Depends(get_db)):
 
 @router.get("/export/jobs")
 def csv_export_jobs(request: Request, db: Session = Depends(get_db)):
-    return _csv_response(csv_export.export_jobs(db), "jobs.csv", request)
+    from app.services.terminology import terms_from_db
+
+    # "grants.csv" on a nonprofit, as its Export Grants button reads
+    filename = f"{terms_from_db(db).slug('Jobs')}.csv"
+    return _csv_response(csv_export.export_jobs(db), filename, request)
 
 
 @router.get("/export/bills")
@@ -138,12 +153,21 @@ def _decode_csv_upload(raw: bytes) -> str:
             )
 
 
+def _fitted(db: Session, run):
+    """An import whose values longer than their column are cut to fit and
+    said in its warnings (column_fit), not refused by PostgreSQL."""
+    cut: list[str] = []
+    with fit_to_columns(db, cut):
+        result = run()
+    return add_notes(result, cut)
+
+
 @router.post("/import/customers")
 async def csv_import_customers(
     file: UploadFile = File(...), db: Session = Depends(get_db)
 ):
     content = _decode_csv_upload(await read_limited(file, label="CSV file"))
-    result = import_customers(db, content)
+    result = _fitted(db, lambda: import_customers(db, content))
     return result
 
 
@@ -152,14 +176,14 @@ async def csv_import_vendors(
     file: UploadFile = File(...), db: Session = Depends(get_db)
 ):
     content = _decode_csv_upload(await read_limited(file, label="CSV file"))
-    result = import_vendors(db, content)
+    result = _fitted(db, lambda: import_vendors(db, content))
     return result
 
 
 @router.post("/import/items")
 async def csv_import_items(file: UploadFile = File(...), db: Session = Depends(get_db)):
     content = _decode_csv_upload(await read_limited(file, label="CSV file"))
-    result = import_items(db, content)
+    result = _fitted(db, lambda: import_items(db, content))
     return result
 
 
@@ -182,20 +206,101 @@ async def csv_import_accounts(
     content = _decode_csv_upload(await read_limited(file, label="chart file"))
     if not content.strip():
         raise HTTPException(status_code=400, detail="The file is empty.")
-    return import_chart(db, content, replace=replace, dry_run=dry_run)
+    return _fitted(
+        db, lambda: import_chart(db, content, replace=replace, dry_run=dry_run)
+    )
+
+
+@router.get("/import/invoices/template")
+def csv_invoice_template(request: Request):
+    """The invoice import's layout (#882): the header row and an example
+    of two invoices, the first of two lines."""
+    from app.services.csv_invoice_import import invoice_template_csv
+
+    return _csv_response(invoice_template_csv(), "invoices-template.csv", request)
+
+
+@router.post("/import/invoices")
+async def csv_import_invoices(
+    file: UploadFile = File(...),
+    dry_run: bool = Query(True),
+    db: Session = Depends(get_db),
+):
+    """Import invoices in SlowBooks' own layout (#882; the template above):
+    one row per invoice line, rows sharing an invoice_number one invoice.
+    Each is made by the invoice form's own path. `dry_run=true` (the
+    default) makes them and rolls them back, answering with what would
+    post; `dry_run=false` posts them, and only when no row is refused."""
+    from app.services.csv_invoice_import import import_invoices
+
+    content = _decode_csv_upload(await read_limited(file, label="CSV file"))
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="The file is empty.")
+    return _fitted(db, lambda: import_invoices(db, content, dry_run=dry_run))
 
 
 @router.post("/import/qb-report")
 async def csv_import_qb_report(
-    file: UploadFile = File(...), db: Session = Depends(get_db)
+    request: Request,
+    file: UploadFile = File(...),
+    adjusting_only: bool = Form(False),
+    add_employees: bool | None = Form(None),
+    outflow_positive: bool = Form(False),
+    answers: UploadFile | str | None = Form(None),
+    db: Session = Depends(get_db),
 ):
     """Import a QuickBooks Desktop report CSV — the documented fallback
     for Desktop, which can't export transactions to IIF. Auto-detects the
     report by its columns: Transaction Detail filtered to Sales Receipt,
-    Deposit Detail, or Check Detail."""
-    from app.services.qb_report_import import import_qb_report
+    Deposit Detail, or Check Detail.
 
+    A Transaction Detail by Account file with problems posts nothing and
+    answers with them and the file's sha256 (#663); ``answers``, a JSON
+    object, is the person's answers to them, sent with the same file again
+    and carrying that sha256: a text field, or a part of its own, as the
+    page sends it (a text field holds 1 MB, and thousands of ticked
+    transactions can be more). Answers made for another file are refused.
+
+    ``add_employees`` (W-138): whether a time report's people who are not
+    on the Employees list are added from their names. Adding employees is
+    an administrator's, or a token's let run payroll: left out of the
+    request, it is yes for those and no for anyone else, whose entries for
+    those people are left out and named; ``true`` from anyone else is
+    refused before the file is read."""
+    from app.routes._roles import may_run_payroll
+    from app.services.qb_ledger_import import (
+        check_answers_file,
+        file_sha256,
+        read_answers,
+    )
+    from app.services.qb_report_import import import_qb_report
+    from app.services.safe_errors import DataProblem
+
+    may_add = may_run_payroll(request)
+    if add_employees and not may_add:
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Adding people to the Employees list needs an administrator, or "
+                "a token that may also run payroll. Leave add_employees out, or "
+                "send it false, to import the time of the people already on the "
+                "list. Nothing was imported."
+            ),
+        )
+    if answers is not None and not isinstance(answers, str):
+        answers = (await read_limited(answers, label="The answers")).decode(
+            "utf-8", "replace"
+        )
+    try:
+        answered = read_answers(answers)
+    except DataProblem as e:
+        raise HTTPException(status_code=400, detail=e.user_text)
     raw = await read_limited(file, label="CSV file")
+    sha = file_sha256(raw)
+    try:
+        check_answers_file(answered, sha)
+    except DataProblem as e:
+        raise HTTPException(status_code=400, detail=e.user_text)
     if (file.filename or "").lower().endswith(".xlsx"):
         # a report saved as Excel (the timesheet reports usually are, #323):
         # its first sheet, cells as they read
@@ -204,4 +309,28 @@ async def csv_import_qb_report(
         content = _sheet_as_csv(raw, computed=True)
     else:
         content = _decode_csv_upload(raw)
-    return import_qb_report(db, content)
+    # ``adjusting_only`` (#344): the report is an accountant's General
+    # Journal entries; anything else in it is refused whole, and what posts
+    # is marked adjusting in the sign-in's name
+    # ``outflow_positive`` (#328): a categorized bank sheet whose amounts
+    # read money out as positive
+    try:
+        return _fitted(
+            db,
+            lambda: import_qb_report(
+                db,
+                content,
+                adjusting_only=adjusting_only,
+                posted_by=db.info.get("acting_username"),
+                outflow_positive=outflow_positive,
+                answers=answered,
+                file_sha=sha,
+                add_employees=may_add if add_employees is None else add_employees,
+                may_add_employees=may_add,
+            ),
+        )
+    except DataProblem as e:
+        # an answer the chart's rules refuse (an account made with a type
+        # its parent does not take, #663): nothing is kept
+        db.rollback()
+        raise HTTPException(status_code=400, detail=e.user_text)

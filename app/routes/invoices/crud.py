@@ -5,23 +5,45 @@ from fastapi import Depends, HTTPException
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.exc import IntegrityError
 
+from app.services.settings_service import default_sales_tax_rate
 from app.database import get_db
-from app.routes._helpers import clamp_pagination
+from app.routes._helpers import clamp_pagination, reject_null_updates
 from app.models.invoices import Invoice, InvoiceLine, InvoiceStatus
 from app.models.items import Item
 from app.models.contacts import Customer
+from app.services.sub_customers import INVOICE_ADDRESS_FIELDS, invoice_addresses
+from app.services.tax_exemption import (
+    note_certificate,
+    refresh_certificate_copy,
+    settle_tax_exempt,
+)
 from app.schemas.invoices import InvoiceCreate, InvoiceUpdate, InvoiceResponse
 from app.services.accounting import (
     _q,
 )
+from app.services.invoice_po_links import linked_purchase_orders
 from app.services.numbering import next_invoice_number
+from app.services.pay_applications import (
+    invoice_is_release_only,
+    invoice_retainage_lines,
+    pay_application_number,
+)
+from app.services.payment_terms import (
+    DocumentTerms,
+    document_due_date,
+    picked_term_id,
+    retie,
+)
 from app.services.closing_date import check_closing_date
+from app.services import pending_attachments
 
 from app.routes.invoices._router import router
 from app.services.contact_balances import home_amount
 from app.routes.invoices.helpers import (
+    invoice_customer_name,
     confirm_credit_limit,
     confirm_zero_total,
+    fill_last_emailed,
     opening_status,
     refuse_due_before_date,
     resolve_line_taxable,
@@ -29,15 +51,19 @@ from app.routes.invoices.helpers import (
     _compute_totals,
     _post_invoice_journal,
     kept_tax,
+    refuse_moving_money,
     refuse_negative_lines,
+    refuse_negative_sale,
     _reverse_and_delete_journal,
+    warn_or_refuse_oversell,
 )
-from app.services.donor_documents import document_label
+from app.services.donor_documents import document_label, invoice_name
 from app.services.jobs_service import (
     refuse_other_customers_jobs,
     refuse_other_customers_jobs_on_edit,
 )
-from app.services.terminology import document_reference, terms_from_db
+from app.services.job_costing import refuse_unknown_line_costs
+from app.services.terminology import document_reference, said, terms_from_db
 from app.services.audit import audited_bulk_delete
 
 
@@ -47,6 +73,7 @@ def list_invoices(
     customer_id: int = None,
     is_sales_receipt: bool = None,
     open_only: bool = False,
+    billed_to: bool = False,
     skip: int = 0,
     limit: int = 500,
     db: Session = Depends(get_db),
@@ -55,7 +82,10 @@ def list_invoices(
     open_only: the invoices money can still be applied to (draft, sent or
     partial, with a balance due) — what Receive Payment, Batch Payments
     and the credit screens offer. Filtered here, so an old open invoice is
-    never lost behind the newest page of paid ones (issue #191)."""
+    never lost behind the newest page of paid ones (issue #191).
+    billed_to, with customer_id: the invoices billed to that customer, its
+    own and those of sub-customers billed with it (#638), what Receive
+    Payment offers a property."""
     skip, limit = clamp_pagination(skip, limit)
     # Eager-load customer (used for customer_name) and lines (in the
     # response model). Without these, returning 500 invoices triggered
@@ -74,7 +104,15 @@ def list_invoices(
             ),
             Invoice.balance_due > 0,
         )
-    if customer_id:
+    if customer_id and billed_to:
+        from app.services.sub_customers import billed_subs
+
+        q = q.filter(
+            Invoice.customer_id.in_(
+                [customer_id] + [s.id for s in billed_subs(db, customer_id)]
+            )
+        )
+    elif customer_id:
         q = q.filter(Invoice.customer_id == customer_id)
     if is_sales_receipt is not None:
         q = q.filter(Invoice.is_sales_receipt == is_sales_receipt)
@@ -85,11 +123,16 @@ def list_invoices(
         .all()
     )
     results = []
+    # the discounts taken, one query for the page (not one a row)
+    terms_reader = DocumentTerms(db, "invoice").prefetch(invoices)
     for inv in invoices:
         resp = InvoiceResponse.model_validate(inv)
+        terms_reader.fill(resp, inv)
         if inv.customer:
-            resp.customer_name = inv.customer.name
+            # "Parent: Sub" for a sub-customer's, as the pickers say it
+            resp.customer_name = invoice_customer_name(inv)
         results.append(resp)
+    fill_last_emailed(db, results)
     return results
 
 
@@ -99,8 +142,14 @@ def get_invoice(invoice_id: int, db: Session = Depends(get_db)):
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
     resp = InvoiceResponse.model_validate(inv)
+    DocumentTerms(db, "invoice").fill(resp, inv)
     if inv.customer:
-        resp.customer_name = inv.customer.name
+        resp.customer_name = invoice_customer_name(inv)
+    resp.pay_application_number = pay_application_number(db, inv)
+    resp.release_only = invoice_is_release_only(inv)
+    resp.retainage_lines = invoice_retainage_lines(inv, resp.pay_application_number)
+    resp.linked_purchase_orders = linked_purchase_orders(db, inv.id)
+    fill_last_emailed(db, [resp])
     return resp
 
 
@@ -118,8 +167,20 @@ def _check_fair_value(fair_value_amount, total) -> None:
 
 @router.post("", response_model=InvoiceResponse, status_code=201)
 def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
+    return post_invoice(data, db)
+
+
+def post_invoice(data: InvoiceCreate, db: Session, *, number: str | None = None):
+    """The one path an invoice is made by: the New Invoice form, the API,
+    sales receipts, billed tickets and the CSV invoice import (#882), which
+    gives `number`, the number the invoice already had in the program it
+    came from. Without it the next number in the company's series is
+    assigned."""
     words = terms_from_db(db)
     check_closing_date(db, data.date)
+    # files attached on the form before this save (#881): checked before
+    # anything is written, attached with the invoice below
+    pending = pending_attachments.take(db, data.pending_attachments)
     customer = db.query(Customer).filter(Customer.id == data.customer_id).first()
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
@@ -143,12 +204,26 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
         if not is_nonprofit(db) and invoice_customer_job_on(db):
             data.job_id = own_job_if_no_others(db, customer.id)
 
+    # An explicit pick of a list entry (#664): validated here, so a bad one
+    # is refused before anything is written.
+    term_id = picked_term_id(db, data.terms, data.payment_term_id)
     # Parse terms for due date (explicit due_date wins; else derive from terms)
-    due_date = data.due_date or _due_date_from_terms(data.date, data.terms)
+    due_date = data.due_date or _due_date_from_terms(db, data.date, data.terms)
     refuse_due_before_date(data.date, due_date)
     refuse_negative_lines(db, data.lines)
-    resolve_line_taxable(db, data.lines, customer)
+    refuse_unknown_line_costs(db, data.lines)
+    # the Tax exempt switch: as sent, else the job's, else the customer's
+    # (#864); on, no line is taxed
+    exempt = settle_tax_exempt(db, data.tax_exempt, customer, data.job_id)
+    resolve_line_taxable(db, data.lines, customer, exempt)
+    # No rate sent: the company's Default Tax Rate, as the form starts one
+    # (#1129); a rate sent, 0 included, is kept.
+    if data.tax_rate is None:
+        data.tax_rate = default_sales_tax_rate(db)
     subtotal, tax_amount, total = _compute_totals(data.lines, data.tax_rate)
+    # discounts past the lines, or a taxable one past the taxed lines: said
+    # in a sentence before the $0.00 question, never a 500 at the posting
+    refuse_negative_sale(data.lines, data.tax_rate, total, noun)
     confirm_zero_total(total, data.allow_zero_total, noun)
     _check_fair_value(data.fair_value_amount, total)
 
@@ -156,19 +231,14 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
     # rollback the session (which expires `customer`) when two concurrent
     # requests both compute MAX+1 and race for the same invoice number.
     cust_id = customer.id
-    cust_name = customer.name
-    cust_fields = {
-        "bill_address1": data.bill_address1 or customer.bill_address1,
-        "bill_address2": data.bill_address2 or customer.bill_address2,
-        "bill_city": data.bill_city or customer.bill_city,
-        "bill_state": data.bill_state or customer.bill_state,
-        "bill_zip": data.bill_zip or customer.bill_zip,
-        "ship_address1": data.ship_address1 or customer.ship_address1,
-        "ship_address2": data.ship_address2 or customer.ship_address2,
-        "ship_city": data.ship_city or customer.ship_city,
-        "ship_state": data.ship_state or customer.ship_state,
-        "ship_zip": data.ship_zip or customer.ship_zip,
-    }
+    cust_name = customer.full_name
+    # The Bill To whole is the payer's (#638; the parent of a sub-customer
+    # billed with it), its street with its name and country, and the
+    # ship-to the customer's, its country with it; an address part the
+    # request gives a value wins. One left out, or sent empty, is the
+    # customer's, as it always was on create (an edit's "" blanks a part).
+    given = {k: getattr(data, k) for k in INVOICE_ADDRESS_FIELDS}
+    cust_fields = invoice_addresses(db, customer, {k: v for k, v in given.items() if v})
 
     invoice = None
     invoice_number = None
@@ -186,9 +256,12 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
     confirm_credit_limit(
         db, customer, home_amount(total, doc_rate), data.allow_over_credit_limit, noun
     )
+    # More of a stock item than is on hand (#642): said in the response,
+    # or refused here when Settings says so. Nothing is written yet.
+    stock_warnings = warn_or_refuse_oversell(db, data.lines)
 
-    for _ in range(10):
-        invoice_number = next_invoice_number(db)
+    for _ in range(1 if number else 10):
+        invoice_number = number or next_invoice_number(db)
         invoice = Invoice(
             invoice_number=invoice_number,
             currency=doc_currency,
@@ -198,6 +271,7 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
             date=data.date,
             due_date=due_date,
             terms=data.terms,
+            payment_term_id=term_id,
             po_number=data.po_number,
             subtotal=subtotal,
             tax_rate=data.tax_rate,
@@ -207,6 +281,7 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
             notes=data.notes,
             class_id=data.class_id,
             job_id=data.job_id,
+            tax_exempt=exempt,
             is_pledge=data.is_pledge,
             fair_value_amount=data.fair_value_amount,
             fair_value_description=data.fair_value_description,
@@ -220,6 +295,15 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
         except IntegrityError as e:
             if "invoice_number" not in str(e.orig).lower():
                 raise
+            if number:
+                # a number given is that invoice's own; another one is
+                # never put in its place
+                db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"{document_reference(face, number)} is already in "
+                    "the books.",
+                ) from e
             last_err = e
             db.rollback()
             invoice = None
@@ -243,10 +327,11 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
             job_id=line_data.job_id,
             class_id=line_data.class_id,
             cost_code_id=line_data.cost_code_id,
+            cost_type=line_data.cost_type,
             is_taxable=(
                 line_data.is_taxable if line_data.is_taxable is not None else True
             ),
-            line_order=line_data.line_order or i,
+            line_order=i,
         )
         db.add(line)
         if getattr(line_data, "billable_cost_id", None):
@@ -263,7 +348,9 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
         bill_time(db, invoice.customer_id, time_pairs)
 
     txn = _post_invoice_journal(db, invoice, data.lines, cust_name)
-    invoice.transaction_id = txn.id
+    # A $0.00 invoice posts no journal, so it keeps transaction_id NULL.
+    if txn is not None:
+        invoice.transaction_id = txn.id
 
     # ---- Phase 11: inventory/COGS posting ----
     # For each line with an inventory-tracked item, decrement qty and post
@@ -285,27 +372,122 @@ def create_invoice(data: InvoiceCreate, db: Session = Depends(get_db)):
                 memo=document_reference(face, invoice_number),
                 txn_date=data.date,
             )
+    db.flush()
+    pending_attachments.bind(db, pending, "invoice", invoice.id)
 
     db.commit()
     db.refresh(invoice)
     resp = InvoiceResponse.model_validate(invoice)
+    DocumentTerms(db, "invoice").fill(resp, invoice)
     resp.customer_name = cust_name
+    resp.warnings = stock_warnings
+    note_certificate(
+        db, resp, customer, invoice.date, invoice.job_id, bool(invoice.tax_exempt)
+    )
     return resp
 
 
 @router.put("/{invoice_id}", response_model=InvoiceResponse)
 def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(get_db)):
+    """Edit an invoice: what the request sends changes, what it leaves out
+    stays as stored.
+
+    The addresses (2.31.1): a bill or ship address part sent, or
+    ``ship_to_country``, is what the invoice gets, "" or null blanking it.
+    The Bill To's name and country stay the ones the invoice was billed
+    with. An edit that moves the invoice to another customer takes the
+    new customer's addresses as create does, the payer's whole Bill To
+    (street, name and country) and the customer's own Ship To with its
+    country, and a part sent with the move wins over the one copied, ""
+    or null blanking it. The invoice form sends no address part: its save
+    keeps the stored addresses, and a change of customer there takes the
+    new customer's. A move is refused (409 ``money_applied``) while a
+    payment or credit memo is applied to the invoice, naming each; an
+    unpaid invoice moves."""
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     if invoice.status == InvoiceStatus.VOID:
-        raise HTTPException(status_code=400, detail="Cannot edit voided invoice")
+        # the document by its own name (a program-fee invoice is no pledge)
+        raise HTTPException(
+            status_code=400,
+            detail=said(
+                "Cannot edit voided {}",
+                invoice_name(invoice, terms_from_db(db)).lower(),
+            ),
+        )
     check_closing_date(db, invoice.date)
     words = terms_from_db(db)
+    # A pay application's invoice carries the retainage leg (1150); an edit here
+    # would repost it without that leg, so only the notes change (#576).
+    if invoice.pay_application_id is not None:
+        other = set(data.model_fields_set) - {"notes"}
+        if other:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This invoice comes from a payment application; change the "
+                    "application instead. Only the notes can be edited here."
+                ),
+            )
 
-    update_data = data.model_dump(
-        exclude_unset=True, exclude={"lines", "allow_zero_total"}
+    # An open invoice carried over from QuickBooks Online onto 1100 has no
+    # posting of its own: its balance is the history's. An edit of its lines
+    # would post a debit and a credit both on 1100 and move the aging without
+    # moving the control (#704), so the lines stay as they came; the dates,
+    # terms and notes edit as on any invoice.
+    if data.lines is not None:
+        from app.services.qbo_export_import import is_carried_invoice
+
+        if is_carried_invoice(db, invoice):
+            # the form sends every line as stored: the same lines are no
+            # change, and are left out so nothing is posted for them; a
+            # line's words count as much as its figures (W-118: a changed
+            # description answered 200 and was dropped)
+            def as_sent(ln):
+                return (
+                    ln.item_id,
+                    _q(Decimal(str(ln.quantity)) * Decimal(str(ln.rate))),
+                    ln.description or "",
+                )
+
+            sent = [as_sent(ln) for ln in data.lines]
+            stored = [as_sent(ln) for ln in invoice.lines]
+            if sent != stored:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "This invoice was carried over from QuickBooks Online as an "
+                        "open balance, so its lines and amount stay as they came. "
+                        "Void it and enter the invoice again, or post a credit memo "
+                        "for the difference."
+                    ),
+                )
+            data = data.model_copy(update={"lines": None})
+
+    update_data = reject_null_updates(
+        Invoice,
+        data.model_dump(exclude_unset=True, exclude={"lines", "allow_zero_total"}),
     )
+    # a discount taken under its terms and date keeps them (#664)
+    from app.services.early_pay_discounts import refuse_moving_its_terms
+
+    refuse_moving_its_terms(db, invoice, update_data, "invoice")
+    if update_data.get("customer_id") not in (None, invoice.customer_id):
+        moved_to = db.get(Customer, update_data["customer_id"])
+        if moved_to is None:
+            raise HTTPException(status_code=404, detail="Customer not found")
+        # The money on an invoice stays with its customer (round 3). Read
+        # under the row lock a payment takes: a payment landing now is
+        # either seen here or waits for the move.
+        invoice = (
+            db.query(Invoice)
+            .filter(Invoice.id == invoice_id)
+            .with_for_update()
+            .populate_existing()
+            .first()
+        )
+        refuse_moving_money(db, invoice, moved_to, words)
     # What the edit changes — the customer, the header's job, a line's job —
     # must leave the invoice on its customer's jobs (NEW-36); what it leaves
     # alone is not judged, so a note saved over a job the user didn't touch
@@ -359,6 +541,7 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
             detail="status cannot be empty; leave it out to keep the invoice's status",
         )
     date_changed = data.date is not None and data.date != invoice.date
+    stock_warnings: list[str] = []
 
     if "currency" in update_data or "exchange_rate" in update_data:
         from app.services.currency import resolve_rate
@@ -374,6 +557,16 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
             db, currency, rate
         )
 
+    # The switch the edit leaves (#864): as sent, else as it was; on for a
+    # non-taxable customer, the one the invoice has after the edit.
+    exempt_after = settle_tax_exempt(
+        db,
+        update_data.get("tax_exempt"),
+        db.get(Customer, update_data.get("customer_id", invoice.customer_id)),
+        update_data.get("job_id", invoice.job_id),
+        current=invoice.tax_exempt,
+    )
+    update_data["tax_exempt"] = exempt_after
     repost_fields = {
         "tax_rate",
         "currency",
@@ -381,6 +574,7 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
         "class_id",
         "job_id",
         "customer_id",
+        "tax_exempt",
     }
     needs_recompute = data.lines is not None or any(
         key in update_data and update_data[key] != getattr(invoice, key)
@@ -390,10 +584,11 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
         # Validate the proposed total before changing headers, lines or journals.
         if data.lines is not None:
             refuse_negative_lines(db, data.lines, invoice)
+            refuse_unknown_line_costs(db, data.lines)
             customer = db.get(
                 Customer, update_data.get("customer_id", invoice.customer_id)
             )
-            resolve_line_taxable(db, data.lines, customer)
+            resolve_line_taxable(db, data.lines, customer, exempt_after)
             effective_lines = data.lines
         else:
             effective_lines = list(invoice.lines)
@@ -403,20 +598,42 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
                 # customer's exemption covers the stored lines too, as it
                 # does on create (found integrating the 2.17.3 fixes).
                 resolve_line_taxable(
-                    db, effective_lines, db.get(Customer, new_customer_id)
+                    db,
+                    effective_lines,
+                    db.get(Customer, new_customer_id),
+                    exempt_after,
                 )
+            elif exempt_after and not invoice.tax_exempt:
+                # switched on without resending the lines (#864)
+                resolve_line_taxable(db, effective_lines, None, True)
         tax_rate = data.tax_rate if data.tax_rate is not None else invoice.tax_rate
         subtotal, tax_amount, total = _compute_totals(effective_lines, tax_rate)
         kept = kept_tax(invoice, tax_rate, effective_lines)
         if kept is not None:
             tax_amount, total = kept, _q(subtotal + kept)
+        # before the $0.00 question and the amount-paid check, so an edit
+        # to a negative total is told what is wrong (an unpaid invoice was
+        # told it was "less than the amount already paid")
+        refuse_negative_sale(
+            effective_lines,
+            tax_rate if kept is None else 0,
+            total,
+            document_label(invoice, words).lower(),
+        )
         confirm_zero_total(
             total, data.allow_zero_total, document_label(invoice, words).lower()
         )
         if total < invoice.amount_paid:
+            from app.services.early_pay_discounts import discounted_on
+
+            part = discounted_on(db, invoice, "invoice")
             raise HTTPException(
                 status_code=400,
-                detail="Invoice total cannot be less than the amount already paid",
+                detail=said(
+                    "{} total cannot be less than the amount already paid",
+                    invoice_name(invoice, words),
+                )
+                + (f" (${invoice.amount_paid:,.2f}{part})" if part else ""),
             )
         # An edit that raises what this invoice leaves owing, or moves it to
         # another customer, asks about the credit limit as a new invoice
@@ -435,6 +652,14 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
                 exclude_invoice_id=(
                     invoice.id if new_customer_id == invoice.customer_id else None
                 ),
+            )
+        # New lines that take a stock item past what is on hand (#642):
+        # only what the edit adds counts, since the stored lines already
+        # came out of stock. Said in the response, or refused when Settings
+        # says so; still before anything is written.
+        if data.lines is not None:
+            stock_warnings = warn_or_refuse_oversell(
+                db, data.lines, before=list(invoice.lines)
             )
 
     # An invoice or sales receipt the QuickBooks Online import created
@@ -475,17 +700,52 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
             for posting in postings:
                 posting.date = data.date
 
+    previous_customer_id = invoice.customer_id
+    previous_job_id = invoice.job_id
+    terms_before = invoice.terms
+    # An explicit pick of a list entry is set through picked_term_id below,
+    # not straight onto the column, so a bad one is refused (#664).
+    pick = update_data.pop("payment_term_id", None)
     for key, val in update_data.items():
         if key == "is_pledge" and val is None:
             continue
         setattr(invoice, key, val)
+    # Terms the person changed tie the invoice to the entry they name now
+    # (#664); the same terms sent back (the form always sends them) leave
+    # it as it was saved, tied or not.
+    terms_changed = retie(db, invoice, terms_before)
+    # An explicit pick ties it even when its text is the entry's own name,
+    # so a legacy invoice can finally follow a term added since (#664).
+    if pick is not None:
+        invoice.payment_term_id = picked_term_id(db, invoice.terms, pick)
+    # Exempt with no copy of its job's certificate yet (or on another job
+    # now), it takes one; a copy already taken stays as it was (#864).
+    refresh_certificate_copy(db, invoice, invoice.job_id != previous_job_id)
+    # Terms changed (or a pick) and no due date sent: recompute it from the
+    # new rule, as bills.py does (#664). A recomputed date before the
+    # invoice date (Net -5) is refused, as on create.
+    if (terms_changed or pick is not None) and "due_date" not in update_data:
+        invoice.due_date = document_due_date(db, invoice)
+        refuse_due_before_date(invoice.date, invoice.due_date)
+    # Moved to another customer: the Bill To whole is the new customer's
+    # payer's as of now, as create makes it, the street with the name and
+    # country, and the ship-to the new customer's with its country; an
+    # address part sent with the move wins over the one copied, "" or null
+    # blanking it (2.31.1 gate, W-59, W-72; round 3). An edit that keeps
+    # the customer keeps the Bill To the invoice was made with, but for the
+    # address parts it sends (set above).
+    if invoice.customer_id != previous_customer_id:
+        sent = {k: v for k, v in update_data.items() if k in INVOICE_ADDRESS_FIELDS}
+        moved_to = db.get(Customer, invoice.customer_id)
+        for key, val in invoice_addresses(db, moved_to, sent).items():
+            setattr(invoice, key, val)
 
     # The SPA always sends due_date now (a field added in the UX pass). An
     # explicitly-cleared field arrives as null, which exclude_unset lets
     # through — without this, clearing the box would wipe the stored due
     # date to NULL. Mirror the create path: derive it from terms + date.
     if "due_date" in update_data and invoice.due_date is None:
-        invoice.due_date = _due_date_from_terms(invoice.date, invoice.terms)
+        invoice.due_date = document_due_date(db, invoice)
 
     # Date changes synchronize owned headers above without replacing splits.
     # Other accounting changes reuse the shared invoice posting authority.
@@ -529,12 +789,13 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
                         class_id=line_data.class_id,
                         job_id=line_data.job_id,
                         cost_code_id=line_data.cost_code_id,
+                        cost_type=line_data.cost_type,
                         is_taxable=(
                             line_data.is_taxable
                             if line_data.is_taxable is not None
                             else True
                         ),
-                        line_order=line_data.line_order or i,
+                        line_order=i,
                     )
                 db.add(new_line)
                 if getattr(line_data, "billable_cost_id", None):
@@ -557,20 +818,33 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
         invoice.total = total
         invoice.balance_due = total - invoice.amount_paid
 
-        # Keep the existing journal identity while reusing create's posting path.
-        if invoice.transaction_id:
+        # Keep the existing journal identity while reusing create's posting
+        # path. An edit crossing $0 in either direction is handled: an invoice
+        # that had no journal (a $0 one) gets a fresh one when it gains a
+        # total, and one edited down to $0 drops its now-empty header rather
+        # than leave a husk behind. An invoice the QBO import created is
+        # posted once, by the adopting branch below — posting it here too
+        # would count its A/R twice.
+        if not adopting:
             from app.models.transactions import Transaction
 
-            txn = db.get(Transaction, invoice.transaction_id)
-            if txn:
-                _reverse_and_delete_journal(db, txn.id)
-                _post_invoice_journal(
-                    db,
-                    invoice,
-                    effective_lines,
-                    invoice.customer.name if invoice.customer else "",
-                    existing_transaction=txn,
-                )
+            old_txn = (
+                db.get(Transaction, invoice.transaction_id)
+                if invoice.transaction_id
+                else None
+            )
+            if old_txn:
+                _reverse_and_delete_journal(db, old_txn.id)
+            new_txn = _post_invoice_journal(
+                db,
+                invoice,
+                effective_lines,
+                invoice_customer_name(invoice) or "",
+                existing_transaction=old_txn,
+            )
+            if new_txn is None and old_txn is not None:
+                db.delete(old_txn)
+            invoice.transaction_id = new_txn.id if new_txn is not None else None
 
         # Phase 11 (audit fix): post compensating inventory movements for
         # lines that changed. No-op if nothing was inventory-tracked.
@@ -582,15 +856,33 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
                 txn_date=invoice.date,
             )
 
+        # The payments on this invoice recognized its income as it stood when
+        # they arrived; rewrite that from the lines as they now stand (#483).
+        if not adopting and invoice.transaction_id is not None:
+            from app.services import cash_basis
+
+            cash_basis.recompute_invoice_cash_lines(db, invoice)
+
+        # A late fee has its own A/R posting that the repost above leaves
+        # standing; the invoice owes it still, so the A/R Aging ties to 1100.
+        from app.services.open_balances import standing_late_fee
+
+        fee = standing_late_fee(db, invoice.id)
+        if fee:
+            invoice.subtotal += fee
+            invoice.total += fee
+            invoice.balance_due = invoice.total - invoice.amount_paid
+
     if adopting:
         txn = _post_invoice_journal(
             db,
             invoice,
             list(invoice.lines),
-            invoice.customer.name if invoice.customer else "",
+            invoice_customer_name(invoice) or "",
             balance_on_income=True,
         )
-        invoice.transaction_id = txn.id
+        invoice.transaction_id = txn.id if txn is not None else None
+        qbo_documents.post_adopted_cash_lines(db, invoice)
 
     # One payment-derived decision for total edits and status-only requests.
     # Unpaid invoices retain the explicitly supported draft/sent lifecycle.
@@ -608,6 +900,17 @@ def update_invoice(invoice_id: int, data: InvoiceUpdate, db: Session = Depends(g
     db.commit()
     db.refresh(invoice)
     resp = InvoiceResponse.model_validate(invoice)
+    DocumentTerms(db, "invoice").fill(resp, invoice)
     if invoice.customer:
-        resp.customer_name = invoice.customer.name
+        resp.customer_name = invoice_customer_name(invoice)
+    resp.warnings = stock_warnings
+    note_certificate(
+        db,
+        resp,
+        invoice.customer,
+        invoice.date,
+        invoice.job_id,
+        bool(invoice.tax_exempt),
+    )
+    fill_last_emailed(db, [resp])
     return resp

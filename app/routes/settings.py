@@ -7,18 +7,36 @@ import logging
 
 from datetime import date
 
+import hashlib
+import json
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, ConfigDict
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.orm import Session
 
+from app.services.terminology import Sentence, said
 from app.database import get_db
 from app.models.settings import DEFAULT_SETTINGS
+from app.schemas.common import StrictModel
+from app.services import bank_check_details
+from app.services import check_memo as _check_memo
+from app.services.nacha_export import validate_routing_number
+from app.services.state_tax.employer_share import (
+    SETTING_KEYS as EMPLOYER_SHARE_KEYS,
+    SHARE_VALUES,
+    refusal as employer_share_refusal,
+)
 from app.services.settings_service import (
     ENCRYPTED_SETTINGS_KEYS,
     SECRET_PLACEHOLDER,
     SettingValueError,
     clean_setting_value,
+    entity_info,
     get_all_settings,
+    get_setting_raw,
     redact_secrets,
     set_setting,
     unreadable_secret_keys,
@@ -47,13 +65,85 @@ _redact_secrets = redact_secrets
 # Settings whose value is one of a fixed set. The SPA renders a <select>;
 # this is the server-side twin so an API token cannot store "banana".
 ENUM_SETTINGS = {
-    "company_type": frozenset({"business", "nonprofit"}),
+    "company_type": frozenset({"business", "nonprofit", "construction"}),
     "ocr_engine": frozenset({"auto", "tesseract"}),
+    # Legal entity type (#488) — kept away from company_type so a sibling PR
+    # that edits that line merges without a conflict. "" is unset and allowed
+    # (an existing company that has not chosen yet); llc_tax_election is only
+    # meaningful for an LLC.
+    "entity_type": frozenset(
+        {
+            "",
+            "sole_proprietor",
+            "general_partnership",
+            "limited_partnership",
+            "llp",
+            "llc",
+            "c_corp",
+            "s_corp",
+        }
+    ),
+    "llc_tax_election": frozenset(
+        {"", "disregarded", "partnership", "s_corp", "c_corp"}
+    ),
     "ask_password_on_start": frozenset({"true", "false"}),
     "invoice_show_logo": frozenset({"true", "false"}),
+<<<<<<< HEAD
     "purchase_tax_recoverable": frozenset({"true", "false"}),
+=======
+    "invoice_logo_only": frozenset({"true", "false"}),
+    # the Amount Due box beside Bill To (#680): shown unless turned off
+    "invoice_show_amount_due": frozenset({"true", "false"}),
+    "company_logo_in_app": frozenset({"true", "false"}),
+>>>>>>> v2.32.3
     "class_warn_blank": frozenset({"true", "false"}),
+    "new_lines_taxable": frozenset({"true", "false"}),
+    "use_account_numbers": frozenset({"true", "false"}),
+    "check_stock": frozenset({"plain", "preprinted"}),
+    # Where the check face prints (#727): bottom = stub / stub / check,
+    # top = check / voucher / voucher (QuickBooks' standard voucher stock).
+    "check_position": frozenset({"bottom", "top"}),
+    # What a bill payment's check memo carries (#800): the bill's
+    # reference, the bill's memo, or nothing (app/services/check_memo.py).
+    "check_memo": _check_memo.CHOICES,
+    "check_blank_stock": frozenset({"true", "false"}),
+    "check_micr_amount": frozenset({"true", "false"}),
+    # The deposit slip (#798): plain paper prints SlowBooks' own slip;
+    # preprinted lays the figures onto the bank's slip by
+    # deposit_slip_layout.
+    "deposit_slip_stock": frozenset({"plain", "preprinted"}),
+    "check_amount_no_dollar_sign": frozenset({"true", "false"}),
+    "check_amount_asterisk_fill": frozenset({"true", "false"}),
+    "warn_date_past": frozenset({"true", "false"}),
+    "warn_date_future": frozenset({"true", "false"}),
+    "warn_duplicate_check_number": frozenset({"true", "false"}),
+    "warn_edit_transaction": frozenset({"true", "false"}),
+    "inventory_refuse_oversell": frozenset({"true", "false"}),
+    "auto_enter_on_open": frozenset({"true", "false"}),
+    # A construction estimate's layout (#774).
+    "estimate_style": frozenset({"line_markup", "commercial_bid"}),
+    # The paid-leave employer share as the agency determined it (#825).
+    **{key: SHARE_VALUES for key in EMPLOYER_SHARE_KEYS},
 }
+
+# The sentence a settings save answers with when the company type changed:
+# an open window keeps the old type's words and sidebar until it is
+# started again, and the app does not redraw them live (owner's call,
+# 2026-11-12: a note, not a live re-render).
+COMPANY_TYPE_WORDS = {
+    "business": "business",
+    "nonprofit": "nonprofit",
+    "construction": "construction",
+}
+COMPANY_TYPE_RESTART_NOTE = (
+    "The company is now a {kind} company. An open SlowBooks Pro window keeps "
+    "its old words and pages until it is started again; restart it to see "
+    "the {kind} ones."
+)
+
+
+# A refusal said in a bookkeeper's words where the bare list would not be.
+ENUM_REFUSALS = {"check_memo": _check_memo.REFUSAL}
 
 
 class SettingsUpdate(BaseModel):
@@ -68,8 +158,24 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
+def _with_entity(db: Session) -> dict:
+    """Settings with secrets redacted, plus a computed `entity` object
+    (settings_service.entity_info) so one table — the server's — decides the
+    entity label, federal return and the Schedule C gate. The UI reads this
+    rather than copying the table (#488)."""
+    settings = get_all_settings(db)
+    result = _redact_secrets(settings)
+    result["entity"] = entity_info(settings)
+    return result
+
+
+def get_settings(db: Session) -> dict:
+    """The settings answer as a dict, for code in this process."""
+    return _with_entity(db)
+
+
 @router.get("")
-def get_settings(db: Session = Depends(get_db)):
+def read_settings(request: Request, db: Session = Depends(get_db)):
     """Every company setting, secrets redacted.
 
     Units to know before copying a value onto a document:
@@ -79,8 +185,42 @@ def get_settings(db: Session = Depends(get_db)):
     orders, recurring templates) is a FRACTION (0.089), kept to six places.
     Divide by 100 before posting; the API rejects a document `tax_rate`
     above 1.
+
+    The answer carries an `ETag`, a digest of the body. Send it back in
+    `If-None-Match` and an unchanged answer is a bare `304 Not Modified`:
+    the open window asks this on focus and on every page it opens (#828),
+    so a setting changed by another window, a script or an API token shows
+    without a Save, at the cost of one small request when nothing changed.
     """
-    return _redact_secrets(get_all_settings(db))
+    body = jsonable_encoder(_with_entity(db))
+    tag = settings_etag(body)
+    if _tag_matches(request.headers.get("if-none-match"), tag):
+        return Response(status_code=304, headers={"ETag": tag})
+    return JSONResponse(body, headers={"ETag": tag})
+
+
+def settings_etag(body: dict) -> str:
+    """The settings answer's entity tag: a digest of exactly what was sent,
+    so any change to a value the body carries (from any route) changes it,
+    and nothing else does. Secrets are redacted before this sees them."""
+    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return '"' + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32] + '"'
+
+
+def _tag_matches(header: str | None, tag: str) -> bool:
+    """If-None-Match holds this tag: one of a comma-separated list, weak
+    (W/) or strong, or `*`."""
+    if not header:
+        return False
+    for candidate in header.split(","):
+        candidate = candidate.strip()
+        if candidate == "*":
+            return True
+        if candidate.startswith("W/"):
+            candidate = candidate[2:]
+        if candidate == tag:
+            return True
+    return False
 
 
 @router.get("/unreadable-secrets")
@@ -92,6 +232,22 @@ def get_unreadable_secrets(db: Session = Depends(get_db)):
     them to be entered again. Recreating a Docker container before 2.18
     lost its settings key this way."""
     return {"keys": unreadable_secret_keys(db)}
+
+
+@router.get("/payroll-accounts")
+def get_payroll_accounts(db: Session = Depends(get_db)):
+    """Where each piece of a pay run posts (#620): the pieces in posting
+    order (net pay, gross wages, employer payroll taxes, each payable), each
+    with its settings key, the account chosen for it (`chosen`, "" for the
+    default), the seeded account it posts to when none is chosen
+    (`default`), what it takes in words (`wanted`), and `problem`, the
+    sentence that says why a chosen account no longer works; plus
+    `choices`, per kind (bank, liability, expense), the active accounts a
+    piece of that kind may be pointed at. The Settings page draws its
+    Payroll Accounts pickers from this."""
+    from app.services import payroll_accounts
+
+    return payroll_accounts.describe(db)
 
 
 def _guard_closing_period(request: Request, db: Session, fields: dict):
@@ -106,6 +262,10 @@ def _guard_closing_period(request: Request, db: Session, fields: dict):
     the override password from them would lock out anyone who set one and
     forgot it. Tokens may still move the date FORWARD (tightening the lock),
     only loosening is refused.
+
+    Since #659 no token reaches settings at all (an administrator's token is
+    refused at the door and no other role writes settings); this stays as
+    the backstop if that ever changes.
     """
     principal = getattr(getattr(request, "state", None), "token_principal", None)
     if principal is None:
@@ -146,6 +306,325 @@ def _guard_closing_period(request: Request, db: Session, fields: dict):
         )
 
 
+def _clearing_account_for_save(db, provider: str, value: str):
+    """Resolve and validate a chosen account id from the settings form, or
+    raise a 400. Shared shape for the clearing and fee pickers."""
+    from app.models.accounts import Account
+
+    try:
+        acct_id = int(value)
+    except (TypeError, ValueError):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{provider.title()} account id must be a number.",
+        )
+    acct = db.query(Account).filter(Account.id == acct_id).first()
+    if acct is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The chosen {provider.title()} account does not exist.",
+        )
+    if acct.is_active is False:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The chosen {provider.title()} account is inactive.",
+        )
+    return acct
+
+
+def _guard_clearing_accounts(db: Session, cleaned: dict) -> None:
+    """A chosen online-payment clearing account must be an ordinary, active
+    asset account — not a bank-feed account (deposits land there at payout,
+    #584) and not a control account (1100 A/R, 1200 Undeposited Funds, …,
+    which the posting code resolves by number). The fee account must be an
+    active expense account. Refuse with a 400 at save rather than letting a
+    bad id post nowhere later."""
+    from app.models.accounts import AccountType
+    from app.services.control_accounts import is_control
+
+    for provider in ("stripe", "paypal", "square"):
+        value = cleaned.get(f"{provider}_clearing_account_id")
+        if value:  # "" clears the override and uses the default account
+            acct = _clearing_account_for_save(db, provider, value)
+            if (
+                acct.account_type != AccountType.ASSET
+                or acct.bank_kind
+                or is_control(acct.account_number, acct.account_type)
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"The {provider.title()} clearing account must be an "
+                        "ordinary asset account — not a bank, credit-card or "
+                        "control account."
+                    ),
+                )
+        fee_value = cleaned.get(f"{provider}_fee_account_id")
+        if fee_value:
+            fee_acct = _clearing_account_for_save(db, provider, fee_value)
+            if fee_acct.account_type != AccountType.EXPENSE:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"The {provider.title()} fee account must be an "
+                        "expense account."
+                    ),
+                )
+
+
+def _guard_payroll_accounts(db: Session, cleaned: dict) -> None:
+    """A chosen payroll posting account (#620) must exist, be active and be
+    a kind the piece takes: a bank account or a liability for net pay, an
+    expense or cost of goods sold account for wages and employer taxes, a
+    liability that is not a credit card or a control account for each
+    payable. Refused with a 400 saying so at save, rather than a pay run
+    that posts somewhere wrong later. "" clears the choice (the seeded
+    default); the table is services/payroll_accounts.py."""
+    from app.models.accounts import Account
+    from app.services import payroll_accounts
+
+    for key, value in cleaned.items():
+        piece = payroll_accounts.PIECE_BY_KEY.get(key)
+        if piece is None or not value:
+            continue
+        acct_id = payroll_accounts.parse_id(value)
+        if acct_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail=f"The {piece.label} account id must be a number.",
+            )
+        acct = db.get(Account, acct_id)
+        problem = payroll_accounts.account_problem(acct, piece, db)
+        if problem:
+            raise HTTPException(status_code=400, detail=problem)
+        _refuse_a_ticked_customer_deposit_account(db, cleaned, piece, acct)
+
+
+def _customer_deposit_ids_after(db: Session, cleaned: dict) -> set[int]:
+    """Customer deposits and retainers (#1237) as it will be after this
+    save: the request's list when it sends one (cleaned to JSON), else the
+    saved one."""
+    from app.services.customer_deposit_accounts import configured_ids
+
+    if "customer_deposit_account_ids" not in cleaned:
+        return configured_ids(db)
+    return {int(i) for i in json.loads(cleaned["customer_deposit_account_ids"])}
+
+
+def _refuse_a_ticked_customer_deposit_account(
+    db: Session, cleaned: dict, piece, acct
+) -> None:
+    """A payroll posting account (#620) may not be one ticked under
+    Customer deposits and retainers (#1237) once this save is made, whether
+    the request sends the list or not: a 400 saying so, rather than a save
+    that leaves the two settings in conflict. An overlap already saved
+    before this save is left for the person to put right (the form sends
+    both settings on every save, so refusing it would refuse every save)."""
+    from app.services.customer_deposit_accounts import configured_ids, payroll_ids
+
+    if acct.id not in _customer_deposit_ids_after(db, cleaned):
+        return
+    if acct.id in configured_ids(db) and acct.id in payroll_ids(db):
+        return
+    raise HTTPException(
+        status_code=400,
+        detail=said(
+            "The "
+            + piece.label
+            + " account cannot be {}: it is ticked under Settings → "
+            "Connections → Deposits → Customer deposits and retainers. Untick "
+            "it there, or choose another account. Nothing was saved.",
+            acct.name,
+        ),
+    )
+
+
+def _deposit_bank_account(db: Session, value, label: str):
+    """The bank account a Make Deposits setting names, or a 422 saying what
+    is wrong with it (#734): an id in the chart, a bank account (not
+    Undeposited Funds, a credit card or any other kind), and active."""
+    from app.models.accounts import Account
+
+    text = str(value).strip()
+    acct = db.get(Account, int(text)) if text.isdigit() else None
+    if acct is None:
+        raise HTTPException(
+            status_code=422,
+            detail=said(
+                label + ": no account {} in the chart. Nothing was saved.", text
+            ),
+        )
+    if acct.bank_kind != "bank":
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"{label} must be a bank account; {acct.name} is not one. "
+                "Nothing was saved."
+            ),
+        )
+    if acct.is_active is False:
+        raise HTTPException(
+            status_code=422,
+            detail=f"{label}: {acct.name} is inactive. Nothing was saved.",
+        )
+    return acct
+
+
+def _guard_customer_deposit_accounts(db: Session, cleaned: dict) -> None:
+    """Customer deposits and retainers (#1237): every account the request
+    ticks (cleaned to a JSON list of ids) is in the chart, a liability, not a
+    bank or credit card account, not a control account (Accounts Payable,
+    Sales Tax Payable and the rest, which their own documents keep), not a
+    construction account the app posts to on its own (Retainage Payable, the
+    WIP accounts, Use Tax Payable, and Customer Deposits, whose job deposits
+    the pay application applies), not a payroll account (the 23xx payroll
+    liabilities and any account Settings → Payroll Accounts names, counting
+    the ones this same request chooses) and active.
+    Anything else is refused with a 422 saying why, before any setting is
+    written.
+
+    An account already on the saved list is judged only on what this save
+    changes: one that has stopped qualifying since it was ticked (made
+    inactive, deleted, renamed onto a construction account) stays on the
+    list the form sends back, is treated as not ticked, and does not lock
+    every other setting; one this save would make a payroll account is
+    refused."""
+    from app.models.accounts import Account
+    from app.services.customer_deposit_accounts import (
+        configured_ids,
+        not_usable_because,
+    )
+
+    if "customer_deposit_account_ids" not in cleaned:
+        return
+    saved = configured_ids(db)
+    label = "Customer deposits and retainers"
+    for acct_id in sorted(_customer_deposit_ids_after(db, cleaned)):
+        acct = db.get(Account, acct_id)
+        if acct_id in saved:
+            if acct is None:
+                continue
+            if not_usable_because(db, acct) is not None or acct.is_active is False:
+                continue
+        if acct is None:
+            raise HTTPException(
+                status_code=422,
+                detail=said(
+                    label + ": no account {} in the chart. Nothing was saved.",
+                    str(acct_id),
+                ),
+            )
+        why = not_usable_because(db, acct, pending=cleaned)
+        if why is None and acct.is_active is False:
+            # it qualifies but for being inactive: say how to fix that
+            raise HTTPException(
+                status_code=422,
+                detail=said(
+                    label + ": {} is inactive. Make it active in the Chart of "
+                    "Accounts, or untick it here. Nothing was saved.",
+                    acct.name,
+                ),
+            )
+        if why:
+            raise HTTPException(
+                status_code=422,
+                detail=said(
+                    label + ": {} " + why + ". Choose a liability account that "
+                    "holds money customers paid ahead. Nothing was saved.",
+                    acct.name,
+                ),
+            )
+
+
+def _guard_deposit_accounts(db: Session, cleaned: dict) -> None:
+    """Make Deposits' default destination (#734) is "" or an active bank
+    account from the chart, and so is every account on its destination
+    list (#735, cleaned to a JSON list of ids). The default must be on the
+    list, or the list empty; each saved value counts where the request
+    leaves it out. Anything else is refused with a 422 before any setting
+    is written."""
+    import json
+
+    if "default_deposit_account_id" in cleaned:
+        value = cleaned["default_deposit_account_id"]
+        if value:
+            acct = _deposit_bank_account(db, value, "Default deposit account")
+            cleaned["default_deposit_account_id"] = str(acct.id)
+    if "deposit_account_ids" in cleaned:
+        for acct_id in json.loads(cleaned["deposit_account_ids"]):
+            _deposit_bank_account(db, acct_id, "Deposit into these accounts")
+    if "default_deposit_account_id" in cleaned or "deposit_account_ids" in cleaned:
+        default = cleaned.get("default_deposit_account_id")
+        if default is None:
+            default = get_setting_raw(db, "default_deposit_account_id") or ""
+        chosen = cleaned.get("deposit_account_ids")
+        if chosen is None:
+            chosen = get_setting_raw(db, "deposit_account_ids") or "[]"
+        try:
+            chosen_ids = {str(i) for i in json.loads(chosen)}
+        except (TypeError, ValueError):
+            chosen_ids = set()
+        if default and chosen_ids and default not in chosen_ids:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    "The default deposit account must be one of the accounts "
+                    "under Deposit into these accounts, or that list must be "
+                    "empty. Nothing was saved."
+                ),
+            )
+
+
+def _clearing_off_warnings(db: Session, cleaned: dict) -> list[str]:
+    """Turning a provider's clearing off while its clearing account still
+    holds money is allowed, with a warning (#584): payouts stay available
+    until the balance is zero, and new captures go straight to the bank side
+    (Undeposited Funds)."""
+    from app.services.payments.clearing import (
+        DISPLAY_NAMES,
+        PROVIDER_NAMES,
+        clearing_balance,
+        clearing_enabled_db,
+    )
+
+    warnings = []
+    for provider in PROVIDER_NAMES:
+        key = f"{provider}_clearing_enabled"
+        if cleaned.get(key) == "false" and clearing_enabled_db(db, provider):
+            held = clearing_balance(db, provider)
+            if held > 0:
+                warnings.append(
+                    f"{DISPLAY_NAMES[provider]} Clearing still holds {held:,.2f}. "
+                    "New payments now skip it, but you can keep recording "
+                    "payouts until it is paid out."
+                )
+    return warnings
+
+
+def _logo_option_needs_its_logo(db: Session, cleaned: dict) -> None:
+    """Show the company logo in SlowBooks Pro never stands on with no logo
+    (2.32.0): a save that would leave it on with none (a form drawn before
+    the logo was removed, a second window, a script, or one that clears the
+    logo's path) stores it off, so a logo uploaded later shows in the app
+    only once an administrator turns it on again. Stored off rather than
+    refused, so a page drawn before the removal still saves its other edits."""
+    from app.services import company_logo, file_store
+
+    path_key = "company_logo_path"
+    if company_logo.SETTING not in cleaned and path_key not in cleaned:
+        return
+    on = cleaned.get(company_logo.SETTING)
+    if on is None:
+        on = get_setting_raw(db, company_logo.SETTING) or ""
+    if on.strip() != "true":
+        return
+    path = cleaned.get(path_key)
+    if path is None:
+        path = get_setting_raw(db, path_key)
+    if file_store.logo_row(db, file_store.logo_id(path)) is None:
+        cleaned[company_logo.SETTING] = "false"
+
+
 @router.put("")
 def update_settings(
     data: SettingsUpdate, request: Request, db: Session = Depends(get_db)
@@ -175,10 +654,11 @@ def update_settings(
         if other:
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    f"Another company file ({other}) is already named "
-                    f"'{incoming['company_name'].strip()}'. Choose a name that "
-                    "tells the two apart."
+                detail=said(
+                    "Another company file ({}) is already named '{}'. Choose "
+                    "a name that tells the two apart.",
+                    other,
+                    incoming["company_name"].strip(),
                 ),
             )
     # Check every value before writing any: one refused field must not leave
@@ -190,9 +670,15 @@ def update_settings(
             continue
         allowed = ENUM_SETTINGS.get(key)
         if allowed is not None and value not in allowed:
+            if key in EMPLOYER_SHARE_KEYS:
+                raise HTTPException(status_code=422, detail=employer_share_refusal(key))
             raise HTTPException(
                 status_code=422,
-                detail=f"{key} must be one of: {', '.join(sorted(allowed))}",
+                detail=ENUM_REFUSALS.get(key)
+                or (
+                    f"{key} must be one of: "
+                    + ", ".join(sorted(x for x in allowed if x))
+                ),
             )
         if key in SECRET_KEYS and value == SECRET_PLACEHOLDER:
             continue
@@ -203,20 +689,58 @@ def update_settings(
     if problems:
         raise HTTPException(
             status_code=422,
-            detail=" ".join(problems) + " Nothing was saved.",
+            # each problem keeps what was typed in it as typed (said)
+            detail=Sentence(" ").join(problems) + " Nothing was saved.",
         )
+    _guard_clearing_accounts(db, cleaned)
+    _guard_payroll_accounts(db, cleaned)
+    _guard_deposit_accounts(db, cleaned)
+    _guard_customer_deposit_accounts(db, cleaned)
+    # The "Taxed as" select is hidden for a non-LLC but the form still submits
+    # its last value; drop a stale election so it never lingers (#488).
+    if "llc_tax_election" in cleaned:
+        effective_type = cleaned.get("entity_type")
+        if effective_type is None:
+            effective_type = get_setting_raw(db, "entity_type") or ""
+        if effective_type != "llc":
+            cleaned["llc_tax_election"] = ""
+    _logo_option_needs_its_logo(db, cleaned)
+    clearing_warnings = _clearing_off_warnings(db, cleaned)
+    # The open window's words and sidebar follow the company type at the
+    # next start (the window that changes it reloads itself): a save from
+    # elsewhere, an agent or a script, is told so in a sentence (#828).
+    type_before = get_setting_raw(db, "company_type") or "business"
     for key, value in cleaned.items():
         set_setting(db, key, value)
+    # The equity accounts follow a newly chosen entity type while the chart
+    # is still the untouched seed and nothing has posted (#488 step 2); the
+    # answer says what happened either way.
+    equity = None
+    if "entity_type" in cleaned or "llc_tax_election" in cleaned:
+        from app.services.entity_equity import apply_entity_equity
+
+        db.flush()
+        equity = apply_entity_equity(db, entity_info(get_all_settings(db)))
     db.commit()
     if "company_name" in incoming:
         from app.services.company_service import sync_manifest_name
 
         sync_manifest_name(incoming.get("company_name"))
-    return _redact_secrets(get_all_settings(db))
+    result = _with_entity(db)
+    if equity is not None:
+        result["entity_equity"] = equity
+    if clearing_warnings:
+        result["clearing_warnings"] = clearing_warnings
+    type_after = cleaned.get("company_type", type_before) or "business"
+    if type_after != type_before:
+        result["restart_note"] = COMPANY_TYPE_RESTART_NOTE.format(
+            kind=COMPANY_TYPE_WORDS.get(type_after, type_after)
+        )
+    return result
 
 
 @router.post("/test-email")
-def test_email(db: Session = Depends(get_db)):
+def test_email(request: Request, db: Session = Depends(get_db)):
     """Feature 8: Send a test email to verify SMTP settings."""
     settings = get_all_settings(db)
     if not settings.get("smtp_host"):
@@ -227,23 +751,114 @@ def test_email(db: Session = Depends(get_db)):
         sent = send_email(
             db=db,
             to_email=settings.get("smtp_from_email") or settings.get("smtp_user", ""),
-            subject="Slowbooks Pro 2026 — Test Email",
-            html_body="<p>This is a test email from Slowbooks Pro 2026. SMTP is configured correctly.</p>",
+            subject="SlowBooks Pro 2026 — Test Email",
+            html_body="<p>This is a test email from SlowBooks Pro 2026. SMTP is configured correctly.</p>",
             entity_type="settings_test",
         )
         if not sent:
-            raise HTTPException(
-                status_code=502,
-                detail="Test email failed to send. See the email log for the reason.",
+            # send_email() swallows the SMTP error and logs it; the answer
+            # says the reason itself (#447): the sentence and, Test Email
+            # being an administrator's, the mail server's reply as it was
+            # received, read through the one reader of the log
+            from app.routes._roles import reads_mail_server_words
+            from app.services.email_errors import failed_test_email_detail
+
+            detail = failed_test_email_detail(
+                db, reads_mail_server_words(request), settings.get("smtp_host", "")
             )
-        return {"status": "sent"}
+            raise HTTPException(status_code=502, detail=detail)
+        from app.services.email_errors import sent_answer
+
+        # with a note when the server refused a copy (an Always CC or
+        # Always BCC address it does not take)
+        return sent_answer(db, "settings_test", None)
     except HTTPException:
         # Don't let the catch-all below rewrite our own 502 into a 500.
         raise
     except Exception:
-        # SMTP errors carry hostnames and server banners: log them, say only
-        # that it failed (the email log has the reason, as the 502 says).
+        # A failure before send_email ran (never SMTP, which it catches): log
+        # the traceback and point at the list without echoing internals.
         logger.exception("Test email failed")
         raise HTTPException(
-            status_code=500, detail="Email failed — see the email log for the reason"
+            status_code=500,
+            detail=(
+                "Email failed — see Settings → Email (SMTP) → Recent sends "
+                "for the reason."
+            ),
         )
+
+
+# ----- a bank account's check details (#739) --------------------------------
+
+_FRACTIONAL = re.compile(r"[0-9][0-9 /-]*")
+_ON_US = re.compile(r"[0-9][0-9-]*")
+
+
+class BankCheckDetailsIn(StrictModel):
+    """What blank check stock prints for a bank account. Each field left out
+    keeps what is saved; `account_number` "" clears it."""
+
+    bank_name: str = Field(default="", max_length=100)
+    bank_city_state: str = Field(default="", max_length=100)
+    fractional_routing: str = Field(default="", max_length=30)
+    routing_number: str = Field(default="", max_length=9)
+    account_number: str = Field(default="", max_length=17)
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def _strip(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("routing_number")
+    @classmethod
+    def _aba(cls, value):
+        if value and not validate_routing_number(value):
+            raise ValueError(
+                "The routing number is the bank's 9-digit ABA routing number, "
+                "as printed at the left of the MICR line of a check."
+            )
+        return value
+
+    @field_validator("account_number")
+    @classmethod
+    def _on_us(cls, value):
+        if value and not _ON_US.fullmatch(value):
+            raise ValueError(
+                "The account number is digits, with dashes where the bank "
+                "prints them, up to 17 characters."
+            )
+        return value
+
+    @field_validator("fractional_routing")
+    @classmethod
+    def _fraction(cls, value):
+        if value and not _FRACTIONAL.fullmatch(value):
+            raise ValueError(
+                "The fractional routing number is digits, dashes and a "
+                "slash, like 70-1234/719."
+            )
+        return value
+
+
+def _check_bank_account(db: Session, account_id: int):
+    from app.routes.checks import _bank_account
+
+    return _bank_account(db, account_id)
+
+
+@router.get("/check-bank-details/{account_id}")
+def get_bank_check_details(account_id: int, db: Session = Depends(get_db)):
+    """A bank account's details for blank check stock (#739); the account
+    number reads as its last four. Under /api/settings so writing them is
+    an administrator's, as the rest of check printing's setup is."""
+    _check_bank_account(db, account_id)
+    return bank_check_details.describe(db, account_id)
+
+
+@router.put("/check-bank-details/{account_id}")
+def put_bank_check_details(
+    account_id: int, data: BankCheckDetailsIn, db: Session = Depends(get_db)
+):
+    """Save a bank account's details for blank check stock (#739)."""
+    _check_bank_account(db, account_id)
+    return bank_check_details.save(db, account_id, data.model_dump(exclude_unset=True))

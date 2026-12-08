@@ -48,7 +48,7 @@ rewrite.
    awarded, in progress, closed, not awarded), type, dates, site address,
    contract amount, notes. Display name "Customer: Job" so QB migrants feel at
    home. Customers gain nothing structural; the job is the child.
-3. **Cost codes.** `cost_codes` with a CSI-style default list, each mapped to an
+3. **Cost codes.** `cost_codes` with a division/section default list, each mapped to an
    expense or COGS account, with a cost type (labor, material, subcontract,
    equipment, other). Job cost detail is job × cost code × cost type.
 4. **Costs in.** Bills, expenses, card charges, checks and PO lines take job,
@@ -171,7 +171,7 @@ lesson: synthetic inputs hide every real fault).
   OT × 1.5, DT × 2; burden % = employee's, else the labor type's. Only
   submitted/approved entries post, once each (`time_entries.job_cost_id`).
 - **Budgets have no period** (a budget is a job-to-date number); actuals
-  honour the period filter. Estimate-seeded rows are replaced on re-seed;
+  honor the period filter. Estimate-seeded rows are replaced on re-seed;
   rows edited by hand become `manual` and survive.
 - **Cost types stay a string key** on cost codes / lines (`cost_types.code`),
   validated against the table by the routes, so the earlier `cost_type`

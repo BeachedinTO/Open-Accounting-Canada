@@ -28,7 +28,13 @@ def test_the_dialogs_tab_is_walked_in_script_in_the_browsers_order():
     walk = utils[utils.index("function modalKeydown(e)") :]
     walk = walk[: walk.index("document.addEventListener('keydown', modalKeydown)")]
     assert "if (e.key !== 'Tab' || e.defaultPrevented) return;" in walk
-    assert "const stops = _tabStops(modal, active);" in walk
+    # the dialog's own stops, plus a toastAction toast's (outside the dialog),
+    # so the + Entry add-payee offer is Tab-reachable from the trap (#386 review)
+    assert (
+        "const stops = _tabStops(modal, active)"
+        ".concat(toasts ? _tabStops(toasts, active) : []);" in walk
+    )
+    assert "const toasts = document.getElementById('toast-container');" in walk
     # wraps at the ends, and from the dialog itself goes to its first or last
     assert "stops[(i + (back ? -1 : 1) + stops.length) % stops.length]" in walk
     assert "next = back ? stops[stops.length - 1] : stops[0];" in walk
@@ -47,10 +53,13 @@ def test_the_dialogs_tab_is_walked_in_script_in_the_browsers_order():
         utils,
     )
     # the dialog's first control is found the same way — passing a form's
-    # own skip link by (#266), which stays the first stop for Tab
+    # own skip link by (#266), which stays the first stop for Tab, and a
+    # field's tortoise (#977) and the Activity panel's toggle (#1095), which
+    # stay in the Tab order
     assert "const stops = _tabStops($('#modal-body'), null);" in utils
     assert (
-        "const first = stops.find(el => !el.matches('.skip-link')) || stops[0];"
+        "const first = stops.find(el => !el.matches('.skip-link, [data-hint], [data-activity-toggle]'))"
+        " || stops.find(el => !el.matches('[data-hint], [data-activity-toggle]'));"
         in utils
     )
     # a text box's words are selected on the way in, a textarea's are not
@@ -123,6 +132,32 @@ def test_the_alt_shortcuts_compare_the_keys_position_and_cmd_k_finds():
     )
     assert not re.search(r"(?<!!)e\.altKey && e\.key === '[a-z]'", keys)
     assert "((e.ctrlKey || e.metaKey) && !e.altKey && e.key === 'k')" in keys
+
+
+def test_ctrl_f_finds_only_in_the_desktop_window():
+    """#695: the desktop app has no find bar of its own, so Ctrl+F (⌘F)
+    opens Find on this screen there (find.js); in a browser it stays the
+    browser's find in page. The record search keeps Ctrl+K and /."""
+    app = _src("app.js")
+    keys = app[app.index("// Keyboard shortcuts.") :]
+    keys = keys[: keys.index("// Close search dropdown")]
+    assert "if (window.FindBar && App.inDesktopShell()) {" in keys
+    assert (
+        "if (FindBar.isFindKey(e)) { e.preventDefault(); FindBar.open(); return; }"
+        in keys
+    )
+    assert "desktopFind" not in app
+    find = _src("find.js")
+    assert (
+        "return (e.ctrlKey || e.metaKey) && !e.altKey && (e.key === 'f' || e.key === 'F');"
+        in find
+    )
+    shim = _src("desktop_shim.js")
+    assert "inShell: inDesktopShell," in shim
+    assert "window.SlowbooksDesktop.inShell()" in app
+    assert "search.setAttribute('aria-keyshortcuts', `${mod}+K /`);" in app
+    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    assert html.index("/static/js/find.js") < html.index("/static/js/app.js")
 
 
 # ── NEW-30 ────────────────────────────────────────────────────────────────
@@ -245,10 +280,17 @@ def test_the_line_class_and_function_cells_leave_their_names_to_the_grid_rule():
         '<select class="${cls}-fund" data-no-search><option value="">Same as header</option>'
         in utils
     )
-    assert '<select class="${cls}">${Nonprofit.optionsHtml(selected' in utils
-    # the rule that names them: the column heading and "line N"
-    assert "rowName = `line ${row.sectionRowIndex + 1}`;" in utils
-    assert "return [heading, rowName].filter(Boolean).join(', ');" in utils
+    # the Function picker shares its cell with Split (side by side, so the
+    # mouse can reach Split); it still carries no name of its own
+    assert (
+        '<select class="${cls}" style="flex:1 1 5em;min-width:5em;">'
+        "${Nonprofit.optionsHtml(selected" in utils
+    )
+    # the rule that names them: the column heading and "line N", N being the
+    # line's place among the lines (a row that belongs to the line above it,
+    # a nonprofit's Split chooser, is not a line and takes that line's number)
+    assert "rowName = `line ${_linePlaces(body, places).get(row)}`;" in utils
+    assert "[heading, rowName].filter(Boolean).join(', ')" in utils
 
 
 # ── NEW-39 ────────────────────────────────────────────────────────────────
@@ -266,7 +308,7 @@ def test_the_drill_downs_position_is_a_live_status_with_the_account():
     )
 
 
-# ── Review, round 2: Back is inert over a form ───────────────────────────
+# ── Review: Back is inert over a form ───────────────────────────
 
 
 def test_back_is_inert_over_a_dialog_with_no_address_of_its_own():
@@ -310,7 +352,7 @@ def test_back_is_inert_over_a_dialog_with_no_address_of_its_own():
         assert "openModal(" in src[at - 200 : at], name
 
 
-# ── Review, round 2: a replaced address keeps the entry's state ──────────
+# ── Review: a replaced address keeps the entry's state ──────────
 
 
 def test_a_replaced_address_keeps_the_entrys_state_and_the_button_follows():
@@ -326,7 +368,7 @@ def test_a_replaced_address_keeps_the_entrys_state_and_the_button_follows():
     ):
         assert "replaceState(null" not in _src(name), name
     reports = _src("reports.js")
-    assert reports.count("ReportsPage._addressReportCenter();") == 3
+    assert reports.count("ReportsPage._addressReportCenter();") == 4
     assert (
         "history.replaceState(history.state, '', '#/reports');\n        App.addressShown();"
         in reports
@@ -334,7 +376,7 @@ def test_a_replaced_address_keeps_the_entrys_state_and_the_button_follows():
     assert "if (location.hash !== '#/settings') App.stayPut();" in _src("settings.js")
 
 
-# ── Review, round 2: the nits ────────────────────────────────────────────
+# ── Review: the nits ────────────────────────────────────────────
 
 
 def test_an_unchecked_radio_group_is_one_stop_its_first_radio():
@@ -350,7 +392,7 @@ def test_an_unchecked_radio_group_is_one_stop_its_first_radio():
 
 def test_the_shortcut_list_follows_the_screen_reader_bullets():
     docs = (ROOT / "docs/accessibility.md").read_text(encoding="utf-8")
-    bullets_end = docs.index("State is never conveyed by colour alone")
+    bullets_end = docs.index("State is never conveyed by color alone")
     assert docs.index("### Keyboard shortcuts") > bullets_end
     assert docs.index("### Keyboard shortcuts") < docs.index(
         "## What we know is still open"
@@ -360,7 +402,7 @@ def test_the_shortcut_list_follows_the_screen_reader_bullets():
     )
 
 
-# ── Review, round 3: a declined leave goes back to its entry ─────────────
+# ── Review: a declined leave goes back to its entry ─────────────
 
 
 def test_a_declined_leave_goes_back_to_the_entry_it_left():
@@ -380,7 +422,7 @@ def test_a_declined_leave_goes_back_to_the_entry_it_left():
     assert "if (location.hash !== '#/settings') App.stayPut();" in _src("settings.js")
 
 
-# ── Round 3, NEW-42: Back is a bordered gold button that reads "← Back" ──
+# ── NEW-42: Back is a bordered gold button that reads "← Back" ──
 
 
 def test_back_is_a_bordered_gold_button_in_both_themes():
@@ -415,7 +457,7 @@ def test_back_is_a_bordered_gold_button_in_both_themes():
     assert "border-color: transparent;" in off and "color: var(--text-muted);" in off
 
 
-# ── Round 3, NEW-43: focus is visible on every control, by keyboard only ─
+# ── NEW-43: focus is visible on every control, by keyboard only ─
 
 
 def _rule(css, head, last=False):
@@ -474,7 +516,7 @@ def test_focus_is_visible_on_every_control_by_keyboard_only():
     assert "A field keeps its own focus style" in docs
 
 
-# ── Round 3 review: the ring is two colours, and a control's own ring wins ─
+# ── Review: the ring is two colours, and a control's own ring wins ─
 
 
 def test_the_generic_ring_counts_for_nothing_against_a_controls_own():
@@ -609,13 +651,28 @@ def test_the_skip_link_draws_the_ring_and_goes_to_the_content_in_place():
         dark, '[data-theme="dark"] .skip-link:focus {'
     )
     html = (ROOT / "index.html").read_text(encoding="utf-8")
-    assert '<a href="#page-content" class="skip-link">Skip to main content</a>' in html
+    # the page's own skip link is an icon button at the start of the top
+    # bar, named and titled, so its ring covers nothing (2.31.8)
+    bar = html[html.index('<div id="topbar">') :]
+    first = bar[bar.index("<a ") : bar.index("</a>")]
+    assert bar.index("<a ") < bar.index("<button"), "the bar's first control"
+    for part in (
+        'href="#page-content"',
+        'class="skip-link skip-link--bar"',
+        'id="skip-link"',
+        'aria-label="Skip to main content"',
+        'title="Skip to main content"',
+    ):
+        assert part in first, part
+    ring = _rule(css, "#topbar .skip-link--bar:focus-visible {")
+    assert "outline: 2px solid var(--focus-ring);" in ring
+    assert "position: static;" in _rule(css, "#topbar .skip-link--bar {")
     # the content takes focus only while the skip link puts it there: a
     # standing tabindex made any click on blank content focus it
     assert '<div id="page-content"></div>' in html
     assert 'id="page-content" tabindex' not in html
     boot = _src("bootstrap.js")
-    wire = boot[boot.index("const skip = document.querySelector('.skip-link');") :]
+    wire = boot[boot.index("const skip = document.getElementById('skip-link');") :]
     wire = wire[: wire.index("main.focus();") + len("main.focus();")]
     assert "e.preventDefault();" in wire
     assert "const main = document.getElementById('page-content');" in wire
@@ -642,7 +699,7 @@ def test_a_sidebar_link_draws_the_ring_inside_its_edge():
     assert "--focus-halo: #080c14;" in _rule(dark, '[data-theme="dark"] #sidebar {')
 
 
-# ── Round 3, NEW-44: a page's Notes box saves only a change ──────────────
+# ── NEW-44: a page's Notes box saves only a change ──────────────
 
 
 def test_a_pages_notes_box_saves_only_a_change():
@@ -693,7 +750,7 @@ def test_a_pages_notes_box_saves_only_a_change():
         assert f"{page}._noteTimers[id] = setTimeout(" in status, name
 
 
-# ── Round 3, W-7: Back refocuses the chart's account and the drill-down's line ──
+# ── W-7: Back refocuses the chart's account and the drill-down's line ──
 
 
 def test_back_refocuses_the_charts_account_link_and_the_drill_downs_line():
@@ -703,7 +760,8 @@ def test_back_refocuses_the_charts_account_link_and_the_drill_downs_line():
         'data-row-key="account:${Number(a.id)}" onclick="ReportsPage._leaveFrom(this)"'
         in app
     )
-    nav = app[app.index("async navigate(hash) {") :]
+    # the move that draws the page (App.navigate runs the last one asked for)
+    nav = app[app.index("async _navigateTo(hash, seq) {") :]
     nav = nav[: nav.index("\n    },")]
     hook = "if (history.state && history.state.focus) ReportsPage._refocusRow($('#page-content'));"
     assert hook in nav
@@ -737,7 +795,7 @@ def test_back_refocuses_the_charts_account_link_and_the_drill_downs_line():
     )
 
 
-# ── Round 3 review, Q6: every row hop keys on the element clicked ────────
+# ── Review, Q6: every row hop keys on the element clicked ────────
 
 
 def test_every_row_hop_passes_the_element_clicked():
@@ -754,8 +812,10 @@ def test_every_row_hop_passes_the_element_clicked():
     assert reports.count("ReportsPage.openCustomer(${i.customer_id}, this)") == 2
     assert reports.count("ReportsPage.openVendor(${i.vendor_id}, this)") == 2
     assert "ReportsPage.openCustomer(${j.customer_id}, this)" in reports
+    # the Past customers row (#436) passes the element too
+    assert "ReportsPage.openCustomer(${r.customer_id}, this)" in reports
     calls = re.findall(r"ReportsPage\.open(?:Customer|Vendor)\(([^)]*)\)", reports)
-    assert len(calls) == 5 and all(c.endswith(", this") for c in calls), calls
+    assert len(calls) == 6 and all(c.endswith(", this") for c in calls), calls
     # Job Profitability: the job's link passes itself, the row its job's link
     assert "`ReportsPage._leaveFrom(${from});App.navigate(" in reports
     assert """jobCall(j, "this.querySelector('[data-row-key^=job]')")""" in reports
@@ -886,7 +946,7 @@ def test_every_field_takes_a_fields_look_and_focus_style():
     look of its own wins) and a field's focus style over every look (last
     in the sheet), in both themes; with the system's high-contrast colours
     the system's highlight is its ring. The dark theme's focus for a form's
-    own text box outranks the light one again (round 3 had given the light
+    own text box outranks the light one again (the light
     rule two :not()s, and the pale ground showed in the dark theme)."""
     css = (ROOT / "app/static/css/style.css").read_text(encoding="utf-8")
     dark = (ROOT / "app/static/css/dark.css").read_text(encoding="utf-8")
@@ -968,7 +1028,7 @@ def test_a_control_the_keyboard_puts_under_settings_save_bar_is_scrolled_clear()
     assert "document.addEventListener('focusin'" not in src
     for line in (
         "const a = e.target, bar = document.getElementById('settings-savebar');",
-        "if (!bar || !a || !a.closest || bar.contains(a) || !a.closest('#settings-form')) return;",
+        "if (!bar || !a || !a.closest || bar.contains(a) || !a.closest('#settings-panel')) return;",
         "if (!App.keyboardFocus()) return;",
         "if (!b.height || !content) return;",
         "const over = a.getBoundingClientRect().bottom + 8 - b.top;",
@@ -1171,7 +1231,7 @@ def test_a_wide_table_with_no_control_takes_tab_itself():
 
 
 def test_focus_the_app_moves_for_the_keyboard_says_so_outright():
-    """NEW-43, round 3: WebKit counts focus moved in script as the
+    """NEW-43: WebKit counts focus moved in script as the
     keyboard's — and draws the ring — only when the focus before it was the
     keyboard's, so in a dialog opened with a click Tab moved focus with no
     ring. focusFor says it outright where the keyboard moved it."""

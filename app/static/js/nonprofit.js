@@ -22,11 +22,8 @@ const ReleasesPage = {
         </tr>`).join('');
         return `
             <div class="page-header">
-                <h2>Releases from Restriction</h2>
+                <div style="display:flex; gap:4px; align-items:center;"><h2>Releases from Restriction</h2>${hint("When a restricted fund spends for its purpose, release that much to net assets without donor restrictions. The amount suggested is the fund's spending in the period less what was already released.", 'Releases from Restriction')}</div>
                 <button class="btn btn-primary" onclick="ReleasesPage.showForm()">+ Release</button>
-            </div>
-            <div class="toolbar" style="font-size:11px; color:var(--gray-500);">
-                When a restricted fund spends for its purpose, release that much to net assets without donor restrictions. The amount suggested is the fund's spending in the period less what was already released.
             </div>
             ${releases.length === 0 ? `<div class="empty-state"><p>No releases yet.</p></div>` : `
             <div class="table-container"><table>
@@ -56,7 +53,7 @@ const ReleasesPage = {
                     <div class="form-group"><label>Period end</label>
                         <input name="period_end" type="date" value="${todayISO()}" onchange="ReleasesPage.suggest()"></div>
                     <div class="form-group"><label>Amount *</label>
-                        <input name="amount" type="number" step="0.01" min="0.01" required></div>
+                        <input name="amount" class="money" type="number" step="0.01" min="0.01" required></div>
                     <div class="form-group" style="display:flex;align-items:flex-end;">
                         <button type="button" class="btn btn-secondary" onclick="ReleasesPage.suggest()">Suggest</button></div>
                     <div class="form-group full-width" id="release-hint" style="font-size:11px; color:var(--gray-500);"></div>
@@ -87,6 +84,7 @@ const ReleasesPage = {
     async save(e) {
         e.preventDefault();
         const form = e.target;
+        if (!(await TxnWarn.ok(form))) return;
         try {
             const rel = await API.post('/nonprofit/releases', {
                 date: form.date.value,
@@ -113,11 +111,10 @@ const ReleasesPage = {
                     ${r.memo ? `<div style="color:var(--text-muted)">${escapeHtml(r.memo)}</div>` : ''}
                 </div>
                 <div style="text-align:right">
-                    <div style="font-size:20px;font-weight:700">${formatCurrency(r.amount)}</div>
+                    <div style="font-size:20px;font-weight:700">${formatCurrency(r.amount)} ${hint(`Posted as a debit to Net Assets With Donor Restrictions and a credit to Net Assets Without, both tagged to the ${T('class')}.`, 'Amount')}</div>
                     <div>${r.status === 'void' ? '<span style="color:var(--text-danger);font-weight:600">VOID</span>' : `<button data-destructive class="btn btn-sm btn-secondary" onclick="ReleasesPage.voidEntry(${r.id})">Void</button>`}</div>
                 </div>
             </div>
-            <div style="font-size:11px;color:var(--gray-500)">Posted as a debit to Net Assets With Donor Restrictions and a credit to Net Assets Without, both tagged to the ${T('class')}.</div>
             <div class="form-actions"><button class="btn btn-secondary" onclick="closeModal()">Close</button></div>`);
     },
 
@@ -173,14 +170,11 @@ const AllocationsPage = {
         </tr>`).join('');
         return `
             <div class="page-header">
-                <h2>Functional Allocations</h2>
+                <div style="display:flex; gap:4px; align-items:center;"><h2>Functional Allocations</h2>${hint(`Rules split a shared cost across program, management and fundraising (and across ${T('classes')}). Run one at month end on what is still unassigned; use the same rule from the Split button on a bill or journal line.`, 'Functional Allocations')}</div>
                 <div>
                     <button class="btn btn-secondary" onclick="AllocationsPage.showRule()">+ Allocation Rule</button>
                     <button class="btn btn-primary" onclick="AllocationsPage.showRun()">Run a Rule</button>
                 </div>
-            </div>
-            <div class="toolbar" style="font-size:11px; color:var(--gray-500);">
-                Rules split a shared cost across program, management and fundraising (and across ${T('classes')}). Run one at month end on what is still unassigned; use the same rule from the Split button on a bill or journal line.
             </div>
             <h3 style="margin:12px 0 6px; font-size:13px;">Rules</h3>
             ${rules.length === 0 ? `<div class="empty-state"><p>No allocation rules yet.</p></div>` : `
@@ -211,7 +205,7 @@ const AllocationsPage = {
     async showRule(id = null) {
         await AllocationsPage._loadRefs();
         const rule = id ? AllocationsPage._rules.find(r => r.id === id) : null;
-        const acctOpts = AllocationsPage._opt(AllocationsPage._accounts, 'id', a => `${a.account_number || ''} ${a.name}`.trim(), rule?.source_account_id, 'Any expense account');
+        const acctOpts = AllocationsPage._opt(AllocationsPage._accounts, 'id', a => accountWords(a, null, ' '), rule?.source_account_id, 'Any expense account');
         const classOpts = AllocationsPage._opt(AllocationsPage._classes, 'id', c => c.name, rule?.source_class_id, `Any ${T('class')}`);
         const targets = rule?.targets?.length ? rule.targets : [{ function: 'program', weight: 70 }, { function: 'management', weight: 20 }, { function: 'fundraising', weight: 10 }];
         openModal(rule ? `Rule: ${escapeHtml(rule.name)}` : 'New Allocation Rule', `
@@ -229,8 +223,7 @@ const AllocationsPage = {
                     <div class="form-group full-width"><label>Notes</label><input name="notes" value="${escapeHtml(rule?.notes || '')}"></div>
                     ${rule ? `<div class="form-group full-width"><label style="font-weight:normal"><input type="checkbox" name="is_active" ${rule.is_active ? 'checked' : ''}> Active</label></div>` : ''}
                 </div>
-                <h3 style="margin:12px 0 8px;font-size:14px;">Targets</h3>
-                <div style="font-size:11px;color:var(--gray-500);margin-bottom:6px">Each share lands in a ${T('class')}, a function, or both. Weights are relative (70/20/10, or square feet).</div>
+                <div style="display:flex; gap:4px; align-items:center; margin:12px 0 8px;"><h3 style="margin:0;font-size:14px;">Targets</h3>${hint(`Each share lands in a ${T('class')}, a function, or both. Weights are relative (70/20/10, or square feet).`, 'Targets')}</div>
                 <div class="table-container"><table class="line-items-table">
                     <thead><tr><th scope="col">${T('Class')}</th><th scope="col">Function</th><th scope="col" class="alloc-job-col">${T('Job')} (hours)</th><th scope="col" class="col-qty">Weight</th><th scope="col"></th></tr></thead>
                     <tbody id="rule-targets">${targets.map(t => AllocationsPage.targetHtml(t)).join('')}</tbody>
@@ -340,7 +333,7 @@ const AllocationsPage = {
             if (!p.pool.length) { box.innerHTML = '<em>Nothing unassigned on the source for that period.</em>'; return; }
             box.innerHTML = `<div class="table-container"><table class="data-table" style="font-size:12px">
                 <thead><tr><th scope="col">Unassigned on</th><th scope="col" class="amount">Amount</th></tr></thead>
-                <tbody>${p.pool.map(r => `<tr><td>${escapeHtml(`${r.account_number || ''} ${r.account_name}`.trim())}</td><td class="amount">${formatCurrency(r.amount)}</td></tr>`).join('')}
+                <tbody>${p.pool.map(r => `<tr><td>${accountLabel(r, r.account_name, ' ')}</td><td class="amount">${formatCurrency(r.amount)}</td></tr>`).join('')}
                 <tr style="font-weight:600"><td>Total</td><td class="amount">${formatCurrency(p.total)}</td></tr></tbody></table></div>
                 <div style="margin-top:6px">Would move to: ${p.lines.map(l => `${escapeHtml([l.class_name, Nonprofit.label(l.function)].filter(Boolean).join(' / '))} ${formatCurrency(l.amount)}`).join(' · ')}</div>`;
         } catch (err) { box.textContent = err.message; }
@@ -349,6 +342,7 @@ const AllocationsPage = {
     async saveRun(e) {
         e.preventDefault();
         const form = e.target;
+        if (!(await TxnWarn.ok(form))) return;
         try {
             const fa = await API.post('/nonprofit/allocations', {
                 date: form.date.value,
@@ -414,7 +408,8 @@ const Donors = {
         if (to === null) return;
         try {
             const r = await API.post(`/donors/gifts/${kind}/${id}/acknowledgment/email`, { recipient: to.trim() || null });
-            toast(`Acknowledgment sent to ${r.recipient}`);
+            toast(r.note ? `Acknowledgment sent to ${r.recipient}. ${r.note}` : `Acknowledgment sent to ${r.recipient}`,
+                r.note ? 'warning' : 'success');
         } catch (err) { toast(err.message, 'error'); }
     },
 };

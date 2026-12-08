@@ -1,4 +1,7 @@
+from app.routes._print import print_html
 from typing import Optional as _Optional
+
+from pydantic import Field
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import Response
@@ -10,8 +13,8 @@ from app.models.invoices import Invoice
 from app.services.pdf_service import generate_invoice_pdf, render_invoice_html
 from app.services.settings_service import get_all_settings as get_settings
 from app.services.request_utils import content_disposition
-from app.services.terminology import terms_for
-from app.services.donor_documents import invoice_doc_kind
+from app.services.terminology import AsWritten, said, terms_for, terms_from_db
+from app.services.donor_documents import invoice_doc_kind, invoice_name
 
 from app.routes.invoices._router import router
 
@@ -24,6 +27,10 @@ class _EmailInvoiceRequest(StrictModel):
     # before it reached any of the code below. The box was not merely
     # ignored; it broke the button it sat on (issue #140, mdornich).
     message: _Optional[str] = None
+    # Copies on this send (#611): comma-separated addresses, or none. Bounded
+    # so a pasted novel cannot reach the log columns.
+    cc: _Optional[str] = Field(default=None, max_length=2000)
+    bcc: _Optional[str] = Field(default=None, max_length=2000)
 
 
 @router.get("/{invoice_id}/pdf")
@@ -59,10 +66,15 @@ def invoice_print_preview(invoice_id: int, db: Session = Depends(get_db)):
     # one set of filters and helpers, and the same logo preference.
     html_str = render_invoice_html(inv, company)
     # Wrap with auto-print script
-    html_str = html_str.replace(
-        "</body>", "<script>window.onload=function(){window.print();}</script></body>"
-    )
+    html_str = print_html(html_str)
     return HTMLResponse(content=html_str)
+
+
+def _email_recipient(inv: Invoice, data: _EmailInvoiceRequest) -> str:
+    """The typed address, else the customer's email on file, else ""."""
+    return (data.recipient or "").strip() or (
+        (inv.customer.email or "").strip() if inv.customer else ""
+    )
 
 
 @router.post("/{invoice_id}/email-preview")
@@ -94,7 +106,9 @@ def email_invoice_preview(
     subject, html_body = render_invoice_email_parts(
         inv, company, pay_url=pay_url, note=data.message, db=db, subject=data.subject
     )
-    return {"recipient": data.recipient, "subject": subject, "html_body": html_body}
+    # The address the send would use: typed, else the customer's (#496).
+    recipient = _email_recipient(inv, data) or None
+    return {"recipient": recipient, "subject": subject, "html_body": html_body}
 
 
 @router.post("/{invoice_id}/email")
@@ -108,7 +122,46 @@ def email_invoice(
     inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
+    # Settle the recipient before anything is logged: the typed address, else
+    # the customer's email on file. EmailLog.recipient is NOT NULL, so an
+    # empty recipient would crash send_email() on its own log row — and the
+    # outer except would crash again logging the same None — instead of a
+    # clean bounce (#496).
+    recipient = _email_recipient(inv, data)
+    if not recipient:
+        raise HTTPException(
+            status_code=400,
+            # the document by its own name (a program-fee invoice is no pledge)
+            detail=said(
+                "This {} has no email address to send to. Add one to the "
+                "customer or type one here.",
+                invoice_name(inv, terms_from_db(db)).lower(),
+            ),
+        )
+    # An entry that is not an address, too many copies, or one too long is a
+    # 400 with the reason before anything is rendered or sent.
+    from app.services.email_service import bad_addresses, clean_addresses
+
+    rejected = bad_addresses(data.cc) + bad_addresses(data.bcc)
+    if rejected:
+        raise HTTPException(
+            status_code=400,
+            # what was typed, shown as it was typed
+            detail=AsWritten("Not an email address: " + ", ".join(rejected[:5]) + "."),
+        )
+    # The caps count the always-copy settings too: forty-nine typed plus two
+    # in Settings is fifty-one, refused here in the limit's own words rather
+    # than as a failed send blamed on the SMTP settings (W-52).
+    from app.services.email_service import _get_smtp_settings, copy_lists
+
+    try:
+        copy_lists(_get_smtp_settings(db), data.cc, data.bcc)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     company = get_settings(db)
+    # read by the failure log below even when the PDF fails first (a local
+    # template refused, #1235), before the subject is worked out
+    subject = None
     try:
         from app.services.email_service import send_email, render_invoice_email_parts
         from app.models.email_log import EmailLog
@@ -140,7 +193,7 @@ def email_invoice(
         # or every send produces two rows.
         sent = send_email(
             db=db,
-            to_email=data.recipient,
+            to_email=recipient,
             subject=subject,
             html_body=html_body,
             attachment_bytes=pdf_bytes,
@@ -149,18 +202,25 @@ def email_invoice(
             ),
             entity_type="invoice",
             entity_id=inv.id,
+            cc=data.cc,
+            bcc=data.bcc,
         )
         # It returns False rather than raising when SMTP is unconfigured or
         # the send fails; reporting "sent" regardless would be a lie.
         if not sent:
+            from app.routes._roles import reads_mail_server_words
+            from app.services.email_errors import send_failed_detail
+
             raise HTTPException(
                 status_code=502,
-                detail=(
-                    "Email could not be sent. Check the SMTP settings under "
-                    "Settings -> Email; the failure is recorded in the email log."
+                detail=send_failed_detail(
+                    db, "invoice", inv.id, reads_mail_server_words(request)
                 ),
             )
-        return {"status": "sent"}
+        from app.services.email_errors import sent_answer
+
+        # with a note when the server refused a copy
+        return sent_answer(db, "invoice", inv.id)
     except HTTPException:
         raise
     except Exception as e:
@@ -168,16 +228,26 @@ def email_invoice(
         # has no EmailLog row yet; write one, with the same sanitised text
         # the response gets — SMTP and provider errors carry hostnames.
         from app.models.email_log import EmailLog
+        from app.services.email_errors import stored_text
+        from app.services.local_templates import LocalTemplateError
         from app.services.safe_errors import safe_message
 
+        if isinstance(e, LocalTemplateError):
+            # safe_message logs only the sentence; the path and the error
+            # behind a refused local template (#1235) belong in the log
+            import logging
+
+            logging.getLogger(__name__).warning("%s", e, exc_info=True)
         message = safe_message(e, "invoice email")
         log = EmailLog(
             entity_type="invoice",
             entity_id=inv.id,
-            recipient=data.recipient,
+            recipient=recipient,
+            cc=", ".join(clean_addresses(data.cc)) or None,
+            bcc=", ".join(clean_addresses(data.bcc)) or None,
             subject=subject,
             status="failed",
-            error_message=message,
+            error_message=stored_text(message),
         )
         db.add(log)
         db.commit()

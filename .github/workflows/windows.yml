@@ -42,20 +42,31 @@ jobs:
           if (-not $ver) { Write-Error "Could not parse __version__ from app/__init__.py"; exit 1 }
           Write-Host "Version: $ver"
           if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
-            $tagver = "${{ github.ref_name }}".TrimStart("v")
+            # A pre-release tag (v2.33.0-rc.1, v2.32.0-beta.1) builds the
+            # version it is a pre-release OF: only "-rc.<number>" or
+            # "-beta.<number>" may follow the version (-creplace: PowerShell's
+            # -replace ignores case, and macos.yml's check does not).
+            $tagver = "${{ github.ref_name }}".TrimStart("v") -creplace '-(rc|beta)\.\d+$', ''
             if ($tagver -ne $ver) { Write-Error "Tag ${{ github.ref_name }} != app version $ver"; exit 1 }
           }
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # Build identity (#816), the way macos.yml does it: the spec bakes
+          # the commit into the bundle as app/BUILD_SHA, so About, the smoke
+          # test and Contact support's diagnostics show <version>+<sha>.
+          "APP_BUILD_SHA=$env:GITHUB_SHA" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Set up MSYS2 (WeasyPrint native DLL donor)
         uses: msys2/setup-msys2@v2
         with:
           msystem: MINGW64
           update: true
+          # ntldd comes from the UCRT64 repo: MSYS2 ships mingw-w64-ntldd for
+          # ucrt64/clang64/mingw32 only (the mingw64 ntldd-git package is
+          # gone, 2026-10-19), and the tool reads any PE whatever repo built it
           install: >-
             mingw-w64-x86_64-pango
             mingw-w64-x86_64-fontconfig
-            mingw-w64-x86_64-ntldd-git
+            mingw-w64-ucrt-x86_64-ntldd
 
       - name: Stage WeasyPrint native DLLs
         shell: msys2 {0}
@@ -85,7 +96,7 @@ jobs:
             cp "/mingw64/bin/$lib.dll" . 2>/dev/null || true
           done
           for _ in 1 2 3; do  # iterate until the closure stops growing
-            deps=$( (for d in *.dll; do ntldd -R "$d" 2>/dev/null || true; done) \
+            deps=$( (for d in *.dll; do /ucrt64/bin/ntldd -R "$d" 2>/dev/null || true; done) \
               | tr '\\' '/' \
               | grep -Eio '[a-z]:/[a-z0-9_./+-]*/mingw64/bin/[a-z0-9_.+-]+\.dll' \
               | sort -u || true)
@@ -146,7 +157,13 @@ jobs:
           $log = "$env:SLOWBOOKS_DATA_DIR\launcher.log"
           if (Test-Path $log) { Get-Content $log } else { Write-Host "no launcher.log written" }
           if ($p.ExitCode -ne 0) { Write-Error "Smoke test failed (exit $($p.ExitCode))"; exit 1 }
-          Write-Host "Smoke test passed."
+          # Build identity (#816): the running bundle names the commit it was
+          # built from, the same <version>+<sha> the macOS bundle carries.
+          $build = "$env:APP_VERSION+$($env:GITHUB_SHA.Substring(0, 12))"
+          if (-not (Select-String -Path $log -SimpleMatch -Pattern "smoke: version $build" -Quiet)) {
+            Write-Error "The bundle does not name its build (expected smoke: version $build)"; exit 1
+          }
+          Write-Host "Smoke test passed ($build)."
 
       - name: Verify the exe's version resource (issue #106)
         shell: pwsh
@@ -189,7 +206,7 @@ jobs:
         shell: pwsh
         run: |
           # Microsoft's permalink for the ~2MB Evergreen bootstrapper; the
-          # installer runs it only on machines missing the runtime.
+          # installer runs it only where the runtime is missing or older than the window needs (MIN_WEBVIEW2).
           Invoke-WebRequest -Uri "https://go.microsoft.com/fwlink/p/?LinkId=2124703" -OutFile packaging\windows\MicrosoftEdgeWebView2Setup.exe
           if ((Get-Item packaging\windows\MicrosoftEdgeWebView2Setup.exe).Length -lt 500KB) { Write-Error "bootstrapper download looks wrong"; exit 1 }
 
@@ -239,6 +256,10 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          # a -rc.N or -beta.N tag's release is a pre-release: GitHub never
+          # offers it as the latest, and the site's latest.json is not
+          # touched by it
+          prerelease: ${{ contains(github.ref_name, '-rc.') || contains(github.ref_name, '-beta.') }}
           files: |
             SlowBooksPro-windows-x64.zip
             SlowBooksPro-Setup-x64.exe

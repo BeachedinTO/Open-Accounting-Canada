@@ -48,8 +48,12 @@ def test_a_refused_upload_shows_the_servers_sentence(client):
 
     shown = _shown({"status": 422, "body": real.json()})
     # the journal entry's attachment joined in 2.22.3; the QuickBooks Online
-    # connector's two cases left with it in 2.23.2
-    assert len(shown) == 19
+    # connector's two cases left with it in 2.23.2; the Accountant's Copy's
+    # two (the copy opened, the changes file previewed) joined in 2.24.0;
+    # the pay run's direct deposit file (discussion #211) after 2.25.0; a
+    # field ticket's attachment with the construction overhaul; a card
+    # charge's (#796)
+    assert len(shown) == 24
     for path, message in shown.items():
         assert message == "File is required.", path
 
@@ -72,8 +76,19 @@ def test_an_answer_that_is_not_json_names_the_failure_and_the_status():
 
 # Files whose fetch() calls show nothing when they fail (the version
 # footer, What's New), or are covered by their own tests (auth.js and the
-# logo upload: test_validation_messages.py).
-_NOT_IN_PROBE = {"api.js", "auth.js", "bootstrap.js", "settings.js", "chart.umd.js"}
+# logo upload: test_validation_messages.py). utils.js reads the data-entry
+# preference at start (#480), which says nothing when it fails: both off;
+# fast_rack.js reads the Fast Rack's list at start (#912) the same way: the
+# shipped set (its Save goes through API.put).
+_NOT_IN_PROBE = {
+    "fast_rack.js",
+    "api.js",
+    "auth.js",
+    "bootstrap.js",
+    "settings.js",
+    "chart.umd.js",
+    "utils.js",
+}
 
 
 def test_every_page_that_fetches_for_itself_is_in_the_probe():

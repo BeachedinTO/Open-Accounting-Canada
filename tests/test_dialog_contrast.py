@@ -13,6 +13,8 @@ the desktop app's PDF window. Same sweep, same thresholds.
 Skipped, as one module, where playwright or its Chromium is not installed.
 """
 
+import re
+
 import pytest
 
 pytest.importorskip("playwright.sync_api")
@@ -26,6 +28,7 @@ from tests.test_theme_contrast import (  # noqa: E402,F401  (the fixtures)
     _visit,
     below_threshold,
     browser_fixture,
+    new_page,
     company_fixture,
     settle,
     sweep_of,
@@ -133,11 +136,20 @@ BANKING = [
     "BankingPage.showReconciliations({checking})",
     "BankingPage.showOFXImport({checking})",
     "BankingPage.showSimpleFINHistory()",
+    # #905: a gone card's mapping moved to its replacement, and a new token
+    "(BankingPage._sfFeed = {{accounts: ["
+    "{{id: 'OLD', name: 'Visa 1111', gone: true}}, "
+    "{{id: 'NEW', name: 'Visa 2222', org: 'Demo Bank', gone: false}}], "
+    "account_map: {{OLD: 1}}}}, "
+    "BankingPage.showSimpleFINMove({{dataset: {{sfid: 'OLD', rowName: 'Visa 1111'}}}}))",
+    "BankingPage.showSimpleFINUpdateToken()",
     "BankingPage.showMatch({feed_line}, {checking})",
     "BankingPage.showReconReport({reconciliation})",
 ]
 REPORTS = [
     "ReportsPage.profitLoss()",
+    "ReportsPage.profitLossDetail()",
+    "ReportsPage.profitLoss({{columns: 'month'}})",  # by month (#478)
     "ReportsPage.profitLossByClass()",
     "ReportsPage.profitLossUnclassified()",
     "ReportsPage.profitLossByJob()",
@@ -155,6 +167,8 @@ REPORTS = [
     "ReportsPage.customerStatementPicker()",
     "ReportsPage.fixedAssetReconciliation()",
     "ReportsPage.openDrillDown({checking}, 'Checking', '2026-01-01', '2026-09-30')",
+    # a P&L total's drill-down (#479)
+    "ReportsPage.openSetDrillDown({{section: 'net_income'}}, 'Net Income', '2026-01-01', '2026-09-30')",
     # what emailing statements answers when some could not be sent
     "ReportsPage._sendResult('Statements', 'Emailed 1 statement.',"
     " ['Harbor District Events: no email address on file'])",
@@ -371,6 +385,23 @@ def nonprofit(client, seed_accounts):
     return S
 
 
+def _toggle_to(page, handled, theme):
+    """The theme switched on a page already drawn, as the toolbar's toggle
+    switches it: App.toggleTheme sets the attribute and sends
+    slowbooks:themechange, and a page that draws for its theme repaints on
+    it (the dashboard's aging bar picks ink or white for each slice's
+    figure in the theme it is drawn in, NEW-60). Setting the attribute alone
+    left a figure drawn for one theme to be measured in the other (#814)."""
+    page.evaluate(
+        """(t) => { const now = document.documentElement.getAttribute('data-theme')
+                                || 'light';
+                    if (now !== t) App.toggleTheme(); }""",
+        theme,
+    )
+    _theme(page, theme)
+    settle(page, handled)
+
+
 def test_a_nonprofits_pages_and_dialogs_meet_aa_in_both_themes(
     browser, client, nonprofit
 ):
@@ -380,7 +411,7 @@ def test_a_nonprofits_pages_and_dialogs_meet_aa_in_both_themes(
         for route in NONPROFIT_PAGES:
             _visit(page, handled, route)
             for theme in ("dark", "light"):
-                _theme(page, theme)
+                _toggle_to(page, handled, theme)
                 swept[(theme, route)] = page.evaluate(PAGE_SWEEP)
         dialogs, unopened = _dialogs(page, handled, nonprofit, NONPROFIT_DIALOGS)
     finally:
@@ -389,6 +420,13 @@ def test_a_nonprofits_pages_and_dialogs_meet_aa_in_both_themes(
     assert len(dialogs) == 2 * len(NONPROFIT_DIALOGS)
     texts = {it["text"] for items in swept.values() for it in items}
     assert {"+ New Donor", "+ In-Kind Gift", "IK-0001"} <= texts
+    # the pledge's slice of the aging bar carries its figure in both themes,
+    # drawn for the theme it is measured in (#814). The bar abbreviates its
+    # figures ($1.2k); which slice the pledge sits in moves with the
+    # calendar, so any abbreviated figure is the bar's, not a fixed one.
+    for theme in ("dark", "light"):
+        texts = {it["text"] for it in swept[(theme, "#/")]}
+        assert any(re.fullmatch(r"\$\d+(\.\d)?k", t) for t in texts), texts
     assert below_threshold({**swept, **dialogs}) == []
 
 
@@ -477,7 +515,7 @@ def test_the_pdf_window_meets_aa_in_both_colour_schemes(browser):
         src="about:blank",
         open_label="Open in Preview",
     )
-    page = browser.new_page(viewport={"width": 1100, "height": 700})
+    page = new_page(browser, viewport={"width": 1100, "height": 700})
     swept = {}
     try:
         page.set_content(html)

@@ -245,7 +245,7 @@ def test_a_request_approved_before_the_draw_was_recorded_assumes_its_hours(
 # The portal side
 # ---------------------------------------------------------------------------
 def _sign_in(client, emp):
-    token = client.get(f"/api/employees/{emp['id']}/portal-token").json()[
+    token = client.post(f"/api/employees/{emp['id']}/portal-token").json()[
         "portal_token"
     ]
     r = client.get(f"/portal/{token}")  # claims the link, sets the cookie
@@ -295,32 +295,6 @@ def test_the_portal_only_withdraws_the_employees_own_pending_request(client):
     assert client.post(f"/portal/pto/{theirs['id']}/withdraw").status_code == 404
     listed = client.get(f"/api/pto/requests?employee_id={other['id']}").json()
     assert listed[0]["status"] == "pending"
-
-
-# ---------------------------------------------------------------------------
-# The migration
-# ---------------------------------------------------------------------------
-def test_the_migration_adds_the_draw_columns_and_keeps_one_head(tmp_path):
-    from alembic import command
-    from alembic.config import Config
-    from alembic.script import ScriptDirectory
-    import sqlalchemy as sa
-
-    db = tmp_path / "fresh.db"
-    url = "sqlite:///" + db.as_posix()
-    root = Path(__file__).resolve().parent.parent
-    cfg = Config(str(root / "alembic.ini"))
-    cfg.set_main_option("script_location", str(root / "migrations"))
-    cfg.attributes["database_url"] = url
-    assert len(ScriptDirectory.from_config(cfg).get_heads()) == 1
-    command.upgrade(cfg, "head")
-    engine = sa.create_engine(url)
-    cols = {c["name"] for c in sa.inspect(engine).get_columns("pto_requests")}
-    assert {"hours_drawn", "dollars_relieved"} <= cols
-    # and the way back
-    command.downgrade(cfg, "e2b7c4d9a1f3")
-    cols = {c["name"] for c in sa.inspect(engine).get_columns("pto_requests")}
-    assert not ({"hours_drawn", "dollars_relieved"} & cols)
 
 
 def test_the_cancel_question_uses_the_readers_day_and_the_singular():

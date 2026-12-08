@@ -1,5 +1,5 @@
 # ============================================================================
-# Slowbooks Pro 2026 — "It's like QuickBooks, but we own the source code"
+# SlowBooks Pro 2026 — "It's like QuickBooks, but we own the source code"
 # An independent, from-scratch replacement for Intuit QuickBooks Pro 2003.
 # No Intuit source code or binaries were decompiled, disassembled, or used.
 # Everything derives from published SDK documentation (QBFC 5.0, qbXML 4.0),
@@ -17,12 +17,14 @@ import time as _time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.middleware.httpsredirect import HTTPSRedirectMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -33,14 +35,18 @@ from fastapi.exceptions import RequestValidationError
 from sqlalchemy.exc import DataError
 
 from app.services.control_accounts import MissingControlAccount
+from app.services.dimensions import class_ids_checked
 from app.services.rate_limit import limiter
+from app.services.terminology import AsWritten
 
 from app.routes import (
     dashboard,
     accounts,
     customers,
+    customers_past,
     vendors,
     items,
+    inventory_adjustments,
     invoices,
     estimates,
     payments,
@@ -53,29 +59,42 @@ from app.routes import (
 
 # Phase 1: Foundation
 from app.routes import audit, search
+from app.routes import activity as activity_routes
+from app.routes import email_log as email_log_routes
 
 # Phase 2: Accounts Payable
 from app.routes import purchase_orders, bills, bill_payments, credit_memos
 from app.routes import vendor_credits
 
 # Phase 3: Productivity
-from app.routes import recurring, batch_payments
+from app.routes import recurring, batch_payments, memorized
+from app.routes import collections as collections_routes
 
 # Phase 4: Communication & Export
 from app.routes import csv as csv_routes
 from app.routes import uploads
 
 # Phase 5: Advanced Integration
-from app.routes import bank_import, simplefin, tax, backups
+from app.routes import bank_import, simplefin, mercury, tax, backups
 from app.routes import company_file as company_file_routes
+from app.routes import accountants_copy as accountants_copy_routes
+from app.routes import reclassify as reclassify_routes
 from app.routes import users as users_routes
 from app.routes import api_tokens as api_tokens_routes
+from app.routes import switchboard as switchboard_routes
+from app.routes import whoami as whoami_routes
 from app.routes import classes as classes_routes
 from app.routes import jobs as jobs_routes
 from app.routes import preferences as preferences_routes
 from app.routes import cost_codes as cost_codes_routes
 from app.routes import job_costing as job_costing_routes
 from app.routes import nonprofit as nonprofit_routes
+from app.routes import construction as construction_routes
+from app.routes import trade_packages as trade_packages_routes
+from app.routes import change_orders as change_orders_routes
+from app.routes import field_tickets as field_tickets_routes
+from app.routes import pay_applications as pay_applications_routes
+from app.routes import lien_waivers as lien_waivers_routes
 from app.routes import donors as donors_routes
 from app.routes import in_kind as in_kind_routes
 from app.routes import fx as fx_routes
@@ -95,6 +114,9 @@ from app.routes import billable_costs
 
 # Phase 10: Quick Wins + Medium Effort Features
 from app.routes import bank_rules, budgets, attachments, email_templates
+from app.routes import invoice_messages as invoice_messages_routes
+from app.routes import print_tokens as print_tokens_routes
+from app.routes import payment_terms as payment_terms_routes
 
 # Phase 9: Analytics (real-time business intelligence)
 from app.routes import analytics
@@ -104,6 +126,9 @@ from app.routes import auth as auth_routes
 
 # System info + update check (desktop installs)
 from app.routes import system as system_routes
+
+# In-app "Contact support": read-only diagnostics for the mailto form
+from app.routes import support as support_routes
 
 # Phase 11: Inventory tracking + drill-down reports + saved reports
 from app.routes import saved_reports
@@ -125,6 +150,15 @@ from app.services.auth import get_session_secret
 from app.services.auth import (
     signed_in_before_this_start as _signed_in_before_this_start,
     signed_in_to_another_company as _signed_in_to_another_company,
+    check_session_user as _check_session_user,
+    SESSION_VERSION_KEY as _SESSION_VERSION_KEY,
+    ANOTHER_COMPANY_MESSAGE as _ANOTHER_COMPANY_MESSAGE,
+    IDLE_EXPIRED_MESSAGE as _IDLE_EXPIRED_MESSAGE,
+    RESTARTED_MESSAGE as _RESTARTED_MESSAGE,
+    SESSION_ENDED_MESSAGE as _SESSION_ENDED_MESSAGE,
+    RESTORED_MESSAGE as _RESTORED_MESSAGE,
+    RESTORING_MESSAGE as _RESTORING_MESSAGE,
+    end_sign_in_keeping_company as _end_sign_in_keeping_company,
 )
 
 from app import __version__
@@ -133,10 +167,14 @@ from app.config import (
     FORCE_HTTPS,
     HSTS_MAX_AGE,
     SESSION_IDLE_TIMEOUT_SECONDS,
+    server_edition_switch,
 )
 from app.database import SessionLocal, Base, engine
+from app.database import _served_company
 from app.services.audit import register_audit_hooks
 from app.services.request_context import acting_username as _acting_username
+from app.services.request_context import acting_source as _acting_source
+from app.services.request_context import import_source as _import_source
 from app.services.request_context import (
     closing_date_password as _closing_date_password,
 )
@@ -144,7 +182,103 @@ from app.services.closing_date import (
     PASSWORD_HEADER as _CLOSING_PASSWORD_HEADER,
     password_from_header as _closing_password_from_header,
 )
+from app.services.api_token_service import ADMIN_TOKEN_REFUSAL
+from app.services.api_token_service import from_the_link_itself as _from_the_link
+from app.services.api_token_service import is_link_label as _is_link_label
 from app.services.api_token_service import resolve as _resolve_api_token
+from app.services.served_companies import CompanyUnavailable, sentence_of
+from app.services.local_templates import LocalTemplateError
+from app.services.pdf_service import PdfEngineMissing
+
+# An API token's request names the company it works in with this header
+# (#358); a signed-in person's session carries its company instead.
+_COMPANY_HEADER = "X-SlowBooks-Company"
+# ...and every answer to a token says which company's books it came from,
+# so a client holding tokens for several companies can check it was
+# answered from the one it asked (the AI assistant connection does).
+_COMPANY_SERVED_HEADER = "X-SlowBooks-Company-Served"
+# A request with no sign-in whose company header this server cannot honor
+# (repeated, blank, not a company file's name, or a company it does not
+# serve now) is refused before its token is looked up, never answered from
+# another company. The sentence names nothing: no one has signed in yet.
+UNSERVED_COMPANY_REFUSAL = (
+    "This server does not serve that company for this request. Nothing was done."
+)
+# A token is looked up only in the company its request names (#1296). On a
+# server that keeps several companies, a token that matches nothing there is
+# told so, and how to name the company. The sentence is the same whether the
+# secret is a mistyped one or a real token of another company: no other
+# company is searched, so the answer says nothing about any of them.
+TOKEN_COMPANY_REFUSAL = (
+    "Not authenticated. An API token works only in the company it was made "
+    "in, and this server keeps more than one company: name the company with "
+    "the X-SlowBooks-Company header, set to its company file as Settings, "
+    "API Tokens shows it. Nothing was done."
+)
+# The AI assistant connection's tokens are used by this app's own line to
+# itself, never by another program or from another computer: a copied
+# connection file is no use anywhere else, and neither is a tunnel or a
+# forward into this computer.
+LINK_TOKEN_ADDRESS_REFUSAL = (
+    "This token works only for the AI assistant connection on this computer. "
+    "Nothing was done."
+)
+# An AI assistant's token whose maker is no longer an administrator of the
+# company: nobody revoked it, and the sentence says what did happen.
+MAKER_GONE_REFUSAL = (
+    'The API token "{label}" stopped working because the administrator who made '
+    "it is no longer an administrator of this company. Nothing was done. An "
+    "administrator can make a new one under Settings, API Tokens."
+)
+REVOKED_REFUSAL = (
+    'The API token "{label}" was revoked. '
+    "Ask an administrator for a new one under Settings, API Tokens."
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
+# A 401 the gate gives a request's token (it matches nothing here, or it
+# was turned off) carries this, so a program holding the token can tell it
+# from a route's own 401 (a sign-in that failed, a webhook's signature) and
+# stop using only a token the gate refused.
+_TOKEN_REFUSED_HEADER = "X-SlowBooks-Token-Refused"
+
+
+def _payroll_secret_problem(
+    secret: str, is_real_db: bool, app_debug: bool
+) -> str | None:
+    """Why PAYROLL_ENCRYPTION_SECRET cannot protect this deployment's bank
+    numbers, or None. The dev default is refused on any non-SQLite database
+    and in production; so is an empty or short value (2.31.3: .env.example
+    ships the line as `PAYROLL_ENCRYPTION_SECRET=`, which read as "" and
+    passed the dev-default check, so a native install made from it encrypted
+    with a key derived from nothing). SQLite in development is exempt from
+    the empty check (the frozen app generates its own secret), but a typed
+    value shorter than 16 characters is refused everywhere (2.31.3 gate)."""
+    dev_key = "slowbooks-dev-payroll-key-change-me"
+    if is_real_db and secret == dev_key:
+        return (
+            "FATAL: PAYROLL_ENCRYPTION_SECRET is the public dev default while "
+            "connected to a non-SQLite database. All employee bank PII would be "
+            "decryptable by anyone with the source code — even with APP_DEBUG=true. "
+            "Set a unique, strong PAYROLL_ENCRYPTION_SECRET before deploying."
+        )
+    if (is_real_db or not app_debug) and len(secret or "") < 16:
+        return (
+            "FATAL: PAYROLL_ENCRYPTION_SECRET is empty or shorter than 16 "
+            "characters. Employee bank account numbers would be encrypted with "
+            "a key anyone can derive. Set it to the output of "
+            "`openssl rand -base64 32` in .env before starting."
+        )
+    if secret and secret != dev_key and len(secret) < 16:
+        # a value someone typed into .env, too short to protect anything:
+        # refused on the desktop too (the launcher only generates a secret
+        # when the line is empty or the placeholder)
+        return (
+            "FATAL: PAYROLL_ENCRYPTION_SECRET is shorter than 16 characters. "
+            "Employee bank account numbers would be encrypted with a key anyone "
+            "can guess. Set it to the output of `openssl rand -base64 32` in "
+            ".env, or clear the line and the app makes one, before starting."
+        )
+    return None
 
 
 def _run_startup_security_checks():
@@ -160,18 +294,19 @@ def _run_startup_security_checks():
     _is_real_db = not DATABASE_URL.startswith("sqlite")
 
     # UNCONDITIONAL guard (fires even under APP_DEBUG): the public dev
-    # encryption key must never protect data in a real database. Without
-    # this, setting APP_DEBUG=true in production "to debug an issue" would
-    # silently leave every employee's bank PII decryptable with the key
-    # that ships in the source tree. SQLite (dev/test) is exempt, so this
-    # never trips local development or the test suite.
-    if _is_real_db and PAYROLL_ENCRYPTION_SECRET == _DEV_KEY:
-        raise RuntimeError(
-            "FATAL: PAYROLL_ENCRYPTION_SECRET is the public dev default while "
-            "connected to a non-SQLite database. All employee bank PII would be "
-            "decryptable by anyone with the source code — even with APP_DEBUG=true. "
-            "Set a unique, strong PAYROLL_ENCRYPTION_SECRET before deploying."
-        )
+    # encryption key, or no key worth the name, must never protect data in
+    # a real database. Without this, setting APP_DEBUG=true in production
+    # "to debug an issue" would silently leave every employee's bank PII
+    # decryptable with the key that ships in the source tree. SQLite
+    # (dev/test) is exempt, so this never trips local development or the
+    # test suite.
+    problem = _payroll_secret_problem(PAYROLL_ENCRYPTION_SECRET, _is_real_db, APP_DEBUG)
+    if problem:
+        raise RuntimeError(problem)
+
+    # A configured rate-limit storage that cannot be reached would otherwise
+    # surface as a 500 on every rate-limited route (login first of all).
+    _check_rate_limit_storage()
 
     if not APP_DEBUG:
         if PAYROLL_ENCRYPTION_SECRET == _DEV_KEY:
@@ -209,7 +344,17 @@ def _run_startup_security_checks():
                     "Example: postgresql://user:pass@host:5432/db?sslmode=require"
                 )
 
-        if not FORCE_HTTPS:
+        if not FORCE_HTTPS and server_edition_switch():
+            # A Server Edition host (#812): the window's own build serving
+            # an office network over plain HTTP, which docs/server-edition.md
+            # says to keep on a trusted network. Only the HTTPS refusal is
+            # waived; the key checks above and the database TLS check stay.
+            logging.getLogger("app.main").warning(
+                "SLOWBOOKS_SERVER_EDITION=1: serving plain HTTP to the local "
+                "network. Keep this server on a trusted network; to reach it "
+                "from outside, use a VPN (docs/server-edition.md)."
+            )
+        elif not FORCE_HTTPS:
             raise RuntimeError(
                 "FATAL: FORCE_HTTPS=false in production. Plain-HTTP traffic leaks "
                 "session cookies, portal tokens, and bank PII over the wire. Set "
@@ -217,6 +362,13 @@ def _run_startup_security_checks():
                 "HTTP to HTTPS and emits HSTS. If terminating TLS at a proxy, the "
                 "redirect becomes a no-op."
             )
+
+        # Non-fatal: two proxy misconfigurations that silently weaken a
+        # security control without any visible symptom. Only reached in
+        # production (APP_DEBUG=false) and not on the SLOWBOOKS_PRIVATE_NETWORK
+        # path above, which knowingly serves plain HTTP on a trusted host — so
+        # the desktop app and local dev never see these warnings.
+        _warn_on_proxy_misconfiguration()
 
     # Only after the cheap checks pass do we open a DB connection — and an
     # encrypted company file is not opened at all without its key (#290):
@@ -228,7 +380,92 @@ def _run_startup_security_checks():
     _create_missing_tables()
 
 
-def _refuse_a_database_behind_head() -> None:
+def _warn_on_proxy_misconfiguration() -> None:
+    """Warn (never refuse) on two silent weakenings behind a reverse proxy.
+
+    Both degrade a security control without any visible symptom — exactly the
+    kind of thing that goes unnoticed for a year — but the app serves correctly
+    either way, and failing hard would break existing deploys on upgrade.
+
+    1. Client IP. uvicorn parses X-Forwarded-For but trusts it only from the
+       addresses in --forwarded-allow-ips / FORWARDED_ALLOW_IPS (default
+       127.0.0.1). A proxy in another container or pod has a different address,
+       so the header is ignored and every request reports the PROXY's IP. That
+       collapses the login rate limiter into one shared bucket for all users and
+       writes the proxy's address into login_attempts and portal_accesses,
+       making the audit trail useless for forensics. FORCE_HTTPS=true is the
+       reliable signal here: it means TLS terminates somewhere (almost always a
+       proxy, since the app serves plain HTTP), so an empty trust list is wrong.
+
+    2. Rate-limit storage. In-process counters are per-worker and per-replica,
+       so with APP_WORKERS>1 the effective limit is N times the configured one.
+       Point RATE_LIMIT_STORAGE_URI at shared storage (e.g. redis://...).
+    """
+    from app.services.rate_limit import RATE_LIMIT_STORAGE_URI, _enabled
+
+    log = logging.getLogger("uvicorn.error")
+
+    if FORCE_HTTPS and not os.environ.get("FORWARDED_ALLOW_IPS", "").strip():
+        log.warning(
+            "FORWARDED_ALLOW_IPS is unset while FORCE_HTTPS is on, which implies "
+            "TLS terminates at a proxy in front of the app. uvicorn trusts "
+            "X-Forwarded-For only from 127.0.0.1, so a proxy in another "
+            "container or pod makes every client IP read as the proxy's address: "
+            "the login rate limiter degrades to one shared bucket for all users "
+            "and login_attempts / portal_accesses lose forensic value. Set "
+            "FORWARDED_ALLOW_IPS to your proxy's address or CIDR (never 0.0.0.0/0 "
+            "or *, which lets any client forge its source IP)."
+        )
+
+    workers = int(os.environ.get("APP_WORKERS", "1") or "1")
+    if _enabled and not RATE_LIMIT_STORAGE_URI and workers > 1:
+        log.warning(
+            "Rate limiting is on with APP_WORKERS=%d but RATE_LIMIT_STORAGE_URI "
+            "is unset, so each worker keeps its own counters — every configured "
+            "limit is effectively %dx looser (more still across replicas). Point "
+            "RATE_LIMIT_STORAGE_URI at shared storage, e.g. redis://redis:6379/0.",
+            workers,
+            workers,
+        )
+
+
+def _check_rate_limit_storage() -> None:
+    """Refuse to start when RATE_LIMIT_STORAGE_URI names storage that fails
+    its health check. Unset (in-process memory) is never checked.
+
+    slowapi builds the storage from the URI at import; a Redis that is down
+    or mis-addressed only shows up when the first rate-limited request runs
+    its counter, which turns every login into a 500. Fail once, loudly, here
+    instead. The message names the scheme and host only — the URI may carry
+    a password."""
+    from urllib.parse import urlsplit
+
+    from app.services.rate_limit import RATE_LIMIT_STORAGE_URI, limiter
+
+    if not RATE_LIMIT_STORAGE_URI:
+        return
+    parts = urlsplit(RATE_LIMIT_STORAGE_URI)
+    where = f"{parts.scheme}://{parts.hostname or ''}" + (
+        f":{parts.port}" if parts.port else ""
+    )
+    try:
+        healthy = limiter._storage.check()
+    except Exception as exc:  # the limits backends wrap their own errors
+        raise RuntimeError(
+            f"FATAL: RATE_LIMIT_STORAGE_URI storage at {where} failed its "
+            f"health check ({type(exc).__name__}: {exc}). Start the storage "
+            "service, fix the URI, or unset RATE_LIMIT_STORAGE_URI for "
+            "in-process counters (single worker only)."
+        ) from exc
+    if not healthy:
+        raise RuntimeError(
+            f"FATAL: RATE_LIMIT_STORAGE_URI storage at {where} is unreachable. "
+            "Start the storage service, fix the URI, or unset "
+            "RATE_LIMIT_STORAGE_URI for in-process counters (single worker only)."
+        )
+
+
+def _refuse_a_database_behind_head(target=None) -> None:
     """Refuse to start against a database the migrations have not reached.
 
     Issue #132, found by the macOS QA agent while gating 2.11.0.
@@ -253,11 +490,14 @@ def _refuse_a_database_behind_head() -> None:
     """
     from sqlalchemy import inspect as _inspect, text as _text
 
+    # ``target``: another company a Server Edition server serves (#358),
+    # checked the first time a session opens it
+    checked = engine if target is None else target
     try:
-        insp = _inspect(engine)
+        insp = _inspect(checked)
         if not insp.has_table("alembic_version"):
             return  # fresh database — create_all is how it gets built
-        with engine.connect() as conn:
+        with checked.connect() as conn:
             row = conn.execute(_text("SELECT version_num FROM alembic_version")).first()
         current = row[0] if row else None
     except Exception:
@@ -273,6 +513,21 @@ def _refuse_a_database_behind_head() -> None:
 
     if current is None:
         return
+
+    # #769: a file from before 2.29.0 is not migrated by this build. Said in
+    # one sentence, and recorded for the desktop launcher's wait, which
+    # names it instead of a timeout.
+    # W-186: one a newer SlowBooks Pro last opened, the same way, before
+    # the head check below calls it a database "behind" this build.
+    from app.services import migration_floor
+
+    refused = migration_floor.refusal([current])
+    if refused:
+        if target is None:  # the company this server starts for
+            from app.services import startup_progress
+
+            startup_progress.refuse(refused)
+        migration_floor.refuse(refused)
 
     try:
         from alembic.config import Config
@@ -298,7 +553,7 @@ def _refuse_a_database_behind_head() -> None:
         # error saying "deactivate it instead" when nothing could deactivate.
         from app.services.schema_repair import looks_half_upgraded
 
-        if looks_half_upgraded(engine):
+        if looks_half_upgraded(checked):
             # Name the path that exists on THIS install. Frozen bundles put
             # it under _internal/scripts; a checkout has it at scripts/.
             # Printing the repo path at a Server Edition operator who only
@@ -328,7 +583,7 @@ def _refuse_a_database_behind_head() -> None:
         )
 
 
-def _create_missing_tables() -> None:
+def _create_missing_tables(target=None) -> None:
     """create_all for whatever the migrations do not cover — serialized.
 
     Under Docker the entrypoint starts uvicorn with two workers, and each
@@ -340,15 +595,30 @@ def _create_missing_tables() -> None:
     gate). A transaction-scoped advisory lock makes the second worker
     wait for the first; checkfirst then finds everything present.
     SQLite has one process and no enum types, so it takes the plain path.
+    ``target`` is another company a Server Edition server serves (#358).
     """
-    if engine.dialect.name == "postgresql":
+    checked = engine if target is None else target
+    if checked.dialect.name == "postgresql":
         from sqlalchemy import text
 
-        with engine.begin() as conn:
+        with checked.begin() as conn:
             conn.execute(text("SELECT pg_advisory_xact_lock(7264013)"))
             Base.metadata.create_all(bind=conn)
         return
-    Base.metadata.create_all(bind=engine)
+    Base.metadata.create_all(bind=checked)
+
+
+def _seed_payment_terms(db) -> None:
+    """A company made through company_service gets its starting payment
+    terms there (#664), and one made before 2.31.5 gets them from the
+    migration. A database that create_all built on its own (a native
+    install started without `alembic upgrade head`) has neither, and every
+    form would offer only the terms typed so far. Seeds an empty table only;
+    a list in use is never touched. Runs at startup."""
+    from app.services.payment_terms import ensure_seeded
+
+    ensure_seeded(db)
+    db.commit()
 
 
 @asynccontextmanager
@@ -364,6 +634,11 @@ async def lifespan(app: FastAPI):
         warn_if_manifest_missing()
     except Exception:
         pass  # a diagnostic, never a reason not to boot
+    # Local templates (#1235): on, off, or a setting naming a folder that
+    # cannot be used, said once. Never raises.
+    from app.services import local_templates, pdf_service
+
+    local_templates.report_at_startup(str(pdf_service.TEMPLATE_DIR))
     # Issue #119: say once, at boot, if this company's chart is missing an
     # account the posting code resolves by number. Before 2.10.1 the first
     # symptom was a document that looked saved and never reached the ledger;
@@ -388,10 +663,21 @@ async def lifespan(app: FastAPI):
             )
     except Exception:
         pass  # a diagnostic, never a reason not to boot
+    # The payment terms list (#664): see _seed_payment_terms.
+    try:
+        _db = SessionLocal()
+        try:
+            _seed_payment_terms(_db)
+        finally:
+            _db.close()
+    except Exception:
+        # the forms still take typed terms; never a reason not to boot
+        logging.getLogger(__name__).warning("payment terms seed skipped", exc_info=True)
     # At-rest upgrade: encrypt any legacy plaintext credential rows (SMTP,
     # payment, SimpleFIN secrets) on first boot after upgrading, and drop
     # the rows of a retired integration's settings.
     try:
+        from app.services import startup_progress
         from app.services.settings_service import (
             remove_retired_settings,
             upgrade_plaintext_secrets,
@@ -414,32 +700,164 @@ async def lifespan(app: FastAPI):
                 print(
                     "Repaired invoices the QuickBooks Online import counted as paid twice"
                 )
+            # #490: before 2.29.0 a reclassify moved the line and left the
+            # stored balance on the old account. The totals are recomputed
+            # from the ledger once here; books that agree have nothing to do.
+            from app.services.accounting import rebuild_stored_balances
+
+            # #693: the desktop launcher waits while this note changes
+            startup_progress.report("Checking account balances against the ledger")
+            fixed = rebuild_stored_balances(_db)
+            if fixed:
+                print(
+                    f"Recomputed {len(fixed)} stored account balance(s) from the ledger"
+                )
+            # #483: a file from before ledger lines carried a basis gets its
+            # accrual tags and the cash-basis lines of its payments once.
+            from app.services.cash_basis import backfill as cash_basis_backfill
+
+            done = cash_basis_backfill(_db, on_progress=startup_progress.report)
+            if done["tagged"] or done["payments"] or done["bill_payments"]:
+                print(
+                    "Cash basis: tagged %d accrual line(s), wrote cash lines for "
+                    "%d payment(s) and %d bill payment(s)"
+                    % (done["tagged"], done["payments"], done["bill_payments"])
+                )
+            if done["failed"]:
+                # each failure is logged by payment id; it is retried next start
+                logging.getLogger("uvicorn.error").warning(
+                    "Cash basis: %d payment(s) could not be given cash lines "
+                    "and were skipped; see the log above for each",
+                    done["failed"],
+                )
+            # #778: once per company file, the cash lines of payments on a
+            # document holding or releasing retainage are rewritten to the
+            # 2.31.11 rule; those on or before the closing date are kept.
+            from app.services.cash_basis import (
+                retainage_pass_sentence as cash_basis_retainage_sentence,
+                rewrite_retainage_cash_lines,
+            )
+
+            redone = rewrite_retainage_cash_lines(
+                _db, on_progress=startup_progress.report
+            )
+            if not redone["already_done"] and (
+                redone["payments"] or redone["bill_payments"] or redone["kept_closed"]
+            ):
+                print(cash_basis_retainage_sentence(redone))
+            if redone["failed"]:
+                logging.getLogger("uvicorn.error").warning(
+                    "Cash basis and retainage: the payments on %d document(s) "
+                    "could not be rewritten and were skipped; see the log above "
+                    "for each. They are tried again at the next start",
+                    redone["failed"],
+                )
+            # #821: purchase lines saved on Undeposited Funds or Inventory
+            # before #785 refused them stay until the bookkeeper moves them;
+            # say how many, printed so it reaches launcher.log like the line
+            # above. Nothing when there are none.
+            from app.services.purchase_posting import (
+                purchase_lines_on_controls,
+                purchase_lines_sentence,
+            )
+
+            try:
+                misplaced = purchase_lines_sentence(purchase_lines_on_controls(_db))
+            except Exception:
+                _db.rollback()
+                misplaced = None
+                logging.getLogger(__name__).warning(
+                    "could not count purchase lines on control accounts",
+                    exc_info=True,
+                )
+            if misplaced:
+                print(misplaced)
+                logging.getLogger(__name__).info("%s", misplaced)
+            # #897: an accrued job cost whose Reverses on date has come gets
+            # its reversing entry, once (the reversal is claimed on the entry,
+            # so the next start posts nothing); printed for launcher.log.
+            from app.services.accrued_job_costs import (
+                reversal_sentence,
+                reverse_due_accruals,
+            )
+
+            try:
+                reversed_now = reversal_sentence(reverse_due_accruals(_db))
+            except Exception:
+                _db.rollback()
+                reversed_now = None
+                logging.getLogger(__name__).warning(
+                    "could not reverse the accrued job costs due", exc_info=True
+                )
+            if reversed_now:
+                print(reversed_now)
+                logging.getLogger(__name__).info("%s", reversed_now)
         finally:
             _db.close()
+            startup_progress.clear()
     except Exception:
         pass  # never block boot on the upgrader
-    yield
+    # #605 (2.31.1 gate W-66): enter what is due when the app opens, and
+    # once a day while it runs. A background task; the first request is
+    # not kept waiting for a backlog, and the Memorized transactions page
+    # says what was entered. Every way the app is served runs this
+    # lifespan: the desktop launcher's --_serve child (desktop_launcher.py
+    # _serve passes app.main.app to uvicorn), Server Edition and Docker.
+    from app.services import scheduler as _scheduler
+
+    _auto_enter = _scheduler.start()
+    # Connect to AI assistant (#1087): a kept link opens its line in a thread of its
+    # own once the app is up; the relay being down never holds the start.
+    from app.services import switchboard_link as _claude_line
+
+    _claude_line.start_in_background()
+    try:
+        yield
+    finally:
+        _claude_line.stop()
+        _claude_line.stop_retry(timeout=1.0)
+        _claude_line.stop_owed_retry(timeout=1.0)
+        await _scheduler.stop(_auto_enter)
 
 
 # FastAPI 0.121+ serializes return values to JSON bytes directly via Pydantic
 # (fast, and the reason ORJSONResponse was deprecated in 0.136). We let it use
 # its default response class rather than pinning the now-deprecated ORJSON one.
 app = FastAPI(
-    title="Slowbooks Pro 2026",
+    title="SlowBooks Pro 2026",
     version=__version__,
     lifespan=lifespan,
+    # every write that names a class names one of this company's (W-199)
+    dependencies=[Depends(class_ids_checked)],
     description=(
         "Local bookkeeping API. Conventions an agent needs before writing:\n\n"
         "- **Unknown fields are rejected** (422 naming the field); nothing is "
         "silently dropped.\n"
         "- **Posted documents are voided, not deleted**: `POST /api/<resource>/"
         "{id}/void` (invoices, bills, payments, bill payments, credit memos, "
-        "expenses, journal entries, in-kind gifts, job costs). `DELETE` on one "
+        "expenses, journal entries, in-kind gifts, job costs, estimates). `DELETE` on one "
         "answers 405 and names the void route. A pledge that will not be paid "
         "is written off (`POST /api/invoices/{id}/write-off`), not voided.\n"
         "- **`tax_rate` on a document is a fraction** (0.089 = 8.9%), kept "
         "to six places (0.08875 = 8.875%); `default_tax_rate` in settings is "
-        'a percent string ("8.9"). Divide by 100.\n'
+        'a percent string ("8.9"). Divide by 100. A new invoice, sales '
+        "receipt, estimate, credit memo or recurring invoice sent without "
+        "`tax_rate` starts at `default_tax_rate`, as the app's forms do (a "
+        "credit memo for an invoice at that invoice's rate); send 0 for no "
+        "tax. An update without it keeps the rate.\n"
+        "- **`terms` names an entry on `/api/payment-terms`** (its rule gives "
+        "the due date and any early-payment discount; the document keeps the "
+        "term it was saved under); text that is neither on the list nor "
+        "`Net N` is due in 30 days and the document's `terms_note` says so. "
+        "A payment's `allocations[].discount` must be one the document's "
+        "terms offer, else an administrator sends `allow_discount_override`, "
+        "which the payment records.\n"
+        "- **An API token works in the company it was made in only.** On a "
+        "server that keeps more than one company, every request names that "
+        "company with `X-SlowBooks-Company: <file>.db` (the value Settings, "
+        "API Tokens shows); without it, or with another company's file, the "
+        "token is refused with a 401 that says so, the same answer a mistyped "
+        "token gets.\n"
         "- Enumerated fields are enums in this spec; read the allowed values "
         "here rather than guessing."
     ),
@@ -491,10 +909,21 @@ async def _method_not_allowed_handler(request: Request, exc: StarletteHTTPExcept
     and the protected words ("Sales Tax") stay by the dictionary's own
     rule. The vocabulary audit's walk of a running server is what found
     it (scripts/audit/vocab_walk.py)."""
-    if isinstance(exc.detail, str) and exc.detail and exc.status_code != 405:
+    if (
+        isinstance(exc.detail, str)
+        and exc.detail
+        and exc.status_code != 405
+        # a sentence holding data (an email address, a mail server's
+        # reply) is shown as it was written
+        and not isinstance(exc.detail, AsWritten)
+    ):
         terms = _company_terms()
-        if terms.is_nonprofit:
-            worded = terms.text(exc.detail)
+        if terms.has_words:
+            # data in a sentence is not prose: what a person typed (a
+            # Sentence's data, said()) and any email address keep their
+            # words, and only ours around them are reworded (in time that
+            # grows only with the length of the sentence)
+            worded = terms.worded(exc.detail)
             if worded != exc.detail:
                 return JSONResponse(
                     status_code=exc.status_code,
@@ -540,11 +969,45 @@ async def _missing_control_account_handler(request: Request, exc: Exception):
     # "what customers owe — every invoice and payment" is written in the
     # business words; the company may not use them (see the handler above).
     return JSONResponse(
-        status_code=409, content={"detail": _company_terms().text(str(exc))}
+        status_code=409, content={"detail": _company_terms().worded(str(exc))}
     )
 
 
 app.add_exception_handler(MissingControlAccount, _missing_control_account_handler)
+
+
+# ---- Another company this server cannot open now (#358) ----
+# A session chose a company the server serves, and its file is missing,
+# locked, or from another version. 503 with the one sentence, never a
+# traceback; the person can sign in to another company meanwhile.
+async def _company_unavailable_handler(request: Request, exc: Exception):
+    return JSONResponse(status_code=503, content={"detail": sentence_of(exc)})
+
+
+app.add_exception_handler(CompanyUnavailable, _company_unavailable_handler)
+
+
+# ---- No WeasyPrint on this install (#807) ----
+# Every PDF route answered a plain-text 500 on an install without it. 503
+# with the sentence naming what to install; Print pages need no WeasyPrint.
+async def _pdf_engine_missing_handler(request: Request, exc: Exception):
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+app.add_exception_handler(PdfEngineMissing, _pdf_engine_missing_handler)
+
+
+# ---- A local template that fails (#1235) ----
+# The sentence names the local file and says it is a local template; the
+# built-in template is never used in its place, and no traceback is shown.
+# The person sees the name in the folder and the line; the server path and
+# the exception's own text go to the log only.
+async def _local_template_handler(request: Request, exc: Exception):
+    logging.getLogger(__name__).warning("%s", exc, exc_info=exc.__cause__)
+    return JSONResponse(status_code=500, content={"detail": exc.user_text})
+
+
+app.add_exception_handler(LocalTemplateError, _local_template_handler)
 
 
 # ---- A value the database refuses (422, not 500) ----
@@ -573,9 +1036,10 @@ app.add_exception_handler(DataError, _data_error_handler)
 
 
 # ---- Validation errors (422), in sentences ----
-# FastAPI's own body, unchanged, with a plain "message" added to each entry
-# ("Name is required.") for the page to show instead of validator text
-# ("name: String should have at least 1 character" — explore 2.17.3, L5).
+# FastAPI's own body with a plain "message" added to each entry ("Name is
+# required.") for the page to show instead of validator text ("name: String
+# should have at least 1 character" — explore 2.17.3, L5), and any text the
+# entry echoes back in "input" cut to 200 characters (#810).
 def _json_safe(value):
     """A 422 echoes what was sent, and JSON has no NaN or Infinity: a body
     carrying one (Python's JSON reader accepts them) turned the refusal
@@ -589,35 +1053,53 @@ def _json_safe(value):
     return value
 
 
+# How much of a refused value a 422 echoes back (#810): a 5,000-character
+# name came back whole in the detail list. Each entry's "message" is the
+# sentence; "input" is only a reminder of what was sent.
+ECHO_LIMIT = 200
+
+
+def _trim_echo(value):
+    """The echoed input with every text in it cut to ECHO_LIMIT characters
+    and an ellipsis (a body-level error echoes the whole body)."""
+    if isinstance(value, str):
+        return value if len(value) <= ECHO_LIMIT else value[:ECHO_LIMIT] + "…"
+    if isinstance(value, dict):
+        return {k: _trim_echo(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_trim_echo(v) for v in value]
+    return value
+
+
 async def _request_validation_handler(request: Request, exc: RequestValidationError):
     from app.services.validation_messages import with_messages
 
     terms = _company_terms()
-    wording = terms.text if terms.is_nonprofit else None
+    wording = terms.text if terms.has_words else None
     errors = _json_safe(jsonable_encoder(exc.errors()))
-    return JSONResponse(
-        status_code=422,
-        content={"detail": with_messages(errors, wording)},
-    )
+    detail = [
+        (
+            {**e, "input": _trim_echo(e["input"])}
+            if isinstance(e, dict) and "input" in e
+            else e
+        )
+        for e in with_messages(errors, wording)
+    ]
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 app.add_exception_handler(RequestValidationError, _request_validation_handler)
 
-# ---- CORS (Phase 9.7: locked down) ----
-# Wildcard origins with credentials is a CSRF amplifier. Default to just
-# localhost; override with ALLOWED_ORIGINS env var (comma-separated) for
-# a custom LAN hostname like http://slowbooks.local:3001.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=CORS_ALLOW_ORIGINS,
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# gzip responses larger than 1 KB. Analytics JSON payloads compress ~70%,
-# which is a big win over LAN for /api/analytics/dashboard and friends.
-app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+# ---- Middleware registration ----
+# All middleware is registered as one ordered block near the end of this
+# module (the "Middleware stack" section), after require_session and
+# ActingUserContextMiddleware are defined. Starlette makes the LAST-added
+# middleware the OUTERMOST layer, and CORS plus the security-header
+# middleware MUST sit OUTSIDE the auth gate (require_session): a CORS
+# preflight is unauthenticated and has to be answered before auth, and the
+# gate's own 401/403/503 responses have to carry the security headers.
+# security_headers and require_session are only DEFINED below; the single
+# registration block at the end wires the whole stack in the right order.
 
 
 # Content-Security-Policy: defense in depth against XSS even if autoescape
@@ -692,6 +1174,11 @@ def _csp_for(request: Request) -> str:
 _CSP = _CSP_DESKTOP if _DESKTOP_FLAG else _CSP_STRICT
 
 
+# Sent on every response (security_headers) and served as robots.txt's
+# reason below.
+_NO_INDEX = "noindex, nofollow, noarchive"
+
+
 def _set_if_unset(headers, name: str, value: str) -> None:
     """Only write a header the route handler did not already set. Lets
     sensitive routes (portal, public pay page) opt into stricter values
@@ -700,7 +1187,6 @@ def _set_if_unset(headers, name: str, value: str) -> None:
         headers[name] = value
 
 
-@app.middleware("http")
 async def security_headers(request: Request, call_next):
     response = await call_next(request)
     # The desktop shell fetches documents from page JS and saves them
@@ -715,6 +1201,16 @@ async def security_headers(request: Request, call_next):
         disposition = response.headers.get("Content-Disposition", "")
         if disposition.lower().startswith("attachment"):
             response.headers["Content-Disposition"] = "inline" + disposition[10:]
+    # JSON is UTF-8 (RFC 8259), but a client that finds no charset on the
+    # Content-Type may guess: Windows PowerShell 5.1's Invoke-RestMethod
+    # reads ISO-8859-1, so the QBO importer's "Payment — Dana" printed as
+    # "Payment â€” Dana" (#742). FastAPI's serialization fast path and
+    # JSONResponse both send a bare application/json (and a custom
+    # default_response_class would switch that fast path off), so the
+    # charset is named here, once, for every route, error handler and
+    # gate refusal.
+    if response.headers.get("content-type") == "application/json":
+        response.headers["content-type"] = "application/json; charset=utf-8"
     _set_if_unset(response.headers, "X-Content-Type-Options", "nosniff")
     _set_if_unset(response.headers, "X-Frame-Options", "DENY")
     _set_if_unset(
@@ -732,6 +1228,14 @@ async def security_headers(request: Request, call_next):
     # forbids serving from cache without asking.
     _set_if_unset(response.headers, "Cache-Control", "no-cache")
     _set_if_unset(response.headers, "Content-Security-Policy", _csp_for(request))
+    # A server reachable from the internet must not be listed by a search
+    # engine: the sign-in and unlock screens it would list show the company's
+    # name. Set on every response, overriding any route, so the HTML shell,
+    # static files, the API, error and redirect responses, the portal and the
+    # pay page all carry it. /robots.txt deliberately allows crawling: a
+    # search engine only sees this header on a page it fetches, so a blanket
+    # Disallow would leave an address it already lists in its results.
+    response.headers["X-Robots-Tag"] = _NO_INDEX
     # HSTS instructs browsers to refuse plain HTTP for HSTS_MAX_AGE seconds.
     # Only emit when HTTPS is actually enforced; sending it under plain HTTP
     # would lock users out if they later visit via http://.
@@ -744,29 +1248,25 @@ async def security_headers(request: Request, call_next):
     return response
 
 
-# Promote any plain-HTTP request to HTTPS before it touches the app. Added
-# BEFORE other middleware so it runs LAST in the response chain — i.e. the
-# OUTERMOST request gate. Behind a TLS-terminating proxy this is a no-op
-# because the proxy already speaks HTTPS to the app.
-if FORCE_HTTPS:
-    app.add_middleware(HTTPSRedirectMiddleware)
-
-
 # ---- Auth gate (Phase 9.7) ----
 # Single middleware that lets through static assets, the SPA shell, the
 # auth routes themselves, /health, and the public customer pay page.
 # Everything else demands an authenticated session.
 #
-# IMPORTANT: This decorator MUST come before the SessionMiddleware
-# add_middleware() call. Starlette's middleware stack wraps the
-# most-recently-added layer on the outside, so the LAST add_middleware
-# call is the outermost / runs first. SessionMiddleware needs to run
-# BEFORE require_session so that request.session is populated.
+# IMPORTANT: require_session must run INSIDE SessionMiddleware so that
+# request.session is populated by the time the gate dispatches, and INSIDE
+# CORS and the security-header middleware so a preflight is answered before
+# auth and the gate's own refusals still carry the headers. The registration
+# that enforces this lives in the "Middleware stack" section at the end of
+# this module; see it for the full outer-to-inner order.
 _AUTH_EXEMPT_PREFIXES = (
     "/static/",
     "/api/auth/",
     "/pay/",  # public Stripe customer-facing pay page
     "/portal/",  # employee self-service portal — token-based auth, no session
+    # a print sheet made by POST /api/print-tokens under a sign-in (#823):
+    # the one-time, minute-long token is the permission
+    "/print/",
 )
 _AUTH_EXEMPT_EXACT = {
     "/",
@@ -780,7 +1280,9 @@ _AUTH_EXEMPT_EXACT = {
     "/openapi.json",
     "/analytics",  # redirect to SPA hash route
     "/favicon.ico",
+    "/robots.txt",  # for search engines: no sign-in, no company opened
     "/api/stripe/webhook",  # legacy alias — Stripe auth via signature
+    "/api/mercury/webhook",  # Mercury raw-body HMAC authenticates deliveries
 }
 # Provider payment routes that are public by design:
 #   - webhook: the provider's signature is the authentication
@@ -807,15 +1309,33 @@ _ADMIN_WRITE_PREFIXES = (
     "/api/users",
     "/api/tokens",
     "/api/settings",
+    "/api/mercury/connect",
+    # which Mercury account feeds which bank account wires the books, as
+    # SimpleFIN's mapping is admin-only since 2.26.0 (#384)
+    "/api/mercury/map",
+    "/api/mercury/disconnect",
+    "/api/mercury/webhook-settings",
     "/api/backups",
     # Turning company-file encryption on or off is an administrator's
     # decision (#290); the route asks for the company's name as well.
     "/api/company-file",
+    # Sending the books to an accountant, opening a copy and applying the
+    # changes back are an administrator's (#346); the copy's own Send
+    # changes back is a read
+    "/api/accountants-copy",
     "/api/companies",
     "/api/migration",
     # Staff records carry SSN, pay rate and W-4 elections: creating or
     # editing one is HR, not daily books (GHSA-rh75-6834-f66j).
     "/api/employees",
+    # The saved invoice messages are company settings by another name
+    # (#392): kept under Settings, written by an administrator.
+    "/api/invoice-messages",
+    # The terms list is company setup too (#664): kept under Settings.
+    "/api/payment-terms",
+    # Connect to AI assistant (#1087): linking to the relay makes a token, so it is
+    # an administrator's like the tokens themselves; the status is a read.
+    "/api/switchboard",
 )
 # HR and payroll are admin functions, reads included: pay stubs, W-2s and
 # 941s, NACHA files, benefit elections, garnishments and onboarding
@@ -832,13 +1352,39 @@ _ADMIN_ONLY_PREFIXES = (
 # The parts of an employee record that are a credential or a bank account:
 # the self-service portal token (a full login as that employee —
 # GHSA-rh68-48w8-pj8r), direct-deposit accounts, I-9 and other documents,
-# E-Verify, year-to-date pay. The record itself stays listable by every
-# role (time entries and job costing need the names) but is redacted for
-# non-admins in the employees router.
+# E-Verify, year-to-date pay and its opening balance (#433). The record
+# itself stays listable by every role (time entries and job costing need
+# the names) but is redacted for non-admins in the employees router.
 _ADMIN_ONLY_EMPLOYEE_RE = _re.compile(
-    r"^/api/employees/[^/]+/(portal-token|portal-access|everify|bank-accounts|documents|ytd)(/|$)"
+    r"^/api/employees/[^/]+/(portal-token|portal-access|everify|bank-accounts|documents|ytd|opening-ytd)(/|$)"
 )
 _READ_METHODS = ("GET", "HEAD", "OPTIONS")
+_PRINT_TOKENS_PATH = "/api/print-tokens"
+# An outside accountant's sign-in (#340) writes journal entries only: it
+# posts them, voids its own (the journal router checks whose), and attaches
+# the support behind one. Everything else it reads, the audit log included:
+# seeing what moved is the job.
+# ... and moves lines between accounts with the reclassify tool (#337),
+# the accountant's own job: nothing new is posted, and the audit log
+# names every line.
+# ... and posts or voids the WIP schedule's adjusting entry, a journal entry
+# the report computes.
+_ACCOUNTANT_WRITE_RE = _re.compile(
+    r"^/api/(journal(/\d+/void)?|attachments/journal_entry/\d+|reclassify"
+    r"|reports/wip-schedule/(post|void))$"
+)
+# Reads that are a step in sending a document, so a bookkeeper's or an
+# administrator's (#822): an invoice's public pay link opens the invoice to
+# anyone holding it, and copying it is how the invoice goes out. A
+# read-only or accountant sign-in or token never writes or sends, so it is
+# refused the read too; the customer's page at /pay/<token> stays public.
+_SENDING_READ_RE = _re.compile(r"^/api/payments/payment-link/[^/]+$")
+PAY_LINK_REFUSAL = "Copying a payment link is a bookkeeper's; ask one to send it."
+ACCOUNTANT_REFUSAL = (
+    "An accountant's sign-in posts journal entries and reads everything "
+    "else; it cannot make this change. An administrator can change the "
+    "role under Settings → Users."
+)
 
 
 def _is_hr_sensitive(path: str) -> bool:
@@ -850,6 +1396,11 @@ def _is_hr_sensitive(path: str) -> bool:
 def _role_allows(role: str, method: str, path: str) -> bool:
     if role == "admin":
         return True
+    # Making a print page's one-time address (#823) is a read whatever the
+    # method: the sheet is drawn under the caller's own role, so a read-only
+    # or accountant sign-in prints what it can read and nothing more.
+    if method == "POST" and path == _PRINT_TOKENS_PATH:
+        return True
     if _is_hr_sensitive(path):
         return False
     is_read = method in _READ_METHODS
@@ -857,15 +1408,205 @@ def _role_allows(role: str, method: str, path: str) -> bool:
         # Field finding: audit payloads snapshot full record contents
         # (tax ids, addresses) — "read the books" shouldn't mean "read
         # every historical value of every field".
-        return is_read and not path.startswith("/api/audit")
+        return (
+            is_read
+            and not path.startswith("/api/audit")
+            and not _SENDING_READ_RE.match(path)
+        )
+    if role == "accountant":
+        # an outside role: the employee directory (pay rates, filing status,
+        # the last four of a Social Security number) is HR's, not the
+        # books' (2.24.0 gate, macbase1's question on round 1)
+        if path.startswith("/api/employees"):
+            return False
+        if is_read and _SENDING_READ_RE.match(path):
+            return False
+        return is_read or (method == "POST" and bool(_ACCOUNTANT_WRITE_RE.match(path)))
     # bookkeeper: full read, all daily-books writes, no admin writes
     if is_read:
         return True
     return not path.startswith(_ADMIN_WRITE_PREFIXES)
 
 
-@app.middleware("http")
+# What a token's "Can make backups" permission reaches (#434): make one,
+# list them, download one. Restore is not here, and is refused to every
+# token before the role is asked.
+_TOKEN_BACKUP_DOWNLOAD_RE = _re.compile(r"^/api/backups/download/[^/]+$")
+TOKEN_RESTORE_REFUSAL = (
+    "An API token cannot restore a backup: restoring replaces the whole "
+    "company, so it stays with an administrator signed in to SlowBooks Pro."
+)
+
+
+# What a token's "Can run payroll" permission reaches (#755): pay runs, tax
+# forms and their audit history, benefits and deductions, every method; an
+# employee listed, read, added or edited, and its year-to-date pay. Never a
+# DELETE under /api/employees, and never the parts that are a credential or
+# an identity paper: the portal login and access, bank accounts, documents,
+# E-Verify, onboarding, and the NACHA direct-deposit file.
+_TOKEN_PAYROLL_PREFIXES = (
+    "/api/payroll",
+    "/api/tax-forms",
+    "/api/document-audits",
+    "/api/benefits",
+    "/api/deductions",
+)
+_TOKEN_PAYROLL_EMPLOYEE_RE = _re.compile(
+    r"^/api/employees(/\d+(/(ytd|opening-ytd))?)?/?$"
+)
+# The NACHA file decrypts every employee's full routing and account number
+# and takes the company's originating account from the request: a bank
+# credential, so it stays with a signed-in administrator, grant or not.
+_TOKEN_PAYROLL_NEVER_RE = _re.compile(r"^/api/payroll/[^/]+/nacha(/|$)")
+
+
+def _under(path: str, prefix: str) -> bool:
+    """`path` is `prefix` or below it, segment by segment: a later route
+    named /api/payroll-export would not ride on /api/payroll's grant."""
+    return path == prefix or path.startswith(prefix + "/")
+
+
+def _is_token_payroll_route(method: str, path: str) -> bool:
+    if _TOKEN_PAYROLL_NEVER_RE.match(path):
+        return False
+    if any(_under(path, p) for p in _TOKEN_PAYROLL_PREFIXES):
+        return True
+    return method != "DELETE" and bool(_TOKEN_PAYROLL_EMPLOYEE_RE.match(path))
+
+
+def _is_token_backup_route(method: str, path: str) -> bool:
+    if path == "/api/backups":
+        return method in ("GET", "HEAD", "POST")
+    return method in ("GET", "HEAD") and bool(_TOKEN_BACKUP_DOWNLOAD_RE.match(path))
+
+
+ACCOUNTANT_READ_REFUSAL = (
+    "An accountant's sign-in reads the books, but payroll, HR and employee "
+    "records stay with an administrator."
+)
+
+
+def _role_refusal(role: str, method: str = "POST", path: str = "") -> str:
+    """The sentence a refused request gets: the accountant's says what the
+    role is for (#340), and for a read, what it cannot see (#659: the
+    employee routes are an administrator's even to read); the others keep
+    the one the pages pin. A read that is a step in sending (the pay link,
+    #822) says whose it is, to either role."""
+    if method in _READ_METHODS and _SENDING_READ_RE.match(path):
+        return PAY_LINK_REFUSAL
+    if role == "accountant":
+        return (
+            ACCOUNTANT_READ_REFUSAL if method in _READ_METHODS else ACCOUNTANT_REFUSAL
+        )
+    return "Your role doesn't allow this action"
+
+
 async def require_session(request: Request, call_next):
+    try:
+        response = await _require_session(request, call_next)
+    except CompanyUnavailable as exc:
+        # The session's company cannot be opened now (#358): the gate itself
+        # opens it (the company id, the copy's mode) before any route runs,
+        # so the sentence is answered here too, as a 503, never a traceback.
+        response = JSONResponse(status_code=503, content={"detail": sentence_of(exc)})
+    served = getattr(request.state, "company_served", None)
+    if served is not None:
+        response.headers[_COMPANY_SERVED_HEADER] = served
+    return response
+
+
+def _from_this_apps_own_address(request: Request) -> bool:
+    """The request comes from this computer's loopback address, or from the
+    one address this app listens on, which is the address the AI assistant
+    connection calls the app at (switchboard_link._app_base_url)."""
+    host = getattr(request.client, "host", None) or ""
+    if host in _LOOPBACK_HOSTS:
+        return True
+    from urllib.parse import urlsplit
+
+    from app.services.switchboard_link import _app_base_url
+
+    own = urlsplit(_app_base_url()).hostname or ""
+    return bool(host) and host == own
+
+
+def api_token_refusal(request: Request):
+    """(the token's principal, None) when the gate lets the request's API
+    token in, else (the principal or None, the response the gate refuses it
+    with). The gate and the sign-in status (/api/auth/status) both ask
+    this, so a token is refused by one rule wherever it is sent."""
+    token_principal = None
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.startswith("Bearer "):
+        token_principal = _resolve_api_token(auth_header[7:].strip())
+    if token_principal is not None and token_principal.get("revoked"):
+        # A revoked token says so (#434): the client that holds it is
+        # usually unattended, and "Not authenticated" sent its operator
+        # to the sign-in page. A secret that matches nothing stays vague.
+        return token_principal, JSONResponse(
+            status_code=401,
+            content={"detail": REVOKED_REFUSAL.format(label=token_principal["label"])},
+            headers={_TOKEN_REFUSED_HEADER: "1"},
+        )
+    if token_principal is not None and token_principal.get("maker_gone"):
+        return token_principal, JSONResponse(
+            status_code=401,
+            content={
+                "detail": MAKER_GONE_REFUSAL.format(label=token_principal["label"])
+            },
+            headers={_TOKEN_REFUSED_HEADER: "1"},
+        )
+    if token_principal is None:
+        # On a server with several companies a Bearer token that matches
+        # nothing in the company the request was answered from is told that
+        # tokens are per company (#1296). Only this company was searched,
+        # so a wrong secret and another company's token get one answer.
+        bearer = auth_header.startswith("Bearer ")
+        from app.services import served_companies as _sc
+
+        detail = (
+            TOKEN_COMPANY_REFUSAL if bearer and _sc.enabled() else "Not authenticated"
+        )
+        return token_principal, JSONResponse(
+            status_code=401,
+            content={"detail": detail},
+            headers={_TOKEN_REFUSED_HEADER: "1"} if bearer else None,
+        )
+    if (
+        token_principal.get("link") or _is_link_label(token_principal.get("label"))
+    ) and not (
+        _from_the_link(request.headers) and _from_this_apps_own_address(request)
+    ):
+        # Honored only from the connection itself: its own header (see
+        # api_token_service.LINK_ORIGIN_HEADER), and from this app's own
+        # address as well. The address alone is not proof: a tunnel or a
+        # plain forward on this computer that adds no X-Forwarded-For makes
+        # an outside request look like loopback.
+        return token_principal, JSONResponse(
+            status_code=401,
+            content={"detail": LINK_TOKEN_ADDRESS_REFUSAL},
+        )
+    # From here every answer to the token names the company it came
+    # from (require_session adds the header).
+    from app.services import served_companies as _sc
+
+    request.state.company_served = _sc.current_file() or ""
+    if token_principal.get("role") == "admin":
+        # Tokens have not been made as administrators since 2.29.0
+        # (#434), but one made earlier kept working until revoked
+        # (#659). It is refused now, with what to do instead; the
+        # row stays, flagged under Settings, API Tokens, until an
+        # administrator revokes it.
+        return token_principal, JSONResponse(
+            status_code=403,
+            content={
+                "detail": ADMIN_TOKEN_REFUSAL.format(label=token_principal["label"])
+            },
+        )
+    return token_principal, None
+
+
+async def _require_session(request: Request, call_next):
     path = request.url.path
     if (
         path in _AUTH_EXEMPT_EXACT
@@ -874,6 +1615,7 @@ async def require_session(request: Request, call_next):
     ):
         return await call_next(request)
     token_principal = None
+    token_grant = False
     if request.session.get("authenticated") is True:
         if _signed_in_before_this_start(request.session):
             # Settings -> "Ask for the password each time SlowBooks Pro
@@ -881,34 +1623,67 @@ async def require_session(request: Request, call_next):
             request.session.clear()
             return JSONResponse(
                 status_code=401,
-                content={
-                    "detail": "SlowBooks Pro was restarted. Enter the password "
-                    "to continue."
-                },
+                content={"detail": _RESTARTED_MESSAGE},
             )
         if _signed_in_to_another_company(request.session):
             # A sign-in belongs to the company it was made in (R6-1).
             request.session.clear()
             return JSONResponse(
                 status_code=401,
-                content={
-                    "detail": "That sign-in was for another company. Enter this "
-                    "company's password to continue."
-                },
+                content={"detail": _ANOTHER_COMPANY_MESSAGE},
             )
-        role = request.session.get("role") or "admin"
+        # Revocable sessions: the signed cookie is no longer trusted
+        # on its own. Re-read the user this session names (one cheap lookup
+        # on this company's DB) and sign the session out when it has been
+        # deactivated, its role or password changed since, or the row is
+        # gone. The role comes from the row too, so a demotion takes effect
+        # on the next request instead of living in the cookie.
+        # Off the event loop (#959): the lookup opens a session and waits
+        # for a pooled connection; run on the loop's thread, an empty pool
+        # froze every request for the checkout timeout, and the handlers
+        # holding the connections could not hand them back meanwhile.
+        state, db_role, db_version = await run_in_threadpool(
+            _check_session_user, request.session
+        )
+        if state == "revoked":
+            # the sign-in screen stays in this person's company (W-255)
+            _end_sign_in_keeping_company(request.session)
+            return JSONResponse(
+                status_code=401,
+                content={"detail": _SESSION_ENDED_MESSAGE},
+            )
+        if state == "restored":
+            # A backup was restored since this sign-in: its user row is
+            # gone with the books it was made in. The sign-in screen stays
+            # in this company and says why, once (W-255).
+            _end_sign_in_keeping_company(request.session, _RESTORED_MESSAGE)
+            return JSONResponse(
+                status_code=401,
+                content={"detail": _RESTORED_MESSAGE},
+            )
+        if state == "restoring":
+            # This company's books are being replaced: wait, signed in.
+            return JSONResponse(
+                status_code=503,
+                content={"detail": _RESTORING_MESSAGE},
+            )
+        if state == "ok":
+            role = db_role
+            # Keep the cookie's own copy honest: routes that gate on
+            # request.session["role"] (user management, company switch) then
+            # see the demotion too, not the stale role the cookie carried.
+            if request.session.get("role") != db_role:
+                request.session["role"] = db_role
+            request.session[_SESSION_VERSION_KEY] = db_version
+        else:  # "skip": a legacy / desktop session that names no user row
+            role = request.session.get("role") or "admin"
     else:
         # Scoped API tokens: non-human principals (agents, integrations)
         # authenticate with `Authorization: Bearer sbp_...` and wear a role
         # exactly like a user. Session auth always wins when present.
-        auth_header = request.headers.get("authorization") or ""
-        if auth_header.startswith("Bearer "):
-            token_principal = _resolve_api_token(auth_header[7:].strip())
-        if token_principal is None:
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Not authenticated"},
-            )
+        token_principal, refused = api_token_refusal(request)
+        if refused is not None:
+            return refused
         # Tokens cannot manage identities — a leaked bookkeeper token must
         # not be able to mint itself an admin token or a user account.
         if path.startswith(("/api/users", "/api/tokens")):
@@ -916,17 +1691,111 @@ async def require_session(request: Request, call_next):
                 status_code=403,
                 content={"detail": "API tokens cannot manage users or tokens"},
             )
+        # The AI assistant connection (#1087) is a signed-in person's: the
+        # assistant holding its token must not mint itself sign-in codes
+        # or end its own connection, nor read its state.
+        if path.startswith("/api/switchboard"):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "An API token cannot reach the AI assistant connection."
+                },
+            )
+        # Restoring a backup replaces the whole company: a signed-in
+        # administrator's, never a token's, whatever its role (#434).
+        if path.startswith("/api/backups/restore"):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": TOKEN_RESTORE_REFUSAL},
+            )
         role = token_principal["role"]
+        allow_backups = bool(token_principal.get("allow_backups"))
+        # "Can run payroll" and "Can import" (#755) ride on a bookkeeper's
+        # role only; Settings refuses them on any other, and a row that
+        # carries one anyway gets nothing from it.
+        allow_payroll = role == "bookkeeper" and bool(
+            token_principal.get("allow_payroll")
+        )
+        allow_imports = role == "bookkeeper" and bool(
+            token_principal.get("allow_imports")
+        )
         # get_db reads this to stamp audit attribution ("token:<label>")
         request.state.token_principal = {
             "username": "token:" + token_principal["label"],
+            "label": token_principal["label"],
+            "ends_with_maker": bool(token_principal.get("ends_with_maker")),
             "role": role,
+            "allow_backups": allow_backups,
+            "allow_payroll": allow_payroll,
+            "allow_imports": allow_imports,
         }
+        # Permissions an administrator set on the token, on top of its role:
+        # "Can make backups" (#434) makes, lists and downloads this
+        # company's backups; "Can run payroll" and "Can import" (#755).
+        token_grant = (
+            (allow_backups and _is_token_backup_route(request.method, path))
+            or (allow_payroll and _is_token_payroll_route(request.method, path))
+            or (allow_imports and _under(path, "/api/migration"))
+        )
 
-    if not _role_allows(role, request.method, path):
+    # A signed-in person's own preferences (#480: Enter moves between
+    # fields, the decimal point; the dashboard's order) are theirs to set
+    # whatever the role: they change nothing in the books, and the row is
+    # the person's own (app.routes.preferences). Not a token's: a token has
+    # no screen and no row of its own.
+    own_preference = token_principal is None and path.startswith("/api/preferences/")
+    # ...and a token may not write one: its row would be user_id NULL,
+    # which on a password-only book is the operator's own preferences.
+    if (
+        token_principal is not None
+        and path.startswith("/api/preferences/")
+        and request.method not in _READ_METHODS
+    ):
         return JSONResponse(
             status_code=403,
-            content={"detail": "Your role doesn't allow this action"},
+            content={"detail": "An API token has no preferences of its own to set."},
+        )
+    if (
+        not token_grant
+        and not own_preference
+        and not _role_allows(role, request.method, path)
+    ):
+        return JSONResponse(
+            status_code=403,
+            content={"detail": _role_refusal(role, request.method, path)},
+        )
+    # An accountant's copy (#346) takes journal entries and nothing else,
+    # whoever is signed in: the one permission the copy has.
+    if not path.startswith("/api/auth/"):
+        from app.services import accountants_copy as _ac
+
+        copy = _ac.mode()
+        if copy and not _ac.copy_gate(request.method, path):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": _ac.COPY_MODE_MESSAGE.format(day=copy["dividing_date"])
+                },
+            )
+    if (
+        token_principal is None
+        and request.session.get("must_change_password")
+        # the shell's own reads, which the page that sets the password is
+        # drawn from: the version and the company's words (2.24.0 gate,
+        # W-18 / NEW-149: refused, the shell stopped before the form)
+        and not (
+            request.method in _READ_METHODS and path in ("/api/system", "/api/settings")
+        )
+    ):
+        # an invited sign-in with its one-time password (#345): the only
+        # thing it can do is set a password of its own (the auth routes
+        # are exempt above)
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": "Set a password of your own first: the one you signed "
+                "in with was for one use."
+            },
         )
 
     # Idle session cap. Sliding window — every authenticated hit refreshes
@@ -939,9 +1808,26 @@ async def require_session(request: Request, call_next):
             request.session.clear()
             return JSONResponse(
                 status_code=401,
-                content={"detail": "Session expired (idle timeout)"},
+                content={"detail": _IDLE_EXPIRED_MESSAGE},
             )
         request.session["last_activity"] = now
+
+    # A person is signed in to this server's own company: the app's own run
+    # of the schedules, which waits for one when the company has a password,
+    # may go (2.31.1 gate W-70). A sign-in the app remembers counts as much
+    # as one typed; an API token, and a one-time password not yet replaced,
+    # do not.
+    if (
+        token_principal is None
+        and not request.session.get("must_change_password")
+        and _served_company.get() is None
+    ):
+        from app.services import scheduler as _scheduler
+
+        _scheduler.note_sign_in(
+            request.session.get("username") or "operator",
+            request.session.get("role"),
+        )
 
     return await call_next(request)
 
@@ -980,20 +1866,115 @@ class ActingUserContextMiddleware:
                 if name == wanted:
                     override = _closing_password_from_header(value.decode("latin-1"))
         token = _acting_username.set(acting)
+        # an import's writes say which import made them (#894)
+        source_token = _acting_source.set(
+            _import_source(scope.get("method") or "", scope.get("path") or "")
+        )
         override_token = _closing_date_password.set(override)
+        # The company this request works in (#358), here for the same reason
+        # as the username: every Session the request opens binds to it.
+        company = _request_company(scope, session)
+        if company is _UNSERVED:
+            _acting_username.reset(token)
+            _acting_source.reset(source_token)
+            _closing_date_password.reset(override_token)
+            response = JSONResponse(
+                status_code=421, content={"detail": UNSERVED_COMPANY_REFUSAL}
+            )
+            return await response(scope, receive, send)
+        company_token = _served_company.set(company)
         try:
             await self.app(scope, receive, send)
         finally:
+            _served_company.reset(company_token)
             _closing_date_password.reset(override_token)
+            _acting_source.reset(source_token)
             _acting_username.reset(token)
 
 
-# ---- Session cookie (Phase 9.7) ----
-app.add_middleware(ActingUserContextMiddleware)
+# what _request_company answers for a company header the server cannot honor
+_UNSERVED = object()
 
-# Added AFTER require_session so SessionMiddleware becomes the outer
-# layer (Starlette: last added = outermost). That way request.session
-# is populated by the time require_session dispatches.
+
+def _request_company(scope, session):
+    """The company file a request works in: the one its session chose, or,
+    for an API token's request (no sign-in), the one its
+    X-SlowBooks-Company header names, where the token is then looked up.
+    None is the company the server was started for.
+
+    A request with no sign-in whose header is given more than once, blank,
+    not a company file's name, or names a company this server does not
+    serve now gets _UNSERVED, and is refused: it is never answered from
+    the company the server was started for instead. A header naming that
+    company is honored. A signed-in session ignores the header; a request
+    with no sign-in that carries the header or a token follows these rules
+    whatever company its cookie chose."""
+    from app.services import served_companies
+    from app.services.company_service import safe_company_filename
+
+    chosen = served_companies.chosen_file(session)
+    if session.get("authenticated") is True:
+        return chosen
+    wanted = _COMPANY_HEADER.lower().encode("latin-1")
+    headers = scope.get("headers") or []
+    given = [value for name, value in headers if name == wanted]
+    if not given:
+        # A token's request with no header is the started company's, even
+        # when its cookie chose another company before any sign-in (the
+        # sign-in screen's choice is for the person signing in, not for a
+        # token, which is looked up where it is asked for).
+        bearer = any(
+            name == b"authorization" and value[:7].lower() == b"bearer "
+            for name, value in headers
+        )
+        return None if bearer else chosen
+    if len(given) > 1:
+        return _UNSERVED
+    filename = given[0].decode("latin-1").strip()
+    if not filename or safe_company_filename(filename) != filename:
+        return _UNSERVED
+    if filename == served_companies.started_file():
+        return None
+    chosen = served_companies.chosen_file({served_companies.SESSION_FILE_KEY: filename})
+    return _UNSERVED if chosen is None else chosen
+
+
+# ---- Middleware stack ----
+# Registered here, as one ordered block, because every constraint below is
+# about ORDER and Starlette resolves order by registration sequence: the
+# LAST add_middleware call is the OUTERMOST layer (runs first on the way in,
+# last on the way out). Registering innermost-first, the resulting stack is,
+# outermost to innermost:
+#
+#   HTTPS redirect -> CORS -> security headers -> session cookie
+#     -> acting-user context -> auth gate -> gzip -> routes
+#
+# Why this order:
+#   - HTTPS redirect outermost: a plain-HTTP request is promoted before any
+#     cookie is parsed or the app is touched. A no-op behind a TLS proxy.
+#   - CORS outside the auth gate: a browser preflight (OPTIONS) is sent
+#     WITHOUT credentials, so if it reached require_session it would be
+#     answered 401 with no Access-Control-Allow-* headers — breaking every
+#     cross-origin call after a successful login. It must be answered by
+#     CORSMiddleware before auth. The allow-list is unchanged; credentials
+#     still never combine with a wildcard origin.
+#   - Security headers outside the auth gate: so the gate's own 401/403/503
+#     refusals (unauthenticated, role refusal, CompanyUnavailable) still
+#     carry CSP, X-Frame-Options, nosniff, Referrer-Policy and HSTS.
+#     _set_if_unset means a route that already chose a stricter value (the
+#     portal's Referrer-Policy: no-referrer) still wins, since routes run
+#     inside this layer.
+#   - SessionMiddleware outside the gate and ActingUserContextMiddleware:
+#     both read the session (request.session / scope["session"]), which it
+#     populates.
+#   - ActingUserContextMiddleware outside the gate: it sets the acting-user
+#     and served-company contextvars before require_session opens the
+#     company and before any route runs.
+#   - gzip innermost: it only needs to compress route payloads; the gate's
+#     short refusals are tiny and need no compression.
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+app.add_middleware(BaseHTTPMiddleware, dispatch=require_session)
+app.add_middleware(ActingUserContextMiddleware)
 app.add_middleware(
     SessionMiddleware,
     secret_key=get_session_secret(),
@@ -1005,6 +1986,21 @@ app.add_middleware(
     # if the app insists on HTTPS, the session cookie must too.
     https_only=FORCE_HTTPS,
 )
+app.add_middleware(BaseHTTPMiddleware, dispatch=security_headers)
+# Wildcard origins with credentials is a CSRF amplifier. Default to just
+# localhost; override with ALLOWED_ORIGINS env var (comma-separated) for
+# a custom LAN hostname like http://slowbooks.local:3001.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=CORS_ALLOW_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+# Outermost: promote plain HTTP to HTTPS before anything else sees the
+# request. Behind a TLS-terminating proxy this is a no-op.
+if FORCE_HTTPS:
+    app.add_middleware(HTTPSRedirectMiddleware)
 
 # Phase 9.7: Auth routes MUST be included (they're exempt from the session gate)
 app.include_router(auth_routes.router)
@@ -1020,15 +2016,24 @@ app.include_router(job_costing_routes.cost_types_router)
 app.include_router(job_costing_routes.equipment_router)
 app.include_router(job_costing_routes.job_costs_router)
 app.include_router(nonprofit_routes.router)
+app.include_router(construction_routes.router)
+app.include_router(trade_packages_routes.router)
+app.include_router(change_orders_routes.router)
+app.include_router(field_tickets_routes.router)
+app.include_router(pay_applications_routes.router)
+app.include_router(lien_waivers_routes.router)
 app.include_router(donors_routes.router)
 app.include_router(in_kind_routes.router)
 app.include_router(fx_routes.router)
 app.include_router(fixed_assets_routes.router)
 app.include_router(migration_routes.router)
 app.include_router(opening_balances_routes.router)
+# before customers.router so /past* is not swallowed by /{customer_id} (#436)
+app.include_router(customers_past.router)
 app.include_router(customers.router)
 app.include_router(vendors.router)
 app.include_router(items.router)
+app.include_router(inventory_adjustments.router)
 app.include_router(invoices.router)
 app.include_router(estimates.router)
 app.include_router(payments.router)
@@ -1040,6 +2045,7 @@ app.include_router(iif.router)
 
 # Phase 1: Foundation
 app.include_router(audit.router)
+app.include_router(email_log_routes.router)
 app.include_router(search.router)
 # Phase 2: Accounts Payable
 app.include_router(purchase_orders.router)
@@ -1049,6 +2055,8 @@ app.include_router(credit_memos.router)
 app.include_router(vendor_credits.router)
 # Phase 3: Productivity
 app.include_router(recurring.router)
+app.include_router(memorized.router)
+app.include_router(collections_routes.router)
 app.include_router(batch_payments.router)
 # Phase 4: Communication & Export
 app.include_router(csv_routes.router)
@@ -1056,22 +2064,32 @@ app.include_router(uploads.router)
 # Phase 5: Advanced Integration
 app.include_router(bank_import.router)
 app.include_router(simplefin.router)
+app.include_router(mercury.router)
 app.include_router(users_routes.router)
 app.include_router(api_tokens_routes.router)
+app.include_router(switchboard_routes.router)
+app.include_router(whoami_routes.router)
 app.include_router(tax.router)
 app.include_router(backups.router)
 app.include_router(company_file_routes.router)
+app.include_router(accountants_copy_routes.router)
+app.include_router(reclassify_routes.router)
 app.include_router(system_routes.router)
+app.include_router(support_routes.router)
 # Phase 6: Ambitious
 app.include_router(companies.router)
 app.include_router(employees.router)
 from app.routes import payroll_ca as _payroll_ca  # bsq: Canadian payroll
 app.include_router(_payroll_ca.router)
 app.include_router(payroll.router)
+app.include_router(payroll.opening_employee_router)  # opening YTD (#433)
 # Phase 7: Online Payments
 app.include_router(provider_payments.router)
 app.include_router(provider_payments.legacy_stripe_router)
 app.include_router(public.router)
+# Print pages at a real address for the desktop's document windows (#823)
+app.include_router(print_tokens_routes.router)
+app.include_router(print_tokens_routes.page_router)
 # Phase 8: QuickBooks Online
 # Phase 9: Analytics (real-time business intelligence)
 app.include_router(analytics.router)
@@ -1087,7 +2105,12 @@ app.include_router(checks.router)
 app.include_router(bank_rules.router)
 app.include_router(budgets.router)
 app.include_router(attachments.router)
+# what happened to each document, in sentences (#894)
+app.include_router(activity_routes.router)
 app.include_router(email_templates.router)
+# the saved invoice messages, chosen on the invoice form (#392)
+app.include_router(invoice_messages_routes.router)
+app.include_router(payment_terms_routes.router)
 # Phase 11: Saved Reports (inventory endpoints live on the items router)
 app.include_router(saved_reports.router)
 
@@ -1121,8 +2144,76 @@ static_dir = Path(__file__).parent / "static"
 # who could reach the server. Each company now keeps its files in its own
 # database and serves them through signed-in routes; the folder is left on
 # disk (the upgrade copies from it, and other companies may still need it)
-# but nothing reads it over HTTP. Registered before the /static mount, which
-# on a server install covers app/static/uploads too.
+# but nothing reads it over HTTP.
+#
+# The route below answers 404 for the literal /static/uploads/ prefix, but a
+# route only matches that one spelling — StaticFiles resolves the request path
+# itself, so /static//uploads/<file> and /static/css/%2e%2e/uploads/<file>
+# slipped past the route and the mount served the file with 200. The real
+# defence is the mount: resolve the request against the static directory
+# and refuse it if it lands inside <static>/uploads, whatever spelling got it
+# there. The route stays as belt-and-braces for the common path.
+class _UploadsHiddenStaticFiles(StaticFiles):
+    """A /static mount that never serves anything under the uploads folder."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # The one folder that must stay unreachable, as its resolved real path
+        # with the filesystem's case folding — normcase so a request for
+        # UPLOADS matches uploads on macOS/Windows; realpath so symlinks and
+        # the parent's real location are accounted for. Computed once; it is
+        # the same folder for the life of the mount even if it does not exist
+        # yet (realpath still normalises a missing path).
+        self._uploads_prefix = os.path.normcase(
+            os.path.realpath(os.path.join(str(self.directory), "uploads"))
+        )
+
+    def lookup_path(self, path):
+        try:
+            full_path, stat_result = super().lookup_path(path)
+        except (OSError, ValueError):
+            # A name the filesystem can't hold (on Windows ':' or one of
+            # < > ? * " |) is not a file here: a 404, not a 500 (2.26.0 gate,
+            # W-31). Starlette catches only FileNotFoundError and
+            # NotADirectoryError.
+            return "", None
+        if full_path and self._inside_uploads(
+            os.path.normcase(os.path.realpath(full_path))
+        ):
+            return "", None
+        return full_path, stat_result
+
+    def _inside_uploads(self, resolved: str) -> bool:
+        """Whether a resolved real path is the uploads folder or inside it."""
+        if resolved == self._uploads_prefix or resolved.startswith(
+            self._uploads_prefix + os.sep
+        ):
+            return True
+        # A case-insensitive filesystem (macOS, Windows) opens UPLOADS as
+        # uploads, but normcase folds case on Windows only and realpath keeps
+        # the spelling asked for, so the string test above misses it on a
+        # Mac. Ask the filesystem instead: walk from the file up to the
+        # static root and compare each folder's identity with the uploads
+        # folder's. A few stats per asset, and none when the folder is gone.
+        try:
+            uploads_stat = os.stat(self._uploads_prefix)
+        except OSError:
+            return False
+        root = os.path.normcase(os.path.realpath(str(self.directory)))
+        here = resolved
+        while here.startswith(root):
+            try:
+                if os.path.samestat(os.stat(here), uploads_stat):
+                    return True
+            except OSError:
+                return False
+            parent = os.path.dirname(here)
+            if parent == here:
+                return False
+            here = parent
+        return False
+
+
 @app.api_route(
     "/static/uploads/{rest:path}", methods=["GET", "HEAD"], include_in_schema=False
 )
@@ -1130,7 +2221,9 @@ async def _uploads_folder_is_not_served(rest: str):
     return JSONResponse(status_code=404, content={"detail": "Not Found"})
 
 
-app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
+app.mount(
+    "/static", _UploadsHiddenStaticFiles(directory=str(static_dir)), name="static"
+)
 
 # SPA entry point
 index_path = Path(__file__).parent.parent / "index.html"
@@ -1139,6 +2232,29 @@ index_path = Path(__file__).parent.parent / "index.html"
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     return FileResponse(static_dir / "favicon.ico")
+
+
+# robots.txt allows crawling on purpose. Every response says
+# "X-Robots-Tag: noindex" (security_headers), and the major search engines
+# only see that on a page they are allowed to fetch: a page robots.txt
+# blocks is never re-read, so an address already listed stays in the results
+# as a bare link (Google Search Central, "Block search indexing with
+# noindex"). Allowing the fetch lets a listed page drop out when it is next
+# crawled and keeps new ones out. Answered before the auth gate with no
+# database or company touched; the same file in Server Edition, encrypted
+# or locked companies included.
+_ROBOTS_TXT = (
+    "# SlowBooks Pro: every page this server sends carries\n"
+    f"# X-Robots-Tag: {_NO_INDEX}, which a search engine reads only on a\n"
+    "# page it may fetch, so crawling is allowed and listing is not.\n"
+    "User-agent: *\n"
+    "Allow: /\n"
+)
+
+
+@app.api_route("/robots.txt", methods=["GET", "HEAD"], include_in_schema=False)
+async def robots_txt():
+    return PlainTextResponse(_ROBOTS_TXT)
 
 
 @app.get("/health")
@@ -1180,7 +2296,7 @@ async def serve_analytics_redirect():
 # stays truthful in both directions.
 # ---------------------------------------------------------------------------
 _PUBLIC_FOR_SPEC = {"/", "/health", "/openapi.json", "/analytics", "/favicon.ico"}
-_PUBLIC_PREFIXES_FOR_SPEC = ("/api/auth/", "/pay/", "/portal/", "/static/")
+_PUBLIC_PREFIXES_FOR_SPEC = ("/api/auth/", "/pay/", "/portal/", "/print/", "/static/")
 
 
 def _custom_openapi():

@@ -3,6 +3,7 @@
 <head>
     <title>Form 1096</title>
 <style>
+{% include '_print_text.html' %}
     @page { size: letter; margin: 0.5in; }
     body { font-family: 'Courier New', Courier, monospace; font-size: 10pt; color: #000; }
     .form-title { font-size: 16pt; font-weight: bold; margin-bottom: 2px; }
@@ -81,8 +82,8 @@
     </table>
 
     <div class="footer">
-        Transmittal covers 1099-NEC forms only. Vendors below the $600
-        threshold are excluded from this summary.
+        Transmittal covers 1099-NEC forms only. Vendors below the {{ threshold | currency }}
+        threshold for {{ year }} are excluded from this summary.
     </div>
 </body>
 </html>

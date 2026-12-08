@@ -5,13 +5,21 @@
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Path
 from fastapi.responses import Response
 from sqlalchemy.orm import Session
 
+from app.services.terminology import said
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.models.payroll import Employee
-from app.models.hr import OnboardingTask, OnboardingTaskType, OnboardingTaskStatus
+from app.schemas.common import BIGINT_MAX, BIGINT_MIN
+from app.models.hr import (
+    DEFAULT_ONBOARDING_TASKS,
+    OnboardingTask,
+    OnboardingTaskStatus,
+    OnboardingTaskType,
+)
 from app.schemas.hr import (
     OnboardingTaskCreate,
     OnboardingTaskUpdate,
@@ -41,7 +49,17 @@ def _checklist(db: Session, emp: Employee) -> OnboardingChecklistResponse:
         .filter(OnboardingTask.employee_id == emp.id)
         .order_by(OnboardingTask.id)
         .all()
-    )
+    ) or [
+        # none saved yet: the default checklist, unsaved (a read never
+        # writes, #662); POST /{emp_id}/seed saves it
+        OnboardingTask(
+            employee_id=emp.id,
+            task_type=task_type,
+            status=OnboardingTaskStatus.PENDING,
+            signed=False,
+        )
+        for task_type in DEFAULT_ONBOARDING_TASKS
+    ]
     summary = checklist_summary(tasks)
     return OnboardingChecklistResponse(
         employee_id=emp.id,
@@ -55,17 +73,12 @@ def _checklist(db: Session, emp: Employee) -> OnboardingChecklistResponse:
 
 @router.get("/{emp_id}", response_model=OnboardingChecklistResponse)
 def get_checklist(emp_id: int, db: Session = Depends(get_db)):
-    """Return an employee's onboarding checklist, seeding it on first access."""
+    """Return an employee's onboarding checklist. One never saved is the
+    default checklist, its tasks without ids: a read never writes (#662),
+    and POST /{emp_id}/seed saves it."""
     emp = db.query(Employee).filter(Employee.id == emp_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
-    if (
-        not db.query(OnboardingTask)
-        .filter(OnboardingTask.employee_id == emp_id)
-        .first()
-    ):
-        seed_onboarding_tasks(db, emp_id)
-        db.commit()
     return _checklist(db, emp)
 
 
@@ -87,7 +100,7 @@ def create_task(data: OnboardingTaskCreate, db: Session = Depends(get_db)):
         task_type = OnboardingTaskType(data.task_type)
     except ValueError:
         raise HTTPException(
-            status_code=400, detail=f"Invalid task_type: {data.task_type}"
+            status_code=400, detail=said("Invalid task_type: {}", data.task_type)
         )
     task = OnboardingTask(
         employee_id=data.employee_id, task_type=task_type, notes=data.notes
@@ -105,7 +118,7 @@ def update_task(
     task = db.query(OnboardingTask).filter(OnboardingTask.id == task_id).first()
     if not task:
         raise HTTPException(status_code=404, detail="Onboarding task not found")
-    fields = data.model_dump(exclude_unset=True)
+    fields = reject_null_updates(OnboardingTask, data.model_dump(exclude_unset=True))
     now = datetime.now(timezone.utc)
 
     if "status" in fields:
@@ -144,7 +157,9 @@ def complete_task(
 
 
 @router.get("/{emp_id}/new-hire-report")
-def new_hire_report(emp_id: int, db: Session = Depends(get_db)):
+def new_hire_report(
+    emp_id: int = Path(ge=BIGINT_MIN, le=BIGINT_MAX), db: Session = Depends(get_db)
+):
     """State new-hire report data — must be filed within 20 days of hire."""
     try:
         return compute_new_hire_report(db, emp_id, _employer(db))
@@ -153,7 +168,9 @@ def new_hire_report(emp_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/{emp_id}/new-hire-report/pdf")
-def new_hire_report_pdf(emp_id: int, db: Session = Depends(get_db)):
+def new_hire_report_pdf(
+    emp_id: int = Path(ge=BIGINT_MIN, le=BIGINT_MAX), db: Session = Depends(get_db)
+):
     try:
         pdf = generate_new_hire_report_pdf(
             db, emp_id, _employer(db), company_settings=get_all_settings(db)

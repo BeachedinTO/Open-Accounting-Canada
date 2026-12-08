@@ -25,14 +25,21 @@ const TERMS_NONPROFIT = {
     "Create Invoices": "Create Pledges",
     "New Invoice": "New Pledge",
     "Recurring Invoices": "Recurring Pledges",
-    "Overdue Invoices": "Overdue Pledges",
-    "Recent Invoices": "Recent Pledges",
+    "Overdue Invoices": "Overdue Pledges & Invoices",
+    "The oldest overdue invoices": "The oldest overdue pledges and invoices",
+    "Recent Invoices": "Recent Pledges & Invoices",
+    "The last five invoices": "The last five pledges and invoices",
     "Total Invoiced": "Total Pledged",
+    "Invoices & Receipts": "Pledges, Invoices & Donations",
     "Sales Receipt": "Donation",
     "Sales Receipts": "Donations",
     "Enter Sales Receipts": "Enter Donations",
     "Income": "Revenue & Support",
     "Total Income": "Total Revenue & Support",
+    "Other Income": "Other Revenue & Support",
+    "Total Other Income": "Total Other Revenue & Support",
+    "Net Other Income": "Net Other Revenue & Support",
+    "Net Operating Income": "Change in Net Assets from Operations",
     "Net Income": "Change in Net Assets",
     "Equity": "Net Assets",
     "Total Equity": "Total Net Assets",
@@ -54,25 +61,44 @@ const TERMS_NONPROFIT = {
     "Job Budget vs Actual": "Grant Budget vs Actual",
     "Jobs: Budget vs Actual": "Grants: Budget vs Actual",
     "Job Profitability": "Grant Income & Costs",
-    "Total Receivables": "Pledges Receivable",
+    "Total Receivables": "Pledges & Invoices Receivable",
     "A/R Aging": "Pledge Aging",
     "Accounts Receivable Aging": "Pledges Receivable Aging",
     "Monthly Revenue": "Monthly Revenue & Support",
-    "Receivables": "Pledges Receivable",
+    "Receivables": "Pledges & Invoices Receivable",
     "Revenue by Customer": "Revenue & Support by Donor"
 };
 
+/**
+ * A contractor keeps every business word (QuickBooks' own Contractor
+ * Edition renames almost nothing); the one shorthand the trade speaks is
+ * "Sub" for a subcontractor. Byte-identical with CONSTRUCTION in
+ * app/services/terminology.py (tests/test_terminology.py checks).
+ */
+const TERMS_CONSTRUCTION = {
+    "Subcontractor": "Sub",
+    "Subcontractors": "Subs"
+};
+
+// The dictionary for each non-business company type; business has none.
+const TERMS_DICTS = { nonprofit: TERMS_NONPROFIT, construction: TERMS_CONSTRUCTION };
+
 const Terms = {
     mode: 'business',
-    _re: null,
+    _re: {},
 
     init(settings) {
-        Terms.mode = (settings && settings.company_type === 'nonprofit') ? 'nonprofit' : 'business';
+        const type = settings && settings.company_type;
+        // own-key check: `'constructor' in TERMS_DICTS` is true by prototype
+        const known = type && Object.prototype.hasOwnProperty.call(TERMS_DICTS, type);
+        Terms.mode = known ? type : 'business';
     },
 
     isNonprofit() { return Terms.mode === 'nonprofit'; },
 
-    _dict() { return Terms.mode === 'nonprofit' ? TERMS_NONPROFIT : null; },
+    isConstruction() { return Terms.mode === 'construction'; },
+
+    _dict() { return TERMS_DICTS[Terms.mode] || null; },
 
     /**
      * Prose helper for sentences (empty states, hints, placeholders):
@@ -82,23 +108,48 @@ const Terms = {
     text(s) {
         const d = Terms._dict();
         if (!d || !s) return s;
-        if (!Terms._re) {
-            const keys = Object.keys(TERMS_NONPROFIT).sort((a, b) => b.length - a.length)
+        if (!Terms._re[Terms.mode]) {
+            const keys = Object.keys(d).sort((a, b) => b.length - a.length)
                 .map(k => k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-            Terms._re = new RegExp('\\b(' + keys.join('|') + ')\\b', 'gi');
+            // the article in front of a word is matched with it, so the two
+            // keep agreeing: "an invoice" is "a pledge", never "an pledge"
+            Terms._re[Terms.mode] = new RegExp('\\b(?:(an?)(\\s+))?(' + keys.join('|') + ')\\b', 'gi');
         }
-        return s.replace(Terms._re, (found) => {
-            const exact = Object.keys(d).find(k => k.toLowerCase() === found.toLowerCase());
-            const out = exact ? d[exact] : found;
-            // an all-caps KEY (P&L, A/R) is not a shouted sentence
-            if (found === found.toUpperCase() && !(exact && exact === exact.toUpperCase())) return out.toUpperCase();
-            // a lower-case word takes a lower-case phrase ("equity" -> "net assets",
-            // not "net Assets"); an acronym inside the replacement keeps its capitals
-            if (found[0] === found[0].toLowerCase()) {
-                return out.split(' ').map(w => (w.length > 1 && w === w.toUpperCase() && /[A-Z]/.test(w)) ? w : w.toLowerCase()).join(' ');
-            }
-            return out;
+        return s.replace(Terms._re[Terms.mode], (whole, article, space, found, at) => {
+            const out = Terms._word(d, found);
+            if (!article) return out;
+            const starts = /(?:^|[.!?:]\s+|\n\s*)$/.test(s.slice(Math.max(0, at - 8), at));
+            return Terms._article(article, found, out, starts) + space + out;
         });
+    },
+
+    _word(d, found) {
+        const exact = Object.keys(d).find(k => k.toLowerCase() === found.toLowerCase());
+        const out = exact ? d[exact] : found;
+        // an all-caps KEY (P&L, A/R) is not a shouted sentence
+        if (found === found.toUpperCase() && !(exact && exact === exact.toUpperCase())) return out.toUpperCase();
+        // a lower-case word takes a lower-case phrase ("equity" -> "net assets",
+        // not "net Assets"); an acronym inside the replacement keeps its capitals
+        if (found[0] === found[0].toLowerCase()) {
+            return out.split(' ').map(w => (w.length > 1 && w === w.toUpperCase() && /[A-Z]/.test(w)) ? w : w.toLowerCase()).join(' ');
+        }
+        return out;
+    },
+
+    /**
+     * The article that stood in front of `found`, agreeing with `out`:
+     * "an" before a consonant becomes "a", and "a" before a vowel becomes
+     * "an". A capital "A" changes only where it starts a sentence: anywhere
+     * else it may be a name ("Plan A"). Same rule as terminology.py.
+     */
+    _article(article, found, out, startsSentence) {
+        const vowel = /^[aeiou]/i.test(out);
+        if (article.toLowerCase() === 'an' && !vowel) return article[0];
+        if (vowel && !/^[aeiou]/i.test(found)) {
+            if (article === 'a') return 'an';
+            if (article === 'A' && startsSentence) return 'An';
+        }
+        return article;
     },
 };
 

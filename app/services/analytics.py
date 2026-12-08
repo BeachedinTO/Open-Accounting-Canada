@@ -1,5 +1,5 @@
 # ============================================================================
-# Slowbooks Pro 2026 — Analytics Engine
+# SlowBooks Pro 2026 — Analytics Engine
 # Built 2026-04-14; integrated 2026-04-15.
 #
 # Net-new for 2026 — QuickBooks 2003's "Company Snapshot" was a handful of
@@ -53,16 +53,12 @@ def _prev_month_start(d: date) -> date:
     return date(d.year, d.month - 1, 1)
 
 
-def account_label(number, name) -> str:
-    """How the Profit & Loss names an account on screen: "6100 - Auto & Truck
-    Expense" (the page, the PDF, the CSV, the AI brief and the AI tool all
-    use it, so a category reads the same everywhere — 2.22.3 gate, NEW-74:
-    it was the number alone)."""
-    number = str(number or "").strip()
-    name = str(name or "").strip()
-    if number and name:
-        return f"{number} - {name}"
-    return number or name or "Uncategorized"
+# How the Profit & Loss names an account on screen: "6100 - Auto & Truck
+# Expense" (the page, the PDF, the CSV, the AI brief and the AI tool all use
+# it, so a category reads the same everywhere — 2.22.3 gate, NEW-74: it was
+# the number alone). Lives in account_label.py since #567; imported here so
+# `from app.services.analytics import account_label` still works.
+from app.services.account_label import account_label  # noqa: E402
 
 
 class AnalyticsEngine:
@@ -92,16 +88,26 @@ class AnalyticsEngine:
         if end_date is None:
             end_date = date.today()
 
+        from app.services.sales_income import non_income_by_invoice
+
         rows = (
-            self.db.query(Customer.name, Invoice.subtotal, Invoice.exchange_rate)
+            self.db.query(
+                Customer.name, Invoice.id, Invoice.subtotal, Invoice.exchange_rate
+            )
             .join(Invoice, Invoice.customer_id == Customer.id)
             .filter(Invoice.date >= start_date, Invoice.date <= end_date)
             .filter(Invoice.status == InvoiceStatus.PAID)
             .all()
         )
+        # a security deposit's line is not revenue (W-195)
+        other = non_income_by_invoice(self.db, [r[1] for r in rows])
         out: dict = {}
-        for name, subtotal, rate in rows:
-            out[name] = out.get(name, Decimal(0)) + home_amount(subtotal, rate)
+        for name, inv_id, subtotal, rate in rows:
+            out[name] = (
+                out.get(name, Decimal(0))
+                + home_amount(subtotal, rate)
+                - other.get(inv_id, Decimal(0))
+            )
         return {name: float(amount) for name, amount in out.items()}
 
     def revenue_trend(self, months: int = 12):
@@ -114,7 +120,14 @@ class AnalyticsEngine:
         One grouped query over the window, aggregated by calendar month in
         Python. Result is dense — months with no income still appear with
         0.0.
+
+        The WIP schedule's as-of entry, its next-day reversal and the voids
+        of both are left out, as on the dashboard's Monthly Revenue card
+        (#805): the trend is what was billed; the P&L carries the WIP
+        adjustments.
         """
+        from app.services.jobs_service import not_wip_entry
+
         today = date.today()
         end_cursor = _next_month_start(today)
         start_cursor = _month_start(today)
@@ -132,6 +145,7 @@ class AnalyticsEngine:
             .join(Account, TransactionLine.account_id == Account.id)
             .filter(Account.account_type == AccountType.INCOME)
             .filter(Transaction.date >= start_cursor, Transaction.date < end_cursor)
+            .filter(not_wip_entry())
             .group_by(Transaction.date)
             .all()
         )
@@ -170,8 +184,11 @@ class AnalyticsEngine:
             start_date = _month_start(date.today())
         if end_date is None:
             end_date = date.today()
+        from app.services.settings_service import use_account_numbers
+
+        numbered = use_account_numbers(self.db)
         return {
-            account_label(account_number, name): amount
+            account_label(account_number, name, numbered): amount
             for account_number, name, amount in self.expenses_by_account(
                 start_date, end_date
             )
@@ -422,8 +439,12 @@ class AnalyticsEngine:
         """
         from app.services.contact_balances import home_amount
 
+        from app.services.sales_income import non_income_by_invoice
+
         rows = (
-            self.db.query(Customer.name, Invoice.subtotal, Invoice.exchange_rate)
+            self.db.query(
+                Customer.name, Invoice.id, Invoice.subtotal, Invoice.exchange_rate
+            )
             .outerjoin(
                 Invoice,
                 (Invoice.customer_id == Customer.id)
@@ -431,10 +452,14 @@ class AnalyticsEngine:
             )
             .all()
         )
+        # a security deposit's line is not revenue (W-195)
+        other = non_income_by_invoice(self.db, [r[1] for r in rows])
         out: dict = {}
-        for name, subtotal, rate in rows:
+        for name, inv_id, subtotal, rate in rows:
             out[name] = out.get(name, Decimal(0)) + (
-                home_amount(subtotal, rate) if subtotal is not None else Decimal(0)
+                home_amount(subtotal, rate) - other.get(inv_id, Decimal(0))
+                if subtotal is not None
+                else Decimal(0)
             )
         return {name: {"revenue": float(amount)} for name, amount in out.items()}
 

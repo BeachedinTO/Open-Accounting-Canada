@@ -75,6 +75,22 @@ SETTINGS_KEPT = {
         )
     ],
     "Edit Email Template › Cancel": [],
+    # the groups' list and Find a setting (#720): they only show a group,
+    # and send nothing. The probe is the desktop app (/api/system says so),
+    # where Users and security holds Sign-in, shown locked to a bookkeeper,
+    # so the group is listed; in a browser it is left out. (The probe's page
+    # listed it once its loader showed it through SettingsPage._showSection,
+    # #725; its stand-in observer sees no attribute changes.)
+    "#settings-find": [],
+    "Company": [],
+    "Sales documents": [],
+    "Email": [],
+    "Payroll and checks": [],
+    "Lists": [],
+    "Connections": [],
+    "Preferences": [],
+    "Users and security": [],
+    "Backups": [],
     "Classes › Add Class": [("POST", "/api/classes", {"name": "Wholesale"}, 201)],
     "Classes › Rename": [("PUT", "/api/classes/{klass}", {"name": "Counter"}, 200)],
     "Classes › Archive": [("PUT", "/api/classes/{klass}", {"is_archived": True}, 200)],
@@ -98,7 +114,7 @@ SETTINGS_KEPT = {
     "Cost Codes › Add Cost Code": [
         ("POST", "/api/cost-codes", {"code": "05", "name": "Metals"}, 201)
     ],
-    "Cost Codes › Load standard list": [
+    "Cost Codes › Load standard divisions and common sections": [
         ("POST", "/api/cost-codes/standard", None, 200)
     ],
     "Cost Codes › Import CSV": [
@@ -110,6 +126,16 @@ SETTINGS_KEPT = {
     "Cost Codes › Deactivate": [
         ("PUT", "/api/cost-codes/{cost_code}", {"is_active": False}, 200)
     ],
+    # a bookkeeper prints checks, so the test print is theirs too (#440): a
+    # sample check PDF, like any other GET-a-PDF control
+    "Check Printing › Print a test check": [
+        ("GET", "/api/checks/test-print", None, 200)
+    ],
+    # and deposits, so the test slip of pre-printed deposit slips (#798) is
+    # theirs too
+    "Check Printing › Print a test slip": [
+        ("GET", "/api/deposits/test-slip", None, 200)
+    ],
     "Equipment › Add Equipment": [
         ("POST", "/api/equipment", {"name": "Mini excavator", "hourly_rate": 95}, 201)
     ],
@@ -119,6 +145,26 @@ SETTINGS_KEPT = {
     "Equipment › Deactivate": [
         ("PUT", "/api/equipment/{equipment}", {"is_active": False}, 200)
     ],
+    # The post-transaction sound (#476) is a per-user preference, not a
+    # company setting, so a bookkeeper keeps it and sets their own.
+    "Sounds › #post-sound-pref": [
+        ("PUT", "/api/preferences/post_sound", {"value": {"enabled": True}}, 200)
+    ],
+    # My Preferences (#480) are each person's own, not company settings:
+    # a bookkeeper keeps them and sets their own.
+    "My Preferences › #pref-enter-moves": [
+        ("PUT", "/api/preferences/data_entry", {"value": {"enter_moves": True}}, 200)
+    ],
+    "My Preferences › #pref-auto-decimal": [
+        ("PUT", "/api/preferences/data_entry", {"value": {"auto_decimal": True}}, 200)
+    ],
+    # (#482's report refresh sits in the same section.)
+    "My Preferences › #pref-report-refresh": [
+        ("PUT", "/api/preferences/reports", {"value": {"auto_refresh": False}}, 200)
+    ],
+    # Text size (#717) is kept on the computer, not with the sign-in: it
+    # sends nothing, and every role sets it.
+    "My Preferences › #pref-text-size": [],
 }
 # The page's own reads: what it shows loads for a bookkeeper
 SETTINGS_READS = [
@@ -126,6 +172,9 @@ SETTINGS_READS = [
     "/api/uploads/logo",
     "/api/backups",
     "/api/email-templates",
+    "/api/invoice-messages",
+    "/api/payment-terms",
+    "/api/payment-terms?include_inactive=true",
     "/api/analytics/ai-config",
     "/api/classes?include_archived=true",
     "/api/cost-codes?include_inactive=true",
@@ -170,6 +219,11 @@ SETTINGS_TAKEN = {
         "/api/settings",
         {"company_type": "nonprofit"},
     ),
+    "Company Information › entity_type": (
+        "PUT",
+        "/api/settings",
+        {"entity_type": "s_corp"},
+    ),
     "Closing Date › Clear": ("PUT", "/api/settings", {"closing_date": ""}),
     "Email (SMTP) › Send Test Email": ("POST", "/api/settings/test-email", None),
     "Receipt Scanning › #ocr-engine-pref": (
@@ -179,11 +233,37 @@ SETTINGS_TAKEN = {
     ),
     "Company Logo › #logo-upload": ("POST", "/api/uploads/logo", UPLOAD),
     "Company Logo › Remove logo": ("DELETE", "/api/uploads/logo", None),
+    # a bank account's details for blank check stock (#739) sit under
+    # /api/settings: an administrator's, like the rest of check printing's setup
+    "Check Printing › Save bank account details": (
+        "PUT",
+        "/api/settings/check-bank-details/{bank_account}",
+        {"bank_name": "First Prairie Bank", "routing_number": "071000013"},
+    ),
+    # the check face's per-field layout (#749) is a company setting, saved
+    # and cleared with the rest: an administrator's, like the nudges
+    "Check Printing › Reset field layout to defaults": (
+        "PUT",
+        "/api/settings",
+        {"check_field_layout": ""},
+    ),
+    # the deposit slip layout (#798) is a company setting the same way
+    "Check Printing › Reset deposit slip layout to defaults": (
+        "PUT",
+        "/api/settings",
+        {"deposit_slip_layout": ""},
+    ),
     "Backup / Restore › Create Backup": ("POST", "/api/backups", None),
     "Backup / Restore › Restore…": (
         "POST",
         "/api/backups/restore",
         {"filename": "harbor-light_2026-09-25_2210.db"},
+    ),
+    # Restore from a file (#1312) sends the file to the upload route
+    "Backup / Restore › Restore from a file…": (
+        "POST",
+        "/api/backups/restore/upload?filename=harbor-light_2026-09-25_2210.db",
+        None,
     ),
     "Backup / Restore › Download": (
         "GET",
@@ -202,6 +282,46 @@ SETTINGS_TAKEN = {
         "/api/analytics/ai-config",
         {"provider": "anthropic", "api_key": ""},
     ),
+    # the saved invoice messages (#392) are company settings by another name
+    "Invoice Messages › + Add Message": (
+        "POST",
+        "/api/invoice-messages",
+        {"name": "Card", "body": "To pay by card, ask for a link."},
+    ),
+    "Invoice Messages › Edit": (
+        "PUT",
+        "/api/invoice-messages/{message}",
+        {"body": "To pay by Zelle use pay@example.com."},
+    ),
+    "Invoice Messages › .msg-default": (
+        "PUT",
+        "/api/invoice-messages/{message}",
+        {"is_default": True},
+    ),
+    "Invoice Messages › Delete": ("DELETE", "/api/invoice-messages/{message}", None),
+    # the terms list (#664) is company setup, kept under Settings
+    "Payment Terms › + Add Term": (
+        "POST",
+        "/api/payment-terms",
+        {"name": "Net 20", "net_days": 20},
+    ),
+    # Reminder rules (#653): the schedule and wording are the administrator's;
+    # a bookkeeper runs them from Collections. The probe's stub lists no
+    # rules, so only the Add rule row is shown.
+    **{
+        f"Collections › {c}": (
+            "POST",
+            "/api/collections/rules",
+            {"days_from_due": 30, "subject": "Reminder", "body": "Please pay."},
+        )
+        for c in (
+            "Add rule",
+            "#rule-days-new",
+            "#rule-enabled-new",
+            "#rule-subject-new",
+            "#rule-body-new",
+        )
+    },
 }
 # Users and API tokens refuse every API token whatever its role, so these are
 # asked with a bookkeeper's own sign-in. Settings shows the two sections to
@@ -217,8 +337,61 @@ SETTINGS_TAKEN_FROM_A_SIGN_IN = {
         "/api/tokens",
         {"label": "kim-agent", "role": "bookkeeper"},
     ),
+    # inviting an accountant (#345) makes a sign-in: an administrator's
+    "Users — Server Edition › Invite your accountant…": (
+        "POST",
+        "/api/users/invite",
+        {"username": "pat", "display_name": "Pat CPA"},
+    ),
 }
 SETTINGS_TAKEN_PARTS = {
+    "Check Printing › #check-bank-account": "Check Printing › Save bank account details",
+    "Check Printing › #check-bank-name": "Check Printing › Save bank account details",
+    "Check Printing › #check-bank-city": "Check Printing › Save bank account details",
+    "Check Printing › #check-bank-routing": "Check Printing › Save bank account details",
+    "Check Printing › #check-bank-account-number": (
+        "Check Printing › Save bank account details"
+    ),
+    "Check Printing › #check-bank-fraction": "Check Printing › Save bank account details",
+    # the Field layout table (#749): six fields, each with its offsets, size
+    # and bold, saved with the company settings
+    **{
+        f"Check Printing › #check-field-{field}-{attr}": (
+            "Check Printing › Reset field layout to defaults"
+        )
+        for field in (
+            "payee",
+            "payee-address",
+            "date",
+            "amount",
+            "amount-words",
+            "memo",
+        )
+        for attr in ("x", "y", "size", "bold")
+    },
+    # the deposit slip layout table (#798): seven figures, each with its
+    # place, size and Print, and the slip's check lines
+    **{
+        f"Check Printing › #deposit-slip-{field}-{attr}": (
+            "Check Printing › Reset deposit slip layout to defaults"
+        )
+        for field in (
+            "date",
+            "account",
+            "cash",
+            "check-number",
+            "check-amount",
+            "checks-subtotal",
+            "total",
+        )
+        for attr in ("x", "y", "size", "show")
+    },
+    "Check Printing › #deposit-slip-lines-count": (
+        "Check Printing › Reset deposit slip layout to defaults"
+    ),
+    "Check Printing › #deposit-slip-lines-spacing": (
+        "Check Printing › Reset deposit slip layout to defaults"
+    ),
     "AI Insights › #ai-settings-provider": "AI Insights › Save AI settings",
     "AI Insights › #ai-settings-model-select": "AI Insights › Save AI settings",
     "AI Insights › #ai-settings-key": "AI Insights › Save AI settings",
@@ -232,10 +405,24 @@ SETTINGS_TAKEN_PARTS = {
     "API Tokens — agents & integrations › #token-new-role": (
         "API Tokens — agents & integrations › Create Token"
     ),
+    # the new token's boxes are Create Token's, not Settings fields
+    # (NEW-221); payroll and imports stay locked until the role is
+    # bookkeeper (#755), so only backups is offered as the form opens
+    "API Tokens — agents & integrations › #token-new-backups": (
+        "API Tokens — agents & integrations › Create Token"
+    ),
 }
 
 COMPANIES_TAKEN = {
     "+ New Company": ("POST", "/api/companies", {"name": "Harbor Light Catering"}),
+    # the sample company is a new company file too (#684)
+    "Try a sample company": ("POST", "/api/companies/sample", None),
+    # applying an accountant's changes posts to the books (#346): an administrator's
+    "Apply accountant's changes…": (
+        "POST",
+        "/api/accountants-copy/changes/apply",
+        None,
+    ),
 }
 MIGRATE_TAKEN = {
     "Dry Run": ("POST", "/api/migration/xero/dry-run", None),
@@ -244,13 +431,29 @@ MIGRATE_TAKEN = {
 
 
 KEPT = {**SETTINGS_KEPT}
+# What the page keeps for an administrator though the server answers a
+# bookkeeper: Recent sends is an administrator's section of Settings (#447),
+# but GET /api/email-log answers every role since #781, without the raw SMTP
+# error, so an integration can confirm a send went out.
+SETTINGS_TAKEN_ON_THE_PAGE_ONLY = {
+    "Recent sends › #email-log-failed-only": (
+        "GET",
+        "/api/email-log?status=failed",
+        None,
+    ),
+}
 TAKEN = {**SETTINGS_TAKEN, **COMPANIES_TAKEN, **MIGRATE_TAKEN}
 
 
 def _control(key, names):
     """The control a key is sent by: a field or a picker belongs to its
     button, and every named field of the Settings form to Save Settings."""
-    if key in KEPT or key in TAKEN or key in SETTINGS_TAKEN_FROM_A_SIGN_IN:
+    if (
+        key in KEPT
+        or key in TAKEN
+        or key in SETTINGS_TAKEN_FROM_A_SIGN_IN
+        or key in SETTINGS_TAKEN_ON_THE_PAGE_ONLY
+    ):
         return key
     for parts in (SETTINGS_KEPT_PARTS, SETTINGS_TAKEN_PARTS):
         if key in parts:
@@ -331,11 +534,16 @@ def test_settings_leaves_a_bookkeeper_the_lists_and_templates():
 def test_settings_is_as_it_was_for_an_administrator():
     got = _probe()["settings"]["admin"]
     assert got["fields"]["enabled"] == got["fields"]["names"]
+    # the API token boxes (the new token's, which lock until its role is
+    # bookkeeper, #755, and each token's in the list) save through their own
+    # buttons, never Save Settings: none is a Settings field (NEW-221)
+    assert [n for n in got["fields"]["names"] if n.startswith("token")] == []
     everything = (
         set(SETTINGS_KEPT)
         | set(SETTINGS_KEPT_PARTS)
         | set(SETTINGS_TAKEN)
         | set(SETTINGS_TAKEN_FROM_A_SIGN_IN)
+        | set(SETTINGS_TAKEN_ON_THE_PAGE_ONLY)
         | set(SETTINGS_TAKEN_PARTS)
     )
     assert sorted(everything - _yes(got["offered"])) == []
@@ -355,7 +563,8 @@ def test_a_read_only_sign_in_has_its_own_sentence_on_settings_not_two():
     got = _probe()["settings"]["readonly"]
     assert got["fields"]["enabled"] == []
     assert (got["readonly_notes"], got["notes"]) == (1, [])
-    assert _yes(got["offered"]) & set(SETTINGS_TAKEN) == set()
+    taken = set(SETTINGS_TAKEN) | set(SETTINGS_TAKEN_ON_THE_PAGE_ONLY)
+    assert _yes(got["offered"]) & taken == set()
 
 
 def test_companies_leaves_a_new_company_to_an_administrator():
@@ -388,6 +597,23 @@ def _keeper_token(client):
     keeper = TestClient(app)
     keeper.headers["Authorization"] = f"Bearer {r.json()['token']}"
     return keeper
+
+
+def _keeper_session(client):
+    # a person's own preferences are a signed-in person's, never a token's
+    # (a token's row would be user_id NULL): those controls go through a
+    # bookkeeper who signs in
+    r = client.post(
+        "/api/users",
+        json={"username": "keeper-person", "password": KEEPER_PW, "role": "bookkeeper"},
+    )
+    assert r.status_code in (200, 201), r.text
+    person = TestClient(app)
+    r = person.post(
+        "/api/auth/login", json={"username": "keeper-person", "password": KEEPER_PW}
+    )
+    assert r.status_code == 200, r.text
+    return person
 
 
 def _send(c, method, path, body, made):
@@ -430,6 +656,11 @@ def made(client, db_session, seed_accounts, seed_customer):
     return {
         "invoice": invoice.id,
         "template": ok(client.get("/api/email-templates"))[0]["id"],
+        "message": ok(
+            client.post(
+                "/api/invoice-messages", json={"name": "Zelle", "body": "Pay by Zelle."}
+            )
+        )["id"],
         "klass": ok(client.post("/api/classes", json={"name": "Retail"}))["id"],
         "cost_type": ok(
             client.post("/api/cost-types", json={"code": "bonding", "name": "Bond"})
@@ -442,12 +673,25 @@ def made(client, db_session, seed_accounts, seed_customer):
                 "/api/equipment", json={"name": "Skid steer", "hourly_rate": 85}
             )
         )["id"],
+        "bank_account": next(
+            a["id"]
+            for a in ok(client.get("/api/accounts"))
+            if a.get("bank_kind") or a["name"] == "Checking"
+        ),
     }
 
 
-def test_every_control_a_bookkeeper_is_offered_the_server_answers(client, made):
+def test_every_control_a_bookkeeper_is_offered_the_server_answers(
+    client, made, monkeypatch
+):
     """Each control the pages leave a bookkeeper, sent as it sends it with a
     bookkeeper's API token: none is refused, and each gets its answer."""
+    # the test slip (#798) answers with a PDF: the engine is stubbed so the
+    # sweep runs where WeasyPrint's native stack is absent (Windows CI) and
+    # stays about who is answered, not about rendering
+    from app.services import pdf_service
+
+    monkeypatch.setattr(pdf_service, "render_pdf", lambda html, **kw: html.encode())
     offered = set().union(*_pages(_probe(), "bookkeeper").values())
     unknown = sorted(
         offered - set(KEPT) - set(TAKEN) - set(SETTINGS_TAKEN_FROM_A_SIGN_IN)
@@ -456,6 +700,7 @@ def test_every_control_a_bookkeeper_is_offered_the_server_answers(client, made):
     keeper = _keeper_token(client)
     for path in SETTINGS_READS:
         assert keeper.get(path).status_code == 200, path
+    person = _keeper_session(client)
     refused = []
     for control in sorted(offered):
         if control in SETTINGS_TAKEN_FROM_A_SIGN_IN:  # no API token may ask
@@ -463,7 +708,8 @@ def test_every_control_a_bookkeeper_is_offered_the_server_answers(client, made):
             continue
         calls = KEPT[control] if control in KEPT else [TAKEN[control]]
         for method, path, body, *answer in calls:
-            r = _send(keeper, method, path, body, made)
+            who = person if path.startswith("/api/preferences/") else keeper
+            r = _send(who, method, path, body, made)
             if r.status_code == 403:
                 refused.append(control)
             else:
@@ -478,7 +724,9 @@ def test_every_control_taken_from_a_bookkeeper_the_server_refuses(client, made):
     admin, keeper_pages = _pages(probe, "admin"), _pages(probe, "bookkeeper")
     taken = {page: admin[page] - keeper_pages[page] for page in admin}
     assert taken == {
-        "settings": set(SETTINGS_TAKEN) | set(SETTINGS_TAKEN_FROM_A_SIGN_IN),
+        "settings": set(SETTINGS_TAKEN)
+        | set(SETTINGS_TAKEN_FROM_A_SIGN_IN)
+        | set(SETTINGS_TAKEN_ON_THE_PAGE_ONLY),
         "companies": set(COMPANIES_TAKEN),
         "migrate": set(MIGRATE_TAKEN),
     }
@@ -486,6 +734,10 @@ def test_every_control_taken_from_a_bookkeeper_the_server_refuses(client, made):
     for control, (method, path, body) in TAKEN.items():
         r = _send(keeper, method, path, body, made)
         assert r.status_code == 403, (control, method, path, r.status_code, r.text)
+    # the page keeps these for an administrator; the server answers (#781)
+    for control, (method, path, body) in SETTINGS_TAKEN_ON_THE_PAGE_ONLY.items():
+        r = _send(keeper, method, path, body, made)
+        assert r.status_code == 200, (control, method, path, r.status_code, r.text)
     # users and tokens, from a bookkeeper's own sign-in: no API token may
     # manage either, whatever its role
     r = client.post(

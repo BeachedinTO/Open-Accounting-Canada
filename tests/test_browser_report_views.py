@@ -47,6 +47,7 @@ from tests.test_theme_contrast import (  # noqa: E402,F401  (the fixtures)
     _served_by,
     _visit,
     browser_fixture,
+    new_page,
     company_fixture,
     settle,
 )
@@ -69,7 +70,7 @@ def _open_at(browser, client, page_hash):
     """A fresh document at the address: what a bookmark, a pasted link or a
     reload does."""
     handled = []
-    page = browser.new_page(viewport={"width": 1500, "height": 980})
+    page = new_page(browser, viewport={"width": 1500, "height": 980})
     page.route("**/*", _served_by(client, handled, SERVED))
     page.goto(f"{ORIGIN}/{page_hash}")
     page.wait_for_function("window.App && document.readyState === 'complete'")
@@ -319,6 +320,8 @@ def test_browser_back_from_an_open_report_closes_it(browser, company, books):
         page.wait_for_function(f"!({MODAL_SHOWN})()")
         # the Report Center, usable: a card opens its report
         assert page.locator("#page-content .card-grid .card").count() > 5
+        # P&L by Class is under the folded All reports (#794, #936)
+        page.click('#all-reports-toggle[aria-expanded="false"]')
         page.get_by_text("P&L by Class", exact=True).click(timeout=5000)
         page.wait_for_selector("#report-content table")
         assert page.evaluate(TITLE) == "P&L by Class"
@@ -385,6 +388,8 @@ def test_a_three_deep_chain_goes_back_twice_through_history_and_keeps_the_preset
     # losing the preset, and Back from there landed on the class P&L.
     page, handled = _open_at(browser, company, "#/reports")
     try:
+        # under the folded All reports (#794, #936)
+        page.click('#all-reports-toggle[aria-expanded="false"]')
         page.get_by_text("P&L by Class", exact=True).click()
         page.wait_for_selector("#report-content thead a")
         by_class = _hash(page)
@@ -409,6 +414,7 @@ def test_a_three_deep_chain_goes_back_twice_through_history_and_keeps_the_preset
         # (the drill-down can be saved since #241)
         assert _buttons(page) == [
             "Back to Profit & Loss — Uncategorized",
+            "Refresh",  # #482
             "Add to Saved Reports…",
             "Close",
         ]
@@ -461,6 +467,7 @@ def test_the_drill_down_rebuilt_from_its_address_names_the_class_it_returns_to(
         # (the drill-down can be saved since #241)
         assert _buttons(page) == [
             "Back to Profit & Loss — Uncategorized",
+            "Refresh",  # #482
             "Add to Saved Reports…",
             "Close",
         ]
@@ -497,7 +504,7 @@ def test_object_prototype_names_are_not_registered_views(browser, company, books
             f"&start_date={SEPT[0]}&end_date={SEPT[1]}&from=constructor",
         )
         page.wait_for_selector("#drilldown-body table")
-        assert _buttons(page) == ["Add to Saved Reports…", "Close"]
+        assert _buttons(page) == ["Refresh", "Add to Saved Reports…", "Close"]
         assert page.locator("#modal-body button", has_text="Back to").count() == 0
         assert "from=" not in _hash(page)
 
@@ -903,6 +910,24 @@ def test_the_classes_list_and_a_class_page_refuse_from_after_to_typed(
         page.close()
 
 
+def _mark_register_bar(page):
+    page.evaluate(
+        "() => { document.getElementById('reg-start').closest('.toolbar')"
+        ".dataset.beforeChange = '1'; }"
+    )
+
+
+def _register_redrawn(page):
+    """The register drawn again after a change of its dates: its date bar
+    is a new one, without the mark. A date typed before the redraw went
+    into the old bar, which the redraw then replaced (#1095: seen on CI,
+    where settle()'s quiet moment came before the redraw)."""
+    page.wait_for_function(
+        "() => { const s = document.getElementById('reg-start');"
+        " return !!s && !s.closest('.toolbar').dataset.beforeChange; }"
+    )
+
+
 def test_a_register_refuses_from_after_to_typed_before_touching_its_address(
     browser, company, books
 ):
@@ -940,14 +965,18 @@ def test_a_register_refuses_from_after_to_typed_before_touching_its_address(
         assert page.locator("#page-content tbody tr").count() == rows
 
         # only a To in use: From typed past it is refused, and "to" is kept
-        page.get_by_role("button", name="Clear").click()
+        _mark_register_bar(page)
+        page.get_by_role("button", name="Clear", exact=True).click()
         page.wait_for_function(
             "() => document.getElementById('reg-start').value === ''"
         )
+        _register_redrawn(page)
         settle(page, handled)
+        _mark_register_bar(page)
         page.fill("#reg-end", "2026-08-31")
         page.dispatch_event("#reg-end", "change")
         page.wait_for_function("() => location.hash.includes('end_date=2026-08-31')")
+        _register_redrawn(page)
         settle(page, handled)
         page.fill("#reg-start", "2026-09-01")
         page.dispatch_event("#reg-start", "change")
@@ -1251,5 +1280,346 @@ def test_the_apps_own_moves_keep_the_address_and_bring_the_page_back(
         assert _hash(page) == "#/reports"
         assert page.evaluate("() => !!(history.state && history.state.from)")
         assert not page.evaluate("() => document.getElementById('back-btn').disabled")
+    finally:
+        page.close()
+
+
+def test_a_non_january_fiscal_year_offers_the_fiscal_presets(browser, company, books):
+    """With a July fiscal year set, the period picker gains the four fiscal
+    presets after the calendar ones (#444)."""
+    company.put("/api/settings", json={"fiscal_year_start_month": "7"})
+    page, handled = _open_at(browser, company, PL_URL)
+    try:
+        page.wait_for_selector("#report-content table")
+        values = page.evaluate(
+            "() => Array.from(document.querySelectorAll('#report-period-select option'))"
+            ".map(o => o.value)"
+        )
+        for key in (
+            "this_fiscal_year",
+            "this_fiscal_year_to_date",
+            "last_fiscal_year",
+            "last_fiscal_year_to_date",
+        ):
+            assert key in values, key
+        # the fiscal presets fall after the calendar ones and before custom
+        assert values.index("last_year_to_date") < values.index("this_fiscal_year")
+        assert values.index("last_fiscal_year_to_date") < values.index("custom")
+    finally:
+        page.close()
+
+
+# ── #444 finish: the report screens open on the fiscal year ────────────────
+
+
+def _july_fy_start(today):
+    """The first day of a July fiscal year running on `today`."""
+    return dt.date(today.year if today.month >= 7 else today.year - 1, 7, 1)
+
+
+AS_OF = "() => document.getElementById('report-custom-end').value"
+
+
+@pytest.mark.parametrize(
+    "view,title",
+    [
+        ("profit-loss", "Profit & Loss"),
+        ("balance-sheet", "Balance Sheet"),
+        ("trial-balance", "Trial Balance"),
+        ("general-ledger", "General Ledger"),
+        ("income-by-customer", "Income by Customer"),
+        ("cash-flow", "Cash Flow Statement"),
+    ],
+)
+def test_a_july_company_opens_every_report_on_the_fiscal_year_to_date(
+    browser, company, books, view, title
+):
+    """A report opened with no dates (a Report Center card, a bare
+    address) opens on This Fiscal Year to Date, and the address says so;
+    a ranged one runs from July 1 (#444 review)."""
+    company.put("/api/settings", json={"fiscal_year_start_month": "7"})
+    today = dt.date.today()
+    page, handled = _open_at(browser, company, f"#/reports/{view}")
+    try:
+        page.wait_for_function(f"() => ({TITLE})().startsWith({title!r})")
+        page.wait_for_function(
+            "() => /period=this_fiscal_year_to_date/.test(location.hash)"
+        )
+        state = page.evaluate(PERIOD)
+        assert state["period"] == "this_fiscal_year_to_date"
+        q = _query(_hash(page))
+        if "start_date" in q:
+            assert q["start_date"] == _july_fy_start(today).isoformat()
+            assert q["end_date"] == today.isoformat()
+        else:  # an as-of report: the fiscal year to date ends today
+            assert q["as_of_date"] == today.isoformat()
+        # Custom starts from the fiscal year, not January 1
+        assert state["start"] == _july_fy_start(today).isoformat()
+    finally:
+        page.close()
+
+
+def test_a_july_company_steps_by_fiscal_year(browser, company, books):
+    """Previous on This Fiscal Year is Last Fiscal Year (July 1 to June 30),
+    once more a Custom fiscal year before it, and Next comes back; the
+    address follows each step (#444)."""
+    company.put("/api/settings", json={"fiscal_year_start_month": "7"})
+    fy = _july_fy_start(dt.date.today())
+    page, handled = _open_at(browser, company, "#/reports/profit-loss")
+    try:
+        page.wait_for_selector("#report-content table")
+        page.select_option("#report-period-select", "this_fiscal_year")
+        page.wait_for_function("() => /period=this_fiscal_year&/.test(location.hash)")
+        assert page.evaluate(PERIOD)["start"] == fy.isoformat()
+        prev = page.get_by_role("button", name="Previous period")
+        nxt = page.get_by_role("button", name="Next period")
+        prev.click()
+        page.wait_for_function("() => /period=last_fiscal_year&/.test(location.hash)")
+        q = _query(_hash(page))
+        assert q["start_date"] == fy.replace(year=fy.year - 1).isoformat()
+        assert q["end_date"] == dt.date(fy.year, 6, 30).isoformat()
+        prev.click()
+        page.wait_for_function(
+            "() => /period=custom|start_date=[^&]*&end_date/.test(location.hash) && !/period=last_fiscal_year/.test(location.hash)"
+        )
+        assert page.evaluate(PERIOD) == {
+            "period": "custom",
+            "start": fy.replace(year=fy.year - 2).isoformat(),
+            "end": dt.date(fy.year - 1, 6, 30).isoformat(),
+        }
+        page.wait_for_selector("#report-content table")
+        nxt.click()
+        page.wait_for_function("() => /period=last_fiscal_year&/.test(location.hash)")
+        nxt.click()
+        page.wait_for_function("() => /period=this_fiscal_year&/.test(location.hash)")
+    finally:
+        page.close()
+
+
+def test_the_balance_sheet_steps_its_as_of_date_by_fiscal_year(browser, company, books):
+    """An as-of report steps its one date: This Fiscal Year ends June 30
+    next year; Previous is June 30 of this one (#444)."""
+    company.put("/api/settings", json={"fiscal_year_start_month": "7"})
+    fy = _july_fy_start(dt.date.today())
+    page, handled = _open_at(browser, company, "#/reports/balance-sheet")
+    try:
+        page.wait_for_selector("#report-content table")
+        page.select_option("#report-period-select", "this_fiscal_year")
+        page.wait_for_function(
+            f"() => /as_of_date={fy.year + 1}-06-30/.test(location.hash)"
+        )
+        page.get_by_role("button", name="Previous period").click()
+        page.wait_for_function(
+            f"() => /as_of_date={fy.year}-06-30/.test(location.hash)"
+        )
+        assert page.evaluate(PERIOD)["period"] == "custom"
+        assert page.evaluate(AS_OF) == f"{fy.year}-06-30"
+    finally:
+        page.close()
+
+
+def test_a_balance_sheet_line_drills_from_its_fiscal_year_start(
+    browser, company, books
+):
+    """A Balance Sheet line gives only its as-of date; the drill-down starts
+    on the first day of that date's fiscal year: March 31 in a July year is
+    July 1 the year before (#444)."""
+    company.put("/api/settings", json={"fiscal_year_start_month": "7"})
+    accounts = company.get("/api/accounts").json()
+    bank = next(a for a in accounts if a["account_number"] == "1000")
+    page, handled = _open_at(
+        browser,
+        company,
+        f"#/reports/account-transactions?account_id={bank['id']}&end_date=2026-03-31",
+    )
+    try:
+        page.wait_for_function("() => /start_date=2025-07-01/.test(location.hash)")
+        assert page.evaluate(PERIOD) == {
+            "period": "custom",
+            "start": "2025-07-01",
+            "end": "2026-03-31",
+        }
+    finally:
+        page.close()
+
+
+def test_a_january_company_still_opens_on_this_year_to_date_and_steps_by_month(
+    browser, company, books
+):
+    """A January start is the calendar year: the report opens on This Year
+    to Date, and Previous on This Month is Last Month."""
+    today = dt.date.today()
+    page, handled = _open_at(browser, company, "#/reports/profit-loss")
+    try:
+        page.wait_for_selector("#report-content table")
+        assert page.evaluate(PERIOD)["period"] == "this_year_to_date"
+        assert _query(_hash(page))["start_date"] == f"{today.year}-01-01"
+        page.select_option("#report-period-select", "this_month")
+        page.wait_for_function("() => /period=this_month/.test(location.hash)")
+        page.get_by_role("button", name="Previous period").click()
+        page.wait_for_function("() => /period=last_month/.test(location.hash)")
+    finally:
+        page.close()
+
+
+# ── #435 finish: Sales by Item ───────────────────────────────────────────
+
+
+def test_sales_by_item_opens_on_the_fiscal_year_and_names_an_item_as_it_is(
+    browser, company, books
+):
+    """A July company's Sales by Item opens on This Fiscal Year to Date, and
+    an item's lines open under its own name: "Nuts & Bolts", not
+    "Nuts &amp; Bolts" (openModal sets the title as text)."""
+    company.put("/api/settings", json={"fiscal_year_start_month": "7"})
+    today = dt.date.today()
+    item = company.post(
+        "/api/items",
+        json={"name": "Nuts & Bolts", "item_type": "product", "rate": "3"},
+    )
+    assert item.status_code == 201, item.text
+    customer = company.get("/api/customers").json()[0]
+    r = company.post(
+        "/api/invoices",
+        json={
+            "customer_id": customer["id"],
+            "date": today.isoformat(),
+            "tax_rate": "0",
+            "lines": [
+                {
+                    "item_id": item.json()["id"],
+                    "description": "Hardware",
+                    "quantity": "4",
+                    "rate": "3",
+                }
+            ],
+        },
+    )
+    assert r.status_code == 201, r.text
+    page, handled = _open_at(browser, company, "#/reports/sales-by-item")
+    try:
+        page.wait_for_function(f"() => ({TITLE})() === 'Sales by Item'")
+        page.wait_for_selector("#report-content table")
+        state = page.evaluate(PERIOD)
+        assert state["period"] == "this_fiscal_year_to_date"
+        assert _query(_hash(page))["start_date"] == _july_fy_start(today).isoformat()
+        page.click("#report-content a:text-is('Nuts & Bolts')")
+        page.wait_for_function(f"() => ({TITLE})() === 'Nuts & Bolts'")
+        assert page.locator("#modal-overlay td:has-text('Hardware')").count() == 1
+    finally:
+        page.close()
+
+
+# ── #395: a pinned card is first, and stays so after a reload ──────────────
+
+PIN = '#page-content .card-pin[data-pin="trial-balance"]'
+STARRED = """() => [...document.querySelectorAll('#starred-reports a.card-link')].map(a => a.dataset.rowKey)"""
+ALL_OPEN = "() => !document.getElementById('all-reports').hidden"
+
+
+def test_a_starred_card_joins_the_starred_reports_and_a_reload_keeps_it(
+    browser, company, books
+):
+    """#395, #794: the page opens on the starting stars with All reports
+    folded; the star on Trial Balance (under All reports) moves it to the
+    end of the starred ones, focus on its star; the stars are a preference
+    (report_center_pins), so a fresh document keeps it; unstarring puts it
+    back under All reports."""
+    four = [
+        "report:profit-loss",
+        "report:balance-sheet",
+        "report:ar-aging",
+        "report:ap-aging",
+    ]
+    page = _open_at(browser, company, "#/reports")[0]
+    try:
+        assert page.evaluate(STARRED) == four
+        assert not page.evaluate(ALL_OPEN)
+        page.click("#all-reports-toggle")
+        assert page.get_attribute(PIN, "aria-pressed") == "false"
+        page.click(PIN)
+        page.wait_for_function(f"() => ({STARRED})().includes('report:trial-balance')")
+        assert page.evaluate(STARRED) == four + ["report:trial-balance"]
+        assert page.get_attribute(PIN, "aria-pressed") == "true"
+        assert (
+            page.evaluate("() => document.activeElement.dataset.pin") == "trial-balance"
+        )
+    finally:
+        page.close()
+    page = _open_at(browser, company, "#/reports")[0]
+    try:
+        assert page.evaluate(STARRED) == four + ["report:trial-balance"]
+        page.click(PIN)
+        page.wait_for_function(f"() => !({STARRED})().includes('report:trial-balance')")
+        assert (
+            page.locator('#all-reports a[data-row-key="report:trial-balance"]').count()
+            == 1
+        )
+    finally:
+        page.close()
+
+
+def test_close_from_a_viewed_reconciliation_returns_to_the_card_list(
+    browser, company, books
+):
+    """View on the Reconciliation Reports card opens a report in place of the
+    list; Close goes back to the list (#395 review), not past it to the
+    Report Center. The bakery has one completed reconciliation."""
+    page = _open_at(browser, company, "#/reports/reconciliation-reports")[0]
+    try:
+        page.wait_for_function(f"() => ({TITLE})() === 'Reconciliation Reports'")
+        page.click("#modal-overlay button:has-text('View')")
+        page.wait_for_function(
+            f"() => ({TITLE})().startsWith('Reconciliation \\u2014')"
+        )
+        page.click("#modal-overlay .form-actions button:has-text('Close')")
+        page.wait_for_function(f"() => ({TITLE})() === 'Reconciliation Reports'")
+        assert page.evaluate(MODAL_SHOWN)
+    finally:
+        page.close()
+
+
+def test_all_dates_runs_from_the_first_transaction_and_stays_in_the_address(
+    browser, company, books
+):
+    """All dates (#707): the Trial Balance opened on it from its address
+    runs from the books' first transaction to today, keeps period=all_dates
+    on the address, and the Balance Sheet (as of one date) has no such
+    choice."""
+    first = company.get("/api/reports/first-date").json()["first_date"]
+    assert first
+    today = dt.date.today().isoformat()
+    page, handled = _open_at(
+        browser, company, "#/reports/trial-balance?period=all_dates"
+    )
+    try:
+        page.wait_for_selector("#report-content table")
+        assert page.evaluate(PERIOD)["period"] == "all_dates"
+        q = _query(_hash(page))
+        assert q["period"] == "all_dates"
+        assert (q["start_date"], q["end_date"]) == (first, today)
+        # Prev / Next have nothing to step to on All dates: disabled (#813)
+        steps = "() => ['#report-period-prev', '#report-period-next'].map(s => document.querySelector(s).disabled)"
+        assert page.evaluate(steps) == [True, True]
+        # the period is picked from the list like any other
+        page.select_option("#report-period-select", "this_year_to_date")
+        settle(page, handled)
+        page.wait_for_function("() => /period=this_year_to_date/.test(location.hash)")
+        assert page.evaluate(steps) == [False, False]
+        page.select_option("#report-period-select", "all_dates")
+        settle(page, handled)
+        page.wait_for_function("() => /period=all_dates/.test(location.hash)")
+        assert _query(_hash(page))["start_date"] == first
+        assert page.evaluate(steps) == [True, True]
+    finally:
+        page.close()
+    page = _open_at(browser, company, "#/reports/balance-sheet")[0]
+    try:
+        page.wait_for_selector("#report-content table")
+        values = page.evaluate(
+            "() => Array.from(document.querySelectorAll('#report-period-select option'))"
+            ".map(o => o.value)"
+        )
+        assert "all_dates" not in values
     finally:
         page.close()

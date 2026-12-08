@@ -173,6 +173,9 @@ SWEEP = r"""(root) => {
   };
   const HANDLERS = ['onclick', 'onchange', 'oninput', 'onblur'];
   const why = (el) => {
+    // a person's own preference (Settings → My Preferences) changes nothing
+    // in the books, and the server takes it from every sign-in
+    if (el.closest('[data-own-preference]')) return null;
     if (el.matches('input[type="file"]')) return 'chooses a file to upload';
     if (el.closest('[data-write]')) return 'marked data-write';
     // "+ New Invoice", "+ Add Garnishment": the app's own mark of a create
@@ -234,6 +237,11 @@ SWEEP = r"""(root) => {
     'button, a[href], input, select, textarea, summary, [onclick], [onchange], [oninput], [onblur]');
   for (const el of controls) {
     if (el.matches('form, label')) continue;
+    // A field's tortoise (hint(), [data-hint], #977) opens its help note:
+    // it sends nothing and reads nothing of the books, and it goes with the
+    // section it explains, so where a sign-in may not see a section it may
+    // not see its help either. Neither a write offered nor a read lost.
+    if (el.matches('[data-hint]')) continue;
     if (!el.getClientRects().length || getComputedStyle(el).visibility === 'hidden') continue;
     if (el.disabled || el.closest('fieldset:disabled')) continue;
     if (el.matches('input, textarea') && el.readOnly) continue;
@@ -265,7 +273,7 @@ FOUND_ON_PAGES = {
         "Create Backup",
         "Seed Default Templates",
         "Create default offset accounts",
-        "Load standard list",
+        "Load standard divisions and common sections",
         "Send Test Email",
         "Add Class",
         "Add Cost Type",
@@ -278,7 +286,10 @@ FOUND_ON_PAGES = {
         "Test",
     },
     "#/batch-payments": {"Select All", "Apply Batch Payment"},
+    # the other deposits' rows on the slip (#792)
+    "#/deposits": {"Add line", "Make Deposit"},
     "#/quick-entry": {"Save & Next (Ctrl+Enter)"},
+    "#/bill-entry": {"Save & Next (Ctrl+Enter)"},
     "#/csv": {"Import"},
     "#/banking": {"Connect"},
 }
@@ -286,6 +297,14 @@ FOUND_IN_DIALOGS = {
     "InvoicesPage.view({sent})": {"file"},
     "BillsPage.view({bill})": {"file"},
     "ExpensesPage.showDetail({expense})": {"file"},
+    # a card charge's Files (#796)
+    "CCChargesPage.showFiles({cc_charge})": {"file"},
+    # a saved sales receipt's, estimate's, purchase order's and vendor
+    # credit's Attachments (#881)
+    "SalesReceiptsPage.view({receipt})": {"file"},
+    "EstimatesPage.view({estimate})": {"file"},
+    "PurchaseOrdersPage.view({po})": {"file"},
+    "VendorCreditsPage.view({vendor_credit})": {"file"},
     "ReportsPage.arAging()": {
         "Apply Late Fees",
         "Email All Overdue",
@@ -309,6 +328,7 @@ DIALOGS = [
     ("#/purchase-orders", "PurchaseOrdersPage.view({po})"),
     ("#/vendor-credits", "VendorCreditsPage.view({vendor_credit})"),
     ("#/expenses", "ExpensesPage.showDetail({expense})"),
+    ("#/cc-charges", "CCChargesPage.showFiles({cc_charge})"),
     ("#/journal", "JournalPage.view({journal})"),
     ("#/job-costs", "JobCostsPage.view({job_cost})"),
     ("#/customers", "CustomersPage.showDetails({customer})"),
@@ -325,6 +345,8 @@ DIALOGS = [
     # a record's form, where it is the only view: shown locked, including
     # what it fills in after it opens (the lines, the pickers)
     ("#/customers", "CustomersPage.showForm({customer})"),
+    # an estimate's form, without its cost side for a read-only sign-in (#824)
+    ("#/estimates", "EstimatesPage.showForm({estimate})"),
     ("#/items", "ItemsPage.showForm({loaf})"),
     ("#/jobs", "JobsPage.showForm({job})"),
     ("#/recurring", "RecurringPage.showForm({recurring})"),
@@ -381,6 +403,14 @@ def _signed_in(browser, client, role):
     return page, handled
 
 
+def _settings_groups(page):
+    """The groups Settings lists for this sign-in, in order (#720)."""
+    return page.evaluate(
+        "() => [...document.querySelectorAll('#settings-groups [role=\"tab\"]')]"
+        ".filter(t => !t.hidden).map(t => t.dataset.groupTab)"
+    )
+
+
 def _sweep_pages(browser, client, role, books):
     page, handled = _signed_in(browser, client, role)
     swept, headings, texts, admin_notes = {}, {}, {}, {}
@@ -406,17 +436,39 @@ def _sweep_pages(browser, client, role, books):
                 # which can outlast the quiet settle waits for
                 page.wait_for_function("() => AnalyticsPage.state.aiActions !== null")
                 settle(page, handled)
-            swept[route] = page.evaluate(SWEEP, "#page-content")
             headings[route] = page.evaluate(
                 "() => (document.querySelector('#page-content h2, #page-content h3')"
                 " || {}).textContent || ''"
             ).strip()
             texts[route] = page.inner_text("#page-content")
-            # the sentences that say a control is the administrator's
-            admin_notes[route] = page.evaluate(
-                "() => [...document.querySelectorAll('#page-content [data-admin-note]')]"
-                ".filter(n => n.getClientRects().length).map(n => n.textContent.trim())"
+            swept[route], admin_notes[route] = [], []
+            labels = page.evaluate(
+                "() => typeof SettingsPage === 'undefined' ? []"
+                " : SettingsPage.GROUPS.map(g => g.label)"
             )
+            # Settings shows one group of its sections at a time (#720):
+            # the page is each group in turn
+            for group in _settings_groups(page) if route == "#/settings" else [None]:
+                if group:
+                    page.evaluate("(g) => SettingsPage.openGroup(g)", group)
+                seen = {c["key"] for c in swept[route]}
+                swept[route] += [
+                    c
+                    for c in page.evaluate(SWEEP, "#page-content")
+                    if c["key"] not in seen
+                    # the list's own tabs: which groups a sign-in is shown
+                    # is tests/test_browser_settings_groups.py's
+                    and not (c["key"].startswith('button "') and c["text"] in labels)
+                ]
+                # the sentences that say a control is the administrator's
+                admin_notes[route] += [
+                    n
+                    for n in page.evaluate(
+                        "() => [...document.querySelectorAll('#page-content [data-admin-note]')]"
+                        ".filter(n => n.getClientRects().length).map(n => n.textContent.trim())"
+                    )
+                    if n not in admin_notes[route]
+                ]
         # a job's other tabs re-render in place
         for tab in JOB_TABS:
             page.evaluate("async (t) => { await JobsPage.setTab(t); }", tab)
@@ -434,7 +486,12 @@ def _sweep_pages(browser, client, role, books):
                 " return document.querySelectorAll('#page-content .readonly-note').length; }",
                 route,
             )
-            for route in ("#/settings", "#/quick-entry", "#/batch-payments")
+            for route in (
+                "#/settings",
+                "#/quick-entry",
+                "#/bill-entry",
+                "#/batch-payments",
+            )
         }
     finally:
         page.close()
@@ -449,7 +506,9 @@ def _sweep_pages(browser, client, role, books):
     }
 
 
-def _sweep_dialogs(browser, client, role, books):
+def _sweep_dialogs(browser, client, role, books, columns=None):
+    """Every dialog's controls; with `columns`, each dialog's column headings
+    as well (the estimate form's Cost column is the administrator's, #824)."""
     page, handled = _signed_in(browser, client, role)
     swept, unopened = {}, []
     try:
@@ -464,6 +523,11 @@ def _sweep_dialogs(browser, client, role, books):
                 continue
             settle(page, handled)
             swept[opener] = page.evaluate(SWEEP, "#modal")
+            if columns is not None:
+                columns[opener] = page.evaluate(
+                    "() => [...document.querySelectorAll('#modal th')]"
+                    ".map(th => th.textContent.trim())"
+                )
         page.evaluate("() => closeModal()")
     finally:
         page.close()
@@ -489,6 +553,11 @@ def _reads(controls):
 # Reads that are the administrator's alone: a backup is the whole company,
 # password hashes and payroll records included (the server refuses the rest).
 ADMIN_ONLY_READS = ("/api/backups/download/",)
+# The rows of the sign-in's own Fast Rack (#912, Settings -> My
+# Preferences): each sign-in's list holds what it may use, so a read-only
+# one has fewer rows to move or remove than the administrator's. Its own
+# Add, Reset and Save are still compared.
+OWN_RACK_ROWS = ("FastRack.move(", "FastRack.remove(")
 
 
 def _lost_reads(admin, reader):
@@ -499,7 +568,7 @@ def _lost_reads(admin, reader):
         lost = sorted(
             k
             for k in _reads(controls) - shown
-            if not any(ref in str(k) for ref in ADMIN_ONLY_READS)
+            if not any(ref in str(k) for ref in ADMIN_ONLY_READS + OWN_RACK_ROWS)
         )
         if lost:
             out[where] = lost
@@ -569,11 +638,12 @@ def test_no_page_offers_a_read_only_sign_in_a_write(
     assert ro_run["notes"] == {
         "#/settings": 1,
         "#/quick-entry": 1,
+        "#/bill-entry": 1,
         "#/batch-payments": 1,
     }
     assert set(admin_run["notes"].values()) == {0}
     # the sidebar does not offer the pages that only enter things
-    only_enter = {"batch-payments", "opening-balances", "migrate"}
+    only_enter = {"batch-payments", "bill-entry", "opening-balances", "migrate"}
     assert only_enter <= set(admin_run["sidebar"])
     assert only_enter & set(ro_run["sidebar"]) == set()
     assert {"invoices", "reports", "accounts", "settings"} <= set(ro_run["sidebar"])
@@ -583,15 +653,28 @@ def test_no_document_or_dialog_offers_a_read_only_sign_in_a_write(
     browser, company, books, db_session
 ):
     reader = _reader(company, db_session)
-    admin = _sweep_dialogs(browser, company, "admin", books)
-    ro = _sweep_dialogs(browser, reader, "readonly", books)
+    admin_columns, ro_columns = {}, {}
+    admin = _sweep_dialogs(browser, company, "admin", books, admin_columns)
+    ro = _sweep_dialogs(browser, reader, "readonly", books, ro_columns)
 
     assert _unseen(admin, FOUND_IN_DIALOGS) == {}
     assert _offered_writes(ro) == {}
     assert _lost_reads(admin, ro) == {}
+    # Copy Payment Link is the administrator's and a bookkeeper's (#822):
+    # the server refuses the link to a read-only sign-in, read or made
+    for opener in ("InvoicesPage.view({sent})", "InvoicesPage.view({partial})"):
+        assert "Copy Payment Link" in {c["text"] for c in admin[opener]}, opener
+        assert "Copy Payment Link" not in {c["text"] for c in ro[opener]}, opener
     # the statement picker only opens a document: it stays usable
     picker = {c["text"] for c in ro["ReportsPage.customerStatementPicker()"]}
     assert "Generate PDF" in picker
+    # an estimate's cost side is the contractor's own (#824): the read-only
+    # form has no Cost column, the administrator's does, and every other
+    # column is the same
+    form = "EstimatesPage.showForm({estimate})"
+    assert "Cost" in admin_columns[form]
+    assert "Cost" not in ro_columns[form]
+    assert [c for c in admin_columns[form] if c != "Cost"] == ro_columns[form]
 
 
 def test_a_read_only_sign_in_leaves_settings_unasked(
@@ -714,20 +797,31 @@ def test_a_bookkeeper_on_a_first_page_of_settings(browser, company, books, db_se
         assert page.evaluate("() => !!document.getElementById('logo-upload')")
         page.evaluate("() => App.setRole('bookkeeper')")
         settle(page, handled)
+        # Settings shows one group at a time (#720): what each group shows
         got = page.evaluate("""() => {
             const shown = el => !!el && el.getClientRects().length > 0;
             const form = document.getElementById('settings-form');
             const named = [...form.querySelectorAll('[name]')];
             const add = document.getElementById('new-class-name');
-            return {
+            const got = {
                 fields: named.length,
                 open: named.filter(f => !f.disabled).map(f => f.name),
-                save: shown(document.getElementById('settings-save-btn')),
-                picker: shown(document.getElementById('logo-upload')),
-                notes: [...form.querySelectorAll('[data-admin-note]')].filter(shown)
-                    .map(n => n.textContent.trim()),
-                add_class: shown(add) && !add.disabled,
+                save: false, picker: false, notes: [], add_class: false,
             };
+            const groups = [...document.querySelectorAll('#settings-groups [role="tab"]')]
+                .filter(t => !t.hidden).map(t => t.dataset.groupTab);
+            for (const g of groups) {
+                SettingsPage.openGroup(g);
+                got.save = got.save || shown(document.getElementById('settings-save-btn'));
+                got.picker = got.picker || shown(document.getElementById('logo-upload'));
+                for (const n of [...form.querySelectorAll('[data-admin-note]')].filter(shown)) {
+                    const t = n.textContent.trim();
+                    if (!got.notes.includes(t)) got.notes.push(t);
+                }
+                got.add_class = got.add_class || (shown(add) && !add.disabled);
+            }
+            SettingsPage.openGroup('company');
+            return got;
         }""")
         # 49 named fields since the QuickBooks Online section left (2.23.2)
         assert got["fields"] >= 45 and got["open"] == []
@@ -740,13 +834,183 @@ def test_a_bookkeeper_on_a_first_page_of_settings(browser, company, books, db_se
         )
         page.wait_for_function(OPEN)
         settle(page, handled)
+        # a field's tortoise image (/static/img/tortoise-*.png, #977) is a
+        # file, not a request about settings; only the API calls are counted
         sent = handled[before:]
         assert sent and all(
-            p.startswith(("/api/email-templates/", "/api/invoices?")) for p in sent
+            p.startswith(("/api/email-templates/", "/api/invoices?", "/static/"))
+            for p in sent
         ), sent
+        assert any(p.startswith("/api/email-templates/") for p in sent), sent
         assert page.evaluate("() => document.querySelectorAll('.toast').length") == 0
         page.evaluate("() => closeModal()")
         _visit(page, handled, "#/reports")
         assert (page.evaluate("location.hash"), asked) == ("#/reports", [])
     finally:
         page.close()
+
+
+# Forms a read-only sign-in opens locked, each with a field's tortoise
+LOCKED_FORMS_WITH_HINTS = [
+    ("#/items", "ItemsPage.showForm({loaf})"),
+    ("#/jobs", "JobsPage.showForm({job})"),
+    ("#/bank-rules", "BankRulesPage.showForm({bank_rule})"),
+]
+
+
+def test_a_read_only_sign_in_opens_a_fields_note_in_a_locked_form(
+    browser, company, books, db_session
+):
+    """A field's tortoise (hint(), [data-hint], #977) only opens its note,
+    so lockForms leaves it enabled in a form it locks: a read-only sign-in
+    reads the help of a form it cannot change (#1094 review). Clicked, the
+    note opens, sends nothing to the server, and Escape closes the note,
+    not the dialog."""
+    reader = _reader(company, db_session)
+    page, handled = _signed_in(browser, reader, "readonly")
+    opened = []
+    try:
+        # the welcome splash is up over the page, and a real click is wanted
+        page.evaluate(
+            "() => { const s = document.getElementById('splash');"
+            " if (s) s.classList.add('hidden'); }"
+        )
+        for route, opener in LOCKED_FORMS_WITH_HINTS:
+            _visit(page, handled, route.format(**books))
+            page.evaluate("() => closeModal()")
+            page.evaluate(f"async () => {{ await {opener.format(**books)}; }}")
+            page.wait_for_function(OPEN)
+            settle(page, handled)
+            state = page.evaluate("""() => {
+                const form = document.querySelector('#modal-body form');
+                const fields = [...form.querySelectorAll('input, select, textarea')];
+                const hints = [...form.querySelectorAll('button[data-hint]')]
+                    .filter(b => b.getClientRects().length > 0);
+                return {
+                    note: !!form.querySelector('.readonly-note'),
+                    open_fields: fields.filter(f => !f.disabled).length,
+                    hints: hints.length,
+                    disabled_hints: hints.filter(b => b.disabled).length,
+                };
+            }""")
+            assert state["note"] and state["open_fields"] == 0, (opener, state)
+            assert state["disabled_hints"] == 0, (opener, state)
+            if not state["hints"]:
+                continue
+            # the first one drawn
+            button = page.locator("#modal-body form button[data-hint]:visible").first
+            before = len(handled)
+            button.click()
+            assert button.get_attribute("aria-expanded") == "true", opener
+            note = page.locator(f"#{button.get_attribute('aria-controls')}")
+            assert note.is_visible() and note.inner_text().strip(), opener
+            settle(page, handled)
+            asked = [p for p in handled[before:] if not p.startswith("/static/")]
+            assert asked == [], (opener, asked)
+            page.keyboard.press("Escape")
+            assert button.get_attribute("aria-expanded") == "false", opener
+            assert not note.is_visible() and page.evaluate(OPEN), opener
+            opened.append(opener)
+        page.evaluate("() => closeModal()")
+    finally:
+        page.close()
+    assert opened, "no locked form drew a tortoise"
+
+
+# --- a construction job's pay applications ------------------------------
+
+
+def _construction_job_with_a_draft(client, customer_id):
+    """A construction company's job with a schedule of values and an open
+    draft pay application on it (the bakery's jobs have no Pay apps tab)."""
+    assert _ok(client.put("/api/settings", json={"company_type": "construction"}))
+    _ok(client.post("/api/construction/setup"))
+    job = _ok(
+        client.post("/api/jobs", json={"customer_id": customer_id, "name": "Tower"})
+    )
+    _ok(
+        client.put(
+            f"/api/jobs/{job['id']}/contract",
+            json={
+                "contract_type": "lump_sum",
+                "contract_amount": 100000,
+                "retainage_pct": 10,
+                "contract_date": "2026-01-02",
+            },
+        )
+    )
+    _ok(
+        client.put(
+            f"/api/jobs/{job['id']}/sov",
+            json={"lines": [{"description": "Base", "scheduled_value": 100000}]},
+        )
+    )
+    draft = _ok(
+        client.post(
+            "/api/pay-applications", json={"job_id": job["id"], "date": "2026-04-30"}
+        )
+    )
+    assert draft["status"] == "draft" and draft["lines"]
+    return job["id"], draft["id"]
+
+
+def _signed_in_as(client, username, role):
+    """A user of the role, made by the admin, signed in on a client of its
+    own."""
+    _ok(
+        client.post(
+            "/api/users",
+            json={"username": username, "password": USER_PW, "role": role},
+        )
+    )
+    signed_in = TestClient(app)
+    r = signed_in.post(
+        "/api/auth/login", json={"username": username, "password": USER_PW}
+    )
+    assert r.status_code == 200, r.text
+    return signed_in
+
+
+def _pay_app_buttons(browser, client, role, job_id, draft_id):
+    """The buttons shown on the job's Pay apps tab, and, for a sign-in that
+    may open it (Edit is hidden from the others: opening a draft refreshes
+    its lines), in the draft's form."""
+    page, handled = _signed_in(browser, client, role)
+    try:
+        _visit(page, handled, f"#/jobs/{job_id}")
+        page.evaluate("async () => { await JobsPage.setTab('payapps'); }")
+        settle(page, handled)
+        # the pay applications' own buttons: their handlers are JobsPage.pa*
+        shown = """() => [...document.querySelectorAll('#page-content button')]
+            .filter(b => b.getClientRects().length && !b.disabled)
+            .filter(b => /JobsPage\\.pa|pay-applications/.test(b.getAttribute('onclick') || '')
+                || b.getAttribute('type') === 'submit')
+            .map(b => b.textContent.trim())"""
+        tab = page.evaluate(shown)
+        form = []
+        if "Edit" in tab:
+            page.evaluate("async (id) => { await JobsPage.paEdit(id); }", draft_id)
+            settle(page, handled)
+            form = page.evaluate(shown)
+    finally:
+        page.close()
+    return tab, form
+
+
+def test_a_pay_application_offers_delete_only_to_a_sign_in_that_can_delete_it(
+    browser, client, seed_accounts, seed_customer
+):
+    """An open pay application's Delete is offered to the administrator, on
+    its row and in its form; a read-only or accountant sign-in, which the
+    server refuses, is not offered it."""
+    job_id, draft_id = _construction_job_with_a_draft(client, seed_customer.id)
+    tab, form = _pay_app_buttons(browser, client, "admin", job_id, draft_id)
+    assert "Delete" in tab and "Delete" in form
+    for role in ("readonly", "accountant"):
+        signed_in = _signed_in_as(client, f"pa-{role}", role)
+        tab, form = _pay_app_buttons(browser, signed_in, role, job_id, draft_id)
+        assert "Edit" not in tab and "PDF" in tab, (role, tab)
+        assert "Delete" not in tab, (role, tab)
+        # and the server refuses it
+        r = signed_in.delete(f"/api/pay-applications/{draft_id}")
+        assert r.status_code == 403, (role, r.text)

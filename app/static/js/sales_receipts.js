@@ -5,6 +5,13 @@
  * regular invoices keep their own page.
  */
 const SalesReceiptsPage = {
+    // One receipt named on the screen (its window, its Void button, its
+    // saved toast): a nonprofit's by its printed face, a Donation Receipt,
+    // as the same receipt reads at its own address; any other company's
+    // as before.
+    docName() { return Terms.isNonprofit() ? 'Donation Receipt' : T('Sales Receipt'); }, // literal face
+    voidLabel() { return Terms.isNonprofit() ? 'Void Donation Receipt' : 'Void Receipt'; }, // literal face
+
     showAll() { SalesReceiptsPage._showAll = true; App.navigate(location.hash); },
 
     async render() {
@@ -44,8 +51,19 @@ const SalesReceiptsPage = {
         ).join('');
 
         const payment = await SalesReceiptsPage._findPayment(sr);
+        // Nonprofit: the acknowledgment route says whether this receipt is a
+        // gift (money received on it by payments that are not void) and for
+        // how much. The receipt's amount paid is not that: a credit applied
+        // to the receipt raises it with no money received.
+        let ack = null;
+        if (Terms.isNonprofit() && sr.status !== 'void') {
+            try { ack = await API.get(`/donors/gifts/invoice/${sr.id}/acknowledgment/preview`); } catch (e) { ack = null; }
+        }
+        const received = Terms.isNonprofit()
+            ? (ack && ack.eligible ? Number(ack.document_paid || 0) : 0)
+            : Number(sr.amount_paid || 0);
 
-        openModal(`${T('Sales Receipt')} #${sr.invoice_number}`, `
+        openModal(`${SalesReceiptsPage.docName()} #${sr.invoice_number}`, `
             <div style="margin-bottom:12px;">
                 <strong>${T('Customer')}:</strong> ${escapeHtml(sr.customer_name || '')}<br>
                 <strong>Date:</strong> ${formatDate(sr.date)}<br>
@@ -63,17 +81,21 @@ const SalesReceiptsPage = {
                 <div class="total-row"><span class="label">HST</span><span class="value">${money(sr.tax_amount)}</span></div>
                 <div class="total-row grand-total"><span class="label">Total</span><span class="value">${money(sr.total)}</span></div>
                 ${sr.fair_value_amount ? `<div class="total-row"><span class="label">Fair value of goods/services${sr.fair_value_description ? ` (${escapeHtml(sr.fair_value_description)})` : ''}</span><span class="value">${money(sr.fair_value_amount)}</span></div>
-                <div class="total-row"><span class="label">Deductible portion</span><span class="value">${money(sr.total - sr.fair_value_amount)}</span></div>` : ''}
+                <div class="total-row"><span class="label">Deductible portion</span><span class="value">${money(Math.max(received - Number(sr.fair_value_amount), 0))}</span></div>` : ''}
             </div>
             ${sr.notes ? `<p style="margin-top:12px;color:var(--gray-500);">${escapeHtml(sr.notes)}</p>` : ''}
+            ${InvoicesPage.attachmentsPanelHtml('invoice', sr.id)}
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('sales_receipt', sr.id)}
             <div class="form-actions">
                 <button class="btn btn-secondary" onclick="window.open('/api/invoices/${sr.id}/pdf','_blank')">Save PDF</button>
                 <button class="btn btn-secondary" onclick="window.open('/api/invoices/${sr.id}/print-preview','_blank')">Print</button>
-                ${Terms.isNonprofit() && sr.status !== 'void' ? `<button class="btn btn-secondary" onclick="window.open('/api/donors/gifts/invoice/${sr.id}/acknowledgment/pdf','_blank')">Acknowledgment (PDF)</button>
+                ${ack && ack.eligible ? `<button class="btn btn-secondary" onclick="window.open('/api/donors/gifts/invoice/${sr.id}/acknowledgment/pdf','_blank')">Acknowledgment (PDF)</button>
                 <button class="btn btn-secondary" onclick="Donors.emailAcknowledgment('invoice', ${sr.id})">Email Acknowledgment</button>` : ''}
-                ${sr.status !== 'void' ? `<button data-destructive class="btn btn-danger" onclick="SalesReceiptsPage.void(${sr.id})">Void Receipt</button>` : ''}
+                ${sr.status !== 'void' ? `<button data-destructive class="btn btn-danger" onclick="SalesReceiptsPage.void(${sr.id})">${SalesReceiptsPage.voidLabel()}</button>` : ''}
                 <button class="btn btn-secondary" onclick="closeModal()">Close</button>
             </div>`);
+        // the receipt's files are its invoice's (a scan, or attached before saving, #881)
+        InvoicesPage.loadAttachments('invoice', sr.id);
     },
 
     // A sales receipt is an invoice + its payment; the payment is found by
@@ -90,7 +112,9 @@ const SalesReceiptsPage = {
     // Void = void the payment first (restores the invoice balance), then
     // void the invoice — same order the API requires for the two documents.
     async void(id) {
-        if (!confirm('Void this sales receipt? Its payment and invoice will both be voided. This cannot be undone.')) return;
+        // a nonprofit's receipt is a Donation Receipt, as it prints
+        const doc = Terms.isNonprofit() ? 'Donation receipt' : 'Sales receipt';
+        if (!confirm(`Void this ${doc.toLowerCase()}? Its payment and invoice will both be voided. This cannot be undone.`)) return;
         try {
             const sr = await API.get(`/invoices/${id}`);
             const payment = await SalesReceiptsPage._findPayment(sr);
@@ -99,7 +123,7 @@ const SalesReceiptsPage = {
             // payment; any other is voided here.
             const after = payment ? await API.get(`/invoices/${id}`) : sr;
             if (after.status !== 'void') await API.post(`/invoices/${id}/void`);
-            toast('Sales receipt voided');
+            toast(`${doc} voided`);
             App.refresh();
         } catch (err) { toast(err.message, 'error'); }
     },
@@ -110,7 +134,7 @@ const SalesReceiptsPage = {
 
     async showForm() {
         const [customers, items, accounts, settings] = await Promise.all([
-            API.get('/customers?active_only=true'),
+            API.get('/customers?active_only=true&tree=1'),
             API.get('/items?active_only=true'),
             API.get('/accounts'),
             API.get('/settings'),
@@ -125,6 +149,8 @@ const SalesReceiptsPage = {
         const classGroup = await classFormGroupHtml(null);
         // narrowed to the customer's jobs; a blank customer is the walk-in
         const jobGroup = await jobFormGroupHtml(null, 'sr-customer-select');
+        // construction: a line's cost code and type (#1055)
+        if (SalesReceiptsPage.costCells()) await SalesCost.load();
 
         SalesReceiptsPage.lineCount = sr.lines.length;
         SalesReceiptsPage._items = items;
@@ -136,9 +162,22 @@ const SalesReceiptsPage = {
         const walkInId = String(settings.walk_in_customer_id || '');
         const walkInLabel = Terms.isNonprofit() ? 'Anonymous Donor' : 'Walk-in Customer';
         const custOpts = customers.filter(c => String(c.id) !== walkInId)
-            .map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
-        const bankOpts = bankAccts.map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('');
+            .map(c => `<option value="${c.id}">${escapeHtml(customerLabel(c))}</option>`).join('');
+        // A blank Deposit To posts to Undeposited Funds (1200), named as
+        // Receive Payment names it (#709).
+        const undeposited = accounts.some(a => a.is_control && a.account_number === '1200');
+        const blankDeposit = undeposited ? 'Undeposited Funds (deposit later)' : '--';
+        // Settings' default deposit account (#734) is the first bank under
+        // Undeposited Funds, which stays the opening choice; a company with
+        // no Undeposited Funds account posts straight to a bank, so the box
+        // starts on the default there.
+        // "Deposit into these accounts" (#735) narrows the bank accounts.
+        const depositBanks = typeof DepositAccounts !== 'undefined'
+            ? DepositAccounts.defaultFirst(DepositAccounts.banks(bankAccts, null, null)) : bankAccts;
+        const startBank = !undeposited && typeof DepositAccounts !== 'undefined' ? DepositAccounts.startId(depositBanks) : '';
+        const bankOpts = depositBanks.map(a => `<option value="${a.id}"${String(a.id) === startBank ? ' selected' : ''}>${escapeHtml(a.name)}</option>`).join('');
 
+        PendingFiles.reset();  // files attached before the first save (#881)
         openModal(Terms.text('Enter Sales Receipt'), `
             <form id="sales-receipt-form" onsubmit="SalesReceiptsPage.save(event)">
                 ${ScanHelper.scanRowHtml()}
@@ -169,27 +208,31 @@ const SalesReceiptsPage = {
                         <input name="reference"></div>
                     <div class="form-group"><label>Deposit To</label>
                         <select name="deposit_to_account_id">
-                            <option value="">Undeposited Funds (default)</option>${bankOpts}</select></div>
-                    ${classGroup}${jobGroup}
+                            <option value=""${undeposited ? ' data-choice' : ''}>${blankDeposit}</option>${bankOpts}</select></div>
+                    ${classGroup}${jobGroup}${TaxExempt.switchHtml(false, 'SalesReceiptsPage.recalc()')}
                     ${currencyFormGroupsHtml(null, null)}
                     <div class="form-group"><label>HST (%)</label>
                         <input name="tax_rate" type="number" step="0.0001" value="${+((sr.tax_rate || 0) * 100).toFixed(4)}"
                             oninput="SalesReceiptsPage.recalc()"></div>
                     ${Terms.isNonprofit() ? `
                     <div class="form-group full-width" style="border-top:1px solid var(--gray-200); padding-top:8px; margin-top:4px;">
-                        <label>Goods or services provided in exchange?</label>
+                        <label>Goods or services provided in exchange? ${hint('Leave blank for a pure gift. The receipt states the deductible portion (IRS Pub. 1771).', 'Goods or services provided in exchange')}</label>
                         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                            <input name="fair_value_amount" type="number" step="0.01" min="0" placeholder="Fair value ($)" style="width:140px;">
+                            <input name="fair_value_amount" class="money" type="number" step="0.01" min="0" placeholder="Fair value ($)" style="width:140px;">
                             <input name="fair_value_description" maxlength="200" placeholder="e.g. gala dinner" style="flex:1; min-width:180px;">
                         </div>
-                        <div style="font-size:10px; color:var(--text-muted); margin-top:4px;">Leave blank for a pure gift. The receipt states the deductible portion (IRS Pub. 1771).</div>
                     </div>` : ''}
                 </div>
                 <h3 style="margin:16px 0 8px; font-size:14px; color:var(--gray-600);">Line Items</h3>
                 <table class="line-items-table">
                     <thead><tr>
+<<<<<<< HEAD
                         <th scope="col">Item</th><th scope="col">Description</th><th scope="col" class="col-qty">Qty</th>
                         <th scope="col" class="col-rate">Rate</th><th scope="col" title="HST applies to this line">HST</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
+=======
+                        <th scope="col">Item</th><th scope="col">Description</th>${SalesReceiptsPage.costCells() ? SalesCost.headHtml() : ''}<th scope="col" class="col-qty">Qty</th>
+                        <th scope="col" class="col-rate">Rate</th><th scope="col" title="Sales tax applies to this line">Tax</th><th scope="col" class="col-amount">Amount</th><th scope="col" class="col-actions"></th>
+>>>>>>> v2.32.3
                     </tr></thead>
                     <tbody id="sr-lines">
                         ${sr.lines.map((l, i) => SalesReceiptsPage.lineRowHtml(i, l, items)).join('')}
@@ -203,13 +246,17 @@ const SalesReceiptsPage = {
                 </div>
                 <div class="form-group" style="margin-top:12px;"><label>Notes</label>
                     <textarea name="notes"></textarea></div>
+                ${PendingFiles.stripHtml()}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="ScanHelper.discard(); closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">Record ${T('Sales Receipt')}</button>
                 </div>
-            </form>`);
+            </form>`, { onClose: () => PendingFiles.discard() });
+        typeof LineOrder !== 'undefined' && LineOrder.attach('#sr-lines', { add: () => SalesReceiptsPage.addLine(), changed: () => SalesReceiptsPage.recalc() });
         // the totals carry the receipt's currency; follow a change of it
         $('#sales-receipt-form [name="currency"]')?.addEventListener('change', () => SalesReceiptsPage.recalc());
+        // the Tax exempt switch follows a change of job (#864)
+        TaxExempt.watchJob($('#sales-receipt-form'), () => SalesReceiptsPage.recalc());
         SalesReceiptsPage.recalc();
         ScanHelper.wire(SalesReceiptsPage._applyScan, SalesReceiptsPage._applyScanField,
             SalesReceiptsPage._scanFieldTarget);
@@ -341,15 +388,19 @@ const SalesReceiptsPage = {
         $('#sr-customer-select').value = '';
     },
 
+    // The line's cost code and type cells (#1055), the shared helper in
+    // utils.js; a bare page without it draws none.
+    costCells() { return typeof SalesCost !== 'undefined'; },
+
     lineRowHtml(idx, line, items) {
-        const itemOpts = items.map(i => `<option value="${i.id}" ${line.item_id==i.id?'selected':''}>${escapeHtml(i.name)}</option>`).join('');
-        return `<tr data-line="${idx}">
+        return `<tr data-line="${idx}"${SalesReceiptsPage.costCells() ? ' ' + SalesCost.dataAttrs(line) : ''}>
             <td><select class="line-item" onchange="SalesReceiptsPage.itemSelected(${idx})">
-                <option value="">--</option>${itemOpts}</select></td>
+                ${ItemQuickAdd.options(items, line.item_id)}</select></td>
             <td><input class="line-desc" value="${escapeHtml(line.description || '')}"></td>
-            <td><input class="line-qty" type="number" step="0.0001" value="${line.quantity || 1}" oninput="SalesReceiptsPage.recalc()"></td>
-            <td><input class="line-rate" type="number" step="0.0001" min="0" value="${Number(line.rate) || 0}" oninput="SalesReceiptsPage.recalc()"></td>
-            <td style="text-align:center"><input type="checkbox" class="line-taxable" title="Sales tax applies to this line" ${line.is_taxable === false ? '' : 'checked'} onchange="SalesReceiptsPage.recalc()"></td>
+            ${SalesReceiptsPage.costCells() ? SalesCost.cellHtml(line) : ''}
+            <td><input class="line-qty" type="number" step="0.0001" value="${line.quantity || 1}" oninput="SalesReceiptsPage.recalc()">${SalesLines.onHandHtml(line.item_id, items)}</td>
+            <td><input class="line-rate money" type="number" step="0.0001" min="0" value="${Number(line.rate) || 0}" oninput="SalesReceiptsPage.recalc()"></td>
+            <td style="text-align:center"><input type="checkbox" class="line-taxable" title="Sales tax applies to this line" ${TaxDefault.checked(line)} onchange="SalesReceiptsPage.recalc()"></td>
             <td class="col-amount line-amount">${formatCurrency((line.quantity||1) * (line.rate||0))}</td>
             <td><button type="button" class="btn btn-sm btn-danger" aria-label="Remove line" onclick="SalesReceiptsPage.removeLine(${idx})">X</button></td>
         </tr>`;
@@ -364,17 +415,21 @@ const SalesReceiptsPage = {
 
     removeLine(idx) {
         const row = $(`[data-line="${idx}"]`);
-        if (row) row.remove();
-        SalesReceiptsPage.recalc();
+        // the shared Remove line: names follow, and the keyboard stays on the form
+        if (!row || !LineOrder.removeLine(row, () => SalesReceiptsPage.recalc())) SalesReceiptsPage.recalc();
     },
 
     itemSelected(idx) {
         const row = $(`[data-line="${idx}"]`);
+        if (row && ItemQuickAdd.selected(row.querySelector('.line-item'), SalesReceiptsPage._items, () => SalesReceiptsPage.itemSelected(idx))) return;
+        if (row) SalesLines.showOnHand(row, SalesReceiptsPage._items);
         if (row && SalesLines.fillFromItem(row, SalesReceiptsPage._items)) SalesReceiptsPage.recalc();
     },
 
     recalc() {
-        TaxExempt.enforce(SalesReceiptsPage._customers, $('#sr-customer-select')?.value, $('#sr-lines'));
+        TaxExempt.enforce(SalesReceiptsPage._customers, $('#sr-customer-select')?.value, $('#sr-lines'), $('#sales-receipt-form'));
+        // the cost code and type show while a job is chosen (#1055)
+        if (SalesReceiptsPage.costCells()) SalesCost.sync($('#sales-receipt-form'), $('#sr-lines'));
         const cur = $('#sales-receipt-form [name="currency"]')?.value;
         const t = SalesLines.totals($('#sr-lines'), $('#sales-receipt-form [name="tax_rate"]')?.value, cur);
         SalesLines.show(t, ['sr-subtotal', 'sr-tax', 'sr-total'], cur);
@@ -390,13 +445,13 @@ const SalesReceiptsPage = {
         }
         const lines = [];
         $$('#sr-lines tr').forEach((row, i) => {
-            const item_id = row.querySelector('.line-item')?.value;
             lines.push({
-                item_id: item_id ? parseInt(item_id) : null,
+                item_id: ItemQuickAdd.itemId(row.querySelector('.line-item')),
                 description: row.querySelector('.line-desc')?.value || '',
                 quantity: parseFloat(row.querySelector('.line-qty')?.value) || 1,
                 is_taxable: row.querySelector('.line-taxable') ? row.querySelector('.line-taxable').checked : null,
                 rate: parseFloat(row.querySelector('.line-rate')?.value) || 0,
+                ...(SalesReceiptsPage.costCells() ? SalesCost.fromRow(row, form) : {}),
                 line_order: i,
             });
         });
@@ -411,6 +466,7 @@ const SalesReceiptsPage = {
             deposit_to_account_id: form.deposit_to_account_id.value ? parseInt(form.deposit_to_account_id.value) : null,
             class_id: classIdFromForm(form),
             job_id: jobIdFromForm(form),
+            tax_exempt: TaxExempt.value(form),
             ...currencyPayloadFromForm(form),
             tax_rate: (parseFloat(form.tax_rate.value) || 0) / 100,
             notes: form.notes.value || null,
@@ -419,11 +475,18 @@ const SalesReceiptsPage = {
             lines,
         };
 
+        // the receipt by its own name: a nonprofit's donation receipt (as
+        // said, not reworded), a business's sales receipt as before
+        if (!ZeroTotal.ask(SalesReceiptsPage.docName(), SalesReceiptsPage.recalc().total, Terms.isNonprofit())) return;
+        if (!(await TxnWarn.ok(form))) return;
         if (!(await ClassWarn.ok(form))) return;
         try {
-            const result = await API.post('/sales-receipts', data);
+            const result = await API.post('/sales-receipts', { ...data, pending_attachments: PendingFiles.ids() });
+            PendingFiles.saved();
             await ScanHelper.attachAfterSave('invoice', result.invoice.id);
-            toast(`${T('Sales Receipt')} #${result.invoice.invoice_number} recorded`);
+            toastPosted(`${SalesReceiptsPage.docName()} #${result.invoice.invoice_number} recorded`);
+            // a stock item sold past what is on hand (#642): posted, and said
+            for (const w of (result && result.warnings) || []) toast(w, 'warning');
             App.refresh();
         } catch (err) { toast(err.message, 'error'); }
     },

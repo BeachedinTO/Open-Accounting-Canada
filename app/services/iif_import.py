@@ -1,5 +1,5 @@
 # ============================================================================
-# IIF Import Service — Parse Intuit Interchange Format files into Slowbooks
+# IIF Import Service — Parse Intuit Interchange Format files into SlowBooks
 #
 # Handles IIF files exported from QuickBooks 2003 Pro (and compatible versions).
 # The parser is forgiving: it skips unknown sections, tolerates missing fields,
@@ -13,13 +13,14 @@
 # ============================================================================
 
 import logging
+import re
 from datetime import datetime, date
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.models.accounts import Account, AccountType
+from app.models.accounts import Account, AccountType, DetailType, detail_label
 from app.models.classes import TxnClass
 from app.models.contacts import Customer, Vendor
 from app.models.items import Item, ItemType
@@ -28,11 +29,20 @@ from app.models.payments import Payment, PaymentAllocation
 from app.models.estimates import Estimate, EstimateLine, EstimateStatus
 from app.models.bills import Bill, BillLine, BillStatus
 from app.models.transactions import Transaction
+from app.services.account_label import label_for
+from app.services.column_fit import add_notes, fit_notes, fit_to_columns
 from app.services.csv_export import strip_formula_guard
-from app.services.iif_common import IIF_TO_ACCOUNT_TYPE, IIF_TO_ITEM_TYPE
+from app.services.iif_common import (
+    IIF_SKIPPED_TYPES,
+    IIF_TO_ACCOUNT_TYPE,
+    IIF_TO_DETAIL_TYPE,
+    IIF_TO_ITEM_TYPE,
+)
 from app.services.jobs_service import (
     find_customer,
     find_job,
+    find_sub_customer,
+    nested_customer_job,
     resolve_customer_and_job,
     split_customer_job,
 )
@@ -220,15 +230,37 @@ def _named(db: Session, model, name: str):
     """
     if not name:
         return None
-    row = db.query(model).filter(model.name == name).first()
+    q = db.query(model)
+    if model is Customer:
+        # A bare name is a top-level customer (#638): a sub-customer is
+        # reached only as "Parent:Sub", through find_sub_customer, so a
+        # file's "Smith" is not the tenant "Oak St:Smith".
+        q = q.filter(Customer.parent_customer_id.is_(None))
+    row = q.filter(model.name == name).first()
     if row is None:
         row = (
-            db.query(model)
-            .filter(func.lower(model.name) == name.lower())
-            .order_by(model.id)
-            .first()
+            q.filter(func.lower(model.name) == name.lower()).order_by(model.id).first()
         )
     return row
+
+
+def _nested_name_warning(name: str, sub_customers: bool) -> str:
+    """How a "A:B:C" name is flattened (#638 review): one level deep, said
+    in the import result rather than silently."""
+    parent_name, child = split_customer_job(name)
+    what = "sub-customer" if sub_customers else "job"
+    return (
+        f"Customer '{name}' has more than one level; imported as "
+        f"'{parent_name}' with {what} '{child}' (one level deep)"
+    )
+
+
+def _warn_nested_name(warnings, name: str, sub_customers: bool) -> None:
+    if warnings is None or not nested_customer_job(name):
+        return
+    message = _nested_name_warning(name, sub_customers)
+    if message not in warnings:
+        warnings.append(message)
 
 
 def _parse_iif_date(s: str) -> date:
@@ -260,7 +292,7 @@ def _parse_decimal(s: str) -> Decimal:
         return Decimal("0")
 
 
-# Well-known IIF account names mapped to standard Slowbooks account numbers.
+# Well-known IIF account names mapped to standard SlowBooks account numbers.
 # Used as fallback when name-based lookup fails during import.
 _WELL_KNOWN_ACCOUNTS = {
     "accounts receivable": "1100",
@@ -446,7 +478,7 @@ def import_classes(db: Session, rows: list) -> dict:
 
 
 def import_accounts(db: Session, rows: list) -> dict:
-    """Import account rows from IIF into Slowbooks.
+    """Import account rows from IIF into SlowBooks.
 
     Handles colon-separated parent:child names by creating parents first.
     Skips accounts that already exist (matched by name or account_number).
@@ -496,6 +528,8 @@ def import_accounts(db: Session, rows: list) -> dict:
     not_again = 0
     unposted: list[str] = []
     merged: list[str] = []
+    skipped_nonposting: list[str] = []
+    kept_detail: list[str] = []
 
     for i, row in enumerate(rows):
         sp = db.begin_nested()  # savepoint — isolate per-row failures
@@ -507,6 +541,15 @@ def import_accounts(db: Session, rows: list) -> dict:
                 continue
 
             iif_type = row.get("ACCNTTYPE", "").strip().upper()
+            if iif_type in IIF_SKIPPED_TYPES:
+                # Estimates and purchase orders: no ledger account here, and
+                # one made an asset would go back out as a posting account
+                skipped_nonposting.append(full_name)
+                sp.rollback()
+                continue
+            # The detail type is QuickBooks' type; the base type follows
+            # from it (#390). Unknown types stay Expense, as before.
+            detail = IIF_TO_DETAIL_TYPE.get(iif_type, DetailType.EXPENSE)
             acct_type = IIF_TO_ACCOUNT_TYPE.get(iif_type, AccountType.EXPENSE)
             acct_num = row.get("ACCNUM", "").strip() or None
 
@@ -538,7 +581,7 @@ def import_accounts(db: Session, rows: list) -> dict:
                         if candidate.name.lower() != name.lower():
                             merged.append(
                                 f"'{full_name}' is the chart's "
-                                f"{candidate.account_number} {candidate.name}"
+                                f"{label_for(candidate, db)}"
                             )
             if existing is None:
                 other = _account_at_path(db, segments)
@@ -556,6 +599,15 @@ def import_accounts(db: Session, rows: list) -> dict:
 
             if existing:
                 sp.rollback()
+                # The chart's detail type is the user's: an import never
+                # changes it, and says where the file's differs
+                if iif_type in IIF_TO_DETAIL_TYPE and existing.detail_type != (
+                    detail.value
+                ):
+                    kept_detail.append(
+                        f"'{full_name}' is {detail_label(detail)} in the file and "
+                        f"{detail_label(existing.detail_type)} in the chart"
+                    )
                 if obamount != 0:
                     if opened_before:
                         not_again += 1
@@ -579,7 +631,7 @@ def import_accounts(db: Session, rows: list) -> dict:
                 if clash is not None:
                     warnings.append(
                         f"'{full_name}' keeps its name; its number {acct_num} is the "
-                        f"chart's {clash.account_number} {clash.name}, so it comes in "
+                        f"chart's {label_for(clash, db)}, so it comes in "
                         f"without a number"
                     )
                     acct_num = None
@@ -595,9 +647,17 @@ def import_accounts(db: Session, rows: list) -> dict:
                 # so Banking lists them (they came in as plain assets and
                 # liabilities: 2.23.4 gate, W-4)
                 bank_kind={"BANK": "bank", "CCARD": "credit_card"}.get(iif_type),
+                detail_type=detail,
             )
             db.add(acct)
             db.flush()
+            if acct.detail_type != detail.value:
+                # AR / AP away from 1100 / 2000, or a sub-account that takes
+                # its parent's: the model settled it (Account._settle_...)
+                kept_detail.append(
+                    f"'{full_name}' is {detail_label(detail)} in the file and came "
+                    f"in as {detail_label(acct.detail_type)}"
+                )
             if obamount != 0:
                 if opened_before:
                     unposted.append(
@@ -619,6 +679,17 @@ def import_accounts(db: Session, rows: list) -> dict:
     # 2.23.4 gate, W-6)
     if merged:
         warnings.append("Matched to the chart by a name it knows: " + "; ".join(merged))
+    if skipped_nonposting:
+        warnings.append(
+            "Non-posting accounts (QuickBooks keeps estimates and purchase orders "
+            "in them) are not ledger accounts here and were skipped: "
+            + "; ".join(skipped_nonposting)
+        )
+    if kept_detail:
+        warnings.append(
+            "Detail types differ (the chart's are kept; change one on the Chart of "
+            "Accounts page): " + "; ".join(kept_detail)
+        )
     if opened_before and (not_again or unposted):
         text = (
             "This company's opening balances came with an earlier import of the "
@@ -747,10 +818,57 @@ def _create_opening_balance_entry(db: Session, balances: list) -> dict:
         }
 
 
-def import_customers(db: Session, rows: list) -> dict:
-    """Import customer rows from IIF."""
+def _customer_fields(row: dict) -> dict:
+    """A CUST row's contact fields, as Customer takes them. The bill-to is
+    QuickBooks' bill-to lines (BADDR1-5) when they hold more than the
+    customer's name, else ADDR1-5 read as the import always read them
+    (_addr_lines); the ship-to is the ship-to lines (SADDR1-5) when the row
+    has any (_list_address)."""
+    bill = _list_address(row, "BADDR") if _has_lines(row, "BADDR") else {}
+    if not any(bill.values()):
+        bill = _addr_lines(row, vendor=False)
+    fields = dict(
+        company=row.get("COMPANYNAME", "").strip() or None,
+        email=row.get("EMAIL", "").strip() or None,
+        phone=row.get("PHONE1", "").strip() or None,
+        mobile=row.get("PHONE2", "").strip() or None,
+        bill_address1=bill["address1"],
+        bill_address2=bill["address2"],
+        bill_city=bill["city"],
+        bill_state=bill["state"],
+        bill_zip=bill["zip"],
+        terms=row.get("TERMS", "").strip() or "Net 30",
+        tax_id=row.get("TAXID", "").strip() or None,
+        credit_limit=_parse_decimal(row.get("LIMIT", "")) or None,
+        # a customer QuickBooks marks non-taxable stays so (#864); a row
+        # that says nothing is taxable, as before
+        is_taxable=row.get("TAXABLE", "").strip().upper() != "N",
+        is_active=True,
+    )
+    if _has_lines(row, "SADDR"):
+        ship = _list_address(row, "SADDR")
+        fields.update(
+            ship_address1=ship["address1"],
+            ship_address2=ship["address2"],
+            ship_city=ship["city"],
+            ship_state=ship["state"],
+            ship_zip=ship["zip"],
+        )
+    return fields
+
+
+def import_customers(db: Session, rows: list, sub_customers: bool = False) -> dict:
+    """Import customer rows from IIF.
+
+    ``sub_customers`` (#638): the file's "Customer:Job" rows are
+    sub-customers (a tenant under a property), each with the contact
+    details its row carries, not jobs. QuickBooks Desktop spells a job and
+    a sub-customer the same way, so the person importing says which the
+    file holds; off, a child row is a job, as it always was.
+    """
     imported = 0
     errors = []
+    warnings: list[str] = []
 
     for i, row in enumerate(rows):
         sp = db.begin_nested()
@@ -765,44 +883,42 @@ def import_customers(db: Session, rows: list) -> dict:
             if existing:
                 sp.rollback()
                 continue
+            # "A:B:C" keeps one level, and the result says so (#638 review)
+            _warn_nested_name(warnings, name, sub_customers)
 
             # A "Customer:Job" list row is a job, not a customer: create the
             # parent if the list didn't (QuickBooks exports parents first,
-            # but a partial export may not) and the job under it.
+            # but a partial export may not) and the job under it. Or, when
+            # the person importing said so, a sub-customer under it.
             parent_name, job_name = split_customer_job(name)
             if job_name:
                 parent = find_customer(db, parent_name)
-                if parent and find_job(db, parent.id, job_name):
+                if parent and (
+                    find_job(db, parent.id, job_name)
+                    or find_sub_customer(db, parent.id, job_name)
+                ):
                     # already here: a re-import counted it as imported again
                     sp.rollback()
                     continue
-                _customer, _job = resolve_customer_and_job(db, name)
+                if sub_customers:
+                    if not parent:
+                        parent = Customer(name=parent_name[:200], is_active=True)
+                        db.add(parent)
+                        db.flush()
+                    sub = Customer(
+                        name=job_name[:200],
+                        parent_customer_id=parent.id,
+                        **_customer_fields(row),
+                    )
+                    db.add(sub)
+                    db.flush()
+                else:
+                    _customer, _job = resolve_customer_and_job(db, name)
                 sp.commit()
                 imported += 1
                 continue
 
-            # Parse ADDR4 "City, State ZIP" pattern
-            addr4 = row.get("ADDR4", "").strip()
-            city, state, zipcode = "", "", ""
-            if addr4:
-                city, state, zipcode = _parse_city_state_zip(addr4)
-
-            cust = Customer(
-                name=name,
-                company=row.get("COMPANYNAME", "").strip() or None,
-                email=row.get("EMAIL", "").strip() or None,
-                phone=row.get("PHONE1", "").strip() or None,
-                mobile=row.get("PHONE2", "").strip() or None,
-                bill_address1=row.get("ADDR2", "").strip() or None,
-                bill_address2=row.get("ADDR3", "").strip() or None,
-                bill_city=city or None,
-                bill_state=state or None,
-                bill_zip=zipcode or None,
-                terms=row.get("TERMS", "").strip() or "Net 30",
-                tax_id=row.get("TAXID", "").strip() or None,
-                credit_limit=_parse_decimal(row.get("LIMIT", "")) or None,
-                is_active=True,
-            )
+            cust = Customer(name=name, **_customer_fields(row))
             db.add(cust)
             db.flush()
             sp.commit()
@@ -812,7 +928,28 @@ def import_customers(db: Session, rows: list) -> dict:
             sp.rollback()
             errors.append({"row": i + 1, "message": safe_message(e, "IIF import")})
 
-    return {"imported": imported, "errors": errors}
+    return {"imported": imported, "errors": errors, "warnings": warnings}
+
+
+def _vendor_fields(row: dict) -> dict:
+    """A VEND row's contact fields, as Vendor takes them: ADDR1-5 read as
+    the import always read them, ADDR1 the company, except where that
+    reading is certainly wrong (_addr_lines)."""
+    a = _addr_lines(row, vendor=True)
+    return dict(
+        company=a["company"],
+        email=row.get("EMAIL", "").strip() or None,
+        phone=row.get("PHONE1", "").strip() or None,
+        fax=row.get("PHONE2", "").strip() or None,
+        address1=a["address1"],
+        address2=a["address2"],
+        city=a["city"],
+        state=a["state"],
+        zip=a["zip"],
+        terms=row.get("TERMS", "").strip() or "Net 30",
+        tax_id=row.get("TAXID", "").strip() or None,
+        is_active=True,
+    )
 
 
 def import_vendors(db: Session, rows: list) -> dict:
@@ -834,26 +971,7 @@ def import_vendors(db: Session, rows: list) -> dict:
                 sp.rollback()
                 continue
 
-            addr4 = row.get("ADDR4", "").strip()
-            city, state, zipcode = "", "", ""
-            if addr4:
-                city, state, zipcode = _parse_city_state_zip(addr4)
-
-            vend = Vendor(
-                name=name,
-                company=row.get("ADDR1", "").strip() or None,
-                email=row.get("EMAIL", "").strip() or None,
-                phone=row.get("PHONE1", "").strip() or None,
-                fax=row.get("PHONE2", "").strip() or None,
-                address1=row.get("ADDR2", "").strip() or None,
-                address2=row.get("ADDR3", "").strip() or None,
-                city=city or None,
-                state=state or None,
-                zip=zipcode or None,
-                terms=row.get("TERMS", "").strip() or "Net 30",
-                tax_id=row.get("TAXID", "").strip() or None,
-                is_active=True,
-            )
+            vend = Vendor(name=name, **_vendor_fields(row))
             db.add(vend)
             db.flush()
             sp.commit()
@@ -906,6 +1024,8 @@ def import_items(db: Session, rows: list) -> dict:
                 income_account_id=income_account_id,
                 is_taxable=(taxable == "Y"),
                 is_active=True,
+                # QuickBooks' discount item takes a negative price (#639)
+                allows_negative_price=(iif_type == "DISC"),
             )
             db.add(item)
             db.flush()
@@ -956,11 +1076,27 @@ SUPPORTED_TRNS_TYPES = frozenset(
         "ESTIMATE",
         "BILL",
         "DEPOSIT",
+        # the rest of the ledger (#344), as journal-only transactions
+        "GENERAL JOURNAL",
+        "CHECK",
+        "CREDIT CARD",
+        "TRANSFER",
+        "BILLPMT",
     }
 )
 SUPPORTED_TRNS_TYPES_SENTENCE = (
-    "INVOICE, PAYMENT, CASH SALE, ESTIMATE, BILL and DEPOSIT"
+    "INVOICE, PAYMENT, CASH SALE, ESTIMATE, BILL, DEPOSIT, CHECK, CREDIT CARD, "
+    "TRANSFER, BILLPMT and GENERAL JOURNAL"
 )
+# What each ledger block becomes here (#344): the source type the register
+# and the Journal Entries page know it by.
+_LEDGER_BLOCK_SOURCES = {
+    "GENERAL JOURNAL": "iif_import",
+    "CHECK": "bank_entry",
+    "CREDIT CARD": "cc_charge",
+    "TRANSFER": "transfer",
+    "BILLPMT": "iif_import",
+}
 
 
 def _block_identity(i: int, trns: dict) -> dict:
@@ -994,7 +1130,13 @@ def _unsupported_warnings(unsupported: list) -> list:
     return out
 
 
-def import_transactions(db: Session, blocks: list) -> dict:
+def import_transactions(
+    db: Session,
+    blocks: list,
+    adjusting: bool = False,
+    posted_by: str = None,
+    sub_customers: bool = False,
+) -> dict:
     """Import transaction blocks (TRNS/SPL/ENDTRNS) from IIF.
 
     Routes by TRNSTYPE: INVOICE, PAYMENT, ESTIMATE, BILL, DEPOSIT,
@@ -1010,12 +1152,17 @@ def import_transactions(db: Session, blocks: list) -> dict:
         "estimates": 0,
         "bills": 0,
         "deposits": 0,
+        # checks, card charges, transfers, bill payments and journal entries
+        # (#344); journal_entries counts the GENERAL JOURNAL ones of those
+        "ledger_entries": 0,
+        "journal_entries": 0,
         "duplicates_skipped": 0,
         "unsupported": 0,
     }
     errors = []
     warnings = []
     unsupported = []
+    seen: dict = {}  # blocks alike within this file (#344)
 
     for i, block in enumerate(blocks):
         sp = db.begin_nested()
@@ -1025,7 +1172,7 @@ def import_transactions(db: Session, blocks: list) -> dict:
             trns_type = trns.get("TRNSTYPE", "").strip().upper()
 
             if trns_type == "INVOICE":
-                result = _import_invoice(db, trns, spls, warnings)
+                result = _import_invoice(db, trns, spls, warnings, sub_customers)
                 if result:
                     counts["invoices"] += 1
                     if not result.transaction_id:
@@ -1039,7 +1186,7 @@ def import_transactions(db: Session, blocks: list) -> dict:
                     # re-import reported "Duplicates skipped 1" for three.
                     counts["duplicates_skipped"] += 1
             elif trns_type == "PAYMENT":
-                result = _import_payment(db, trns, spls)
+                result = _import_payment(db, trns, spls, sub_customers, warnings)
                 if result:
                     counts["payments"] += 1
                     if not result.transaction_id:
@@ -1054,7 +1201,7 @@ def import_transactions(db: Session, blocks: list) -> dict:
                         f"Sales receipt block {i + 1}: no customer name; "
                         f"assigned to '{WALK_IN_CUSTOMER_NAME}'"
                     )
-                result = _import_cash_sale(db, trns, spls, warnings)
+                result = _import_cash_sale(db, trns, spls, warnings, sub_customers)
                 if result:
                     counts["sales_receipts"] += 1
                     if not result.transaction_id:
@@ -1065,7 +1212,7 @@ def import_transactions(db: Session, blocks: list) -> dict:
                 else:
                     counts["duplicates_skipped"] += 1
             elif trns_type == "ESTIMATE":
-                result = _import_estimate(db, trns, spls, warnings)
+                result = _import_estimate(db, trns, spls, warnings, sub_customers)
                 if result:
                     counts["estimates"] += 1
                 else:
@@ -1078,8 +1225,18 @@ def import_transactions(db: Session, blocks: list) -> dict:
                     # None = (vendor, bill_number) already imported —
                     # a deliberate dedup hit, not a silent drop.
                     counts["duplicates_skipped"] += 1
+            elif trns_type in _LEDGER_BLOCK_SOURCES:
+                result = _import_ledger_block(
+                    db, trns_type, trns, spls, warnings, adjusting, posted_by, seen
+                )
+                if result is not None:
+                    counts["ledger_entries"] += 1
+                    if trns_type == "GENERAL JOURNAL":
+                        counts["journal_entries"] += 1
+                else:
+                    counts["duplicates_skipped"] += 1
             elif trns_type == "DEPOSIT":
-                result = _import_deposit(db, trns, spls, warnings)
+                result = _import_deposit(db, trns, spls, warnings, seen)
                 if result:
                     counts["deposits"] += 1
                 else:
@@ -1319,7 +1476,175 @@ def _import_bill(db: Session, trns: dict, spls: list, warnings=None) -> Bill:
     return bill
 
 
-def _import_deposit(db: Session, trns: dict, spls: list, warnings=None) -> Transaction:
+def _same_entries(db: Session, entry_date, lines: list, reference: str = "") -> int:
+    """How many entries already on this day have exactly these lines
+    (account and amounts, any source). A file exported here and brought
+    back, or uploaded twice, posts nothing twice (#344); a DOCNUM, when the
+    block has one, must match the entry's reference, except that an entry
+    with no reference of its own counts (a bill payment's posting keeps its
+    check number on the payment, not on the journal)."""
+    wanted = sorted(
+        (ln["account_id"], _q(ln["debit"]), _q(ln["credit"])) for ln in lines
+    )
+    found = 0
+    for txn in db.query(Transaction).filter(Transaction.date == entry_date).all():
+        if reference and (txn.reference or "") not in ("", reference):
+            continue
+        have = sorted(
+            (ln.account_id, _q(ln.debit or 0), _q(ln.credit or 0)) for ln in txn.lines
+        )
+        if have == wanted:
+            found += 1
+    return found
+
+
+def _block_key(entry_date, lines: list, reference: str = "") -> tuple:
+    """What tells one block from another within a file: two genuinely
+    identical blocks (two checks alike on one day) both post, because the
+    second is the second of its kind and only one is here yet."""
+    return (
+        entry_date,
+        reference or "",
+        tuple(
+            sorted(
+                (ln["account_id"], _q(ln["debit"]), _q(ln["credit"])) for ln in lines
+            )
+        ),
+    )
+
+
+def _import_ledger_block(
+    db: Session,
+    trns_type: str,
+    trns: dict,
+    spls: list,
+    warnings=None,
+    adjusting: bool = False,
+    posted_by: str = None,
+    seen: dict = None,
+) -> Transaction:
+    """A GENERAL JOURNAL, CHECK, CREDIT CARD, TRANSFER or BILLPMT block as
+    the journal-only transaction it is here (#344): the TRNS row and each
+    SPL row one line each, a positive AMOUNT a debit and a negative one a
+    credit; the block must sum to zero. DOCNUM is the entry's reference.
+    A block already here (same day, same lines) posts nothing twice.
+
+    A BILLPMT comes in as a journal entry on the bank and Accounts Payable
+    with the vendor named: the bills it paid stay open here, since the
+    file does not say which they were (the warning says so)."""
+    _validate_block_balance(trns_type, trns, spls)
+    rows = [trns] + list(spls)
+    entry_date = _parse_iif_date(trns.get("DATE", "")) or date.today()
+    doc_num = trns.get("DOCNUM", "").strip()
+    label = f"{trns_type} {doc_num or entry_date.isoformat()}"
+    resolved = []
+    for row in rows:
+        acct_name = row.get("ACCNT", "").strip()
+        if not acct_name:
+            raise DataProblem(f"{label}: a line has no ACCNT")
+        acct = _find_account(db, acct_name)
+        if not acct:
+            raise DataProblem(
+                f"{label}: account '{acct_name}' not found. Add the account in "
+                "the chart of accounts first."
+            )
+        resolved.append((row, acct, _parse_decimal(row.get("AMOUNT", ""))))
+    block_class_id, line_classes = _block_classes(db, trns, spls, warnings)
+    memo = trns.get("MEMO", "").strip()
+    name = trns.get("NAME", "").strip()
+    description = memo or name or trns_type.title()
+    lines = []
+    payees: list = []
+    for i, (row, acct, amount) in enumerate(resolved):
+        if amount == 0:
+            continue
+        line = {
+            "account_id": acct.id,
+            "debit": _q(amount) if amount > 0 else Decimal("0"),
+            "credit": _q(-amount) if amount < 0 else Decimal("0"),
+            "description": row.get("MEMO", "").strip() or description,
+            "class_id": block_class_id if i == 0 else line_classes[i - 1],
+        }
+        # A line on A/R or A/P names its customer or vendor in QuickBooks
+        # (#897): kept, so the aging and the balance read it as theirs.
+        named = _control_line_party(db, acct, row.get("NAME", "").strip() or name)
+        if named is not None:
+            kind, party = named
+            if kind == "customer":
+                line["customer_id"] = party.id
+            else:
+                payees.append(party)
+        lines.append(line)
+    if len(lines) < 2:
+        raise DataProblem(f"{label}: an entry needs two lines or more")
+    key = _block_key(entry_date, lines, doc_num)
+    nth = (seen or {}).get(key, 0) + 1
+    if seen is not None:
+        seen[key] = nth
+    if _same_entries(db, entry_date, lines, doc_num) >= nth:
+        return None
+    source_type = _LEDGER_BLOCK_SOURCES[trns_type]
+    if trns_type == "BILLPMT" and warnings is not None:
+        warnings.append(
+            f"{label}{' to ' + name if name else ''}: posted as a journal entry "
+            "on the bank account and Accounts Payable; the bills it paid stay "
+            "open here, since an IIF bill payment does not say which they were."
+        )
+    txn = create_journal_entry(
+        db,
+        entry_date,
+        (
+            (f"{name} — " if name and memo else "") + description
+            if trns_type != "GENERAL JOURNAL"
+            else f"IIF Import — {description}"
+        ),
+        lines,
+        source_type=source_type,
+        reference=doc_num or None,
+        class_id=block_class_id,
+        is_adjusting=adjusting and trns_type == "GENERAL JOURNAL",
+        posted_by=posted_by,
+    )
+    vendors = {v.id: v for v in payees}
+    if len(vendors) == 1:
+        txn.vendor_id = next(iter(vendors))
+    elif len(vendors) > 1 and warnings is not None:
+        warnings.append(
+            f"{label}: its Accounts Payable lines name {len(vendors)} vendors; "
+            "an entry here keeps one, so they were left unnamed. Books Check "
+            "lists them; move each to a bill."
+        )
+    db.flush()
+    return txn
+
+
+def _control_line_party(db: Session, acct, name: str):
+    """("customer", Customer) for a line on Accounts Receivable whose NAME
+    is a customer here, ("vendor", Vendor) for one on Accounts Payable whose
+    NAME is a vendor; None otherwise (#897)."""
+    from app.services.control_accounts import (
+        PAYABLE,
+        RECEIVABLE,
+        is_receivable_or_payable,
+    )
+
+    which = is_receivable_or_payable(acct)
+    if which is None or not name:
+        return None
+    if which == RECEIVABLE:
+        customer = _named(db, Customer, name)
+        if customer is None and ":" in name:
+            customer, _job = resolve_customer_and_job(db, name, create=False)
+        return ("customer", customer) if customer is not None else None
+    if which == PAYABLE:
+        vendor = _named(db, Vendor, name)
+        return ("vendor", vendor) if vendor is not None else None
+    return None
+
+
+def _import_deposit(
+    db: Session, trns: dict, spls: list, warnings=None, seen: dict = None
+) -> Transaction:
     """Create a deposit (journal-only Transaction) from IIF TRNS/SPL.
 
     QB IIF DEPOSIT convention: TRNS.AMOUNT positive on the bank account,
@@ -1408,6 +1733,15 @@ def _import_deposit(db: Session, trns: dict, spls: list, warnings=None) -> Trans
             }
         )
 
+    # without a DOCNUM, a deposit already here with these lines (a register
+    # deposit exported from these books, #344) posts nothing twice
+    if not doc_num:
+        key = _block_key(deposit_date, journal_lines)
+        nth = (seen or {}).get(key, 0) + 1
+        if seen is not None:
+            seen[key] = nth
+        if _same_entries(db, deposit_date, journal_lines) >= nth:
+            return None
     txn = create_journal_entry(
         db,
         deposit_date,
@@ -1421,7 +1755,9 @@ def _import_deposit(db: Session, trns: dict, spls: list, warnings=None) -> Trans
     return txn
 
 
-def _import_invoice(db: Session, trns: dict, spls: list, warnings=None) -> Invoice:
+def _import_invoice(
+    db: Session, trns: dict, spls: list, warnings=None, sub_customers: bool = False
+) -> Invoice:
     """Create an Invoice from IIF TRNS/SPL data.
 
     Convention assumed: TRNS.AMOUNT is positive (AR debit = invoice total), each
@@ -1454,8 +1790,10 @@ def _import_invoice(db: Session, trns: dict, spls: list, warnings=None) -> Invoi
         )
     # QuickBooks' NAME is the "Customer:Job" path — the job part becomes a
     # Job under the customer (created on first sight), and the invoice is
-    # tagged to it so job costing survives the migration.
-    customer, job = resolve_customer_and_job(db, cust_name)
+    # tagged to it so job costing survives the migration; or a sub-customer
+    # (#638) when the list made one, or the import was told to.
+    _warn_nested_name(warnings, cust_name, sub_customers)
+    customer, job = resolve_customer_and_job(db, cust_name, sub_customers=sub_customers)
 
     inv_date = _parse_iif_date(trns.get("DATE", ""))
     due_date = _parse_iif_date(trns.get("DUEDATE", ""))
@@ -1625,7 +1963,9 @@ def _import_invoice(db: Session, trns: dict, spls: list, warnings=None) -> Invoi
     return invoice
 
 
-def _import_payment(db: Session, trns: dict, spls: list) -> Payment:
+def _import_payment(
+    db: Session, trns: dict, spls: list, sub_customers: bool = False, warnings=None
+) -> Payment:
     """Create a Payment from IIF TRNS/SPL data."""
     ref = trns.get("DOCNUM", "").strip()
 
@@ -1638,11 +1978,13 @@ def _import_payment(db: Session, trns: dict, spls: list) -> Payment:
         .join(Customer)
         .filter(
             # exact, or in any case (SQLite's lower() folds ASCII only, so
-            # "CAFÉ" must still match itself exactly)
+            # "CAFÉ" must still match itself exactly); a bare name is a
+            # top-level customer, never a sub-customer sharing it (#638)
             or_(
                 Customer.name == cust_name,
                 func.lower(Customer.name) == cust_name.lower(),
             ),
+            Customer.parent_customer_id.is_(None),
             Payment.date == (pmt_date or date.today()),
             Payment.amount == pmt_amount,
         )
@@ -1654,7 +1996,9 @@ def _import_payment(db: Session, trns: dict, spls: list) -> Payment:
 
     # Resolve customer ("Customer:Job" resolves to the customer; a payment
     # is not job-costed — the invoice it pays already is)
-    customer, _job = resolve_customer_and_job(db, cust_name, create=False)
+    customer, _job = resolve_customer_and_job(
+        db, cust_name, create=False, sub_customers=sub_customers
+    )
     if not customer:
         # Said, not dropped (2.18.1 gate): the payment used to vanish with
         # nothing in the result. None means "already imported" to the caller.
@@ -1681,12 +2025,16 @@ def _import_payment(db: Session, trns: dict, spls: list) -> Payment:
         if uf_id:
             deposit_acct = db.query(Account).filter(Account.id == uf_id).first()
 
+    # the payment's class (#686): the TRNS row's CLASS, else the one its
+    # split rows share, as the export writes it
+    class_id, _line_classes = _block_classes(db, trns, spls, warnings)
     payment = Payment(
         customer_id=customer.id,
         date=pmt_date or date.today(),
         amount=amount,
         reference=ref or None,
         deposit_to_account_id=deposit_acct.id if deposit_acct else None,
+        class_id=class_id,
     )
     db.add(payment)
     db.flush()
@@ -1726,12 +2074,14 @@ def _import_payment(db: Session, trns: dict, spls: list) -> Payment:
                 "debit": amount,
                 "credit": Decimal("0"),
                 "description": f"Payment from {cust_name}",
+                "class_id": class_id,
             },
             {
                 "account_id": ar_id,
                 "debit": Decimal("0"),
                 "credit": amount,
                 "description": f"Payment from {cust_name}",
+                "class_id": class_id,
             },
         ]
         txn = create_journal_entry(
@@ -1755,7 +2105,9 @@ def _import_payment(db: Session, trns: dict, spls: list) -> Payment:
 WALK_IN_CUSTOMER_NAME = "Walk-In Customer"
 
 
-def _import_cash_sale(db: Session, trns: dict, spls: list, warnings=None) -> Invoice:
+def _import_cash_sale(
+    db: Session, trns: dict, spls: list, warnings=None, sub_customers: bool = False
+) -> Invoice:
     """Create a paid invoice + payment from an IIF CASH SALE block.
 
     QB writes sales receipts as TRNSTYPE "CASH SALE": the TRNS line debits
@@ -1786,6 +2138,8 @@ def _import_cash_sale(db: Session, trns: dict, spls: list, warnings=None) -> Inv
                     Customer.name == cust_name,
                     func.lower(Customer.name) == cust_name.lower(),
                 ),
+                # a bare name is a top-level customer (#638)
+                Customer.parent_customer_id.is_(None),
                 Invoice.date == sale_date,
                 Invoice.total == total,
                 Invoice.is_sales_receipt.is_(True),
@@ -1798,7 +2152,7 @@ def _import_cash_sale(db: Session, trns: dict, spls: list, warnings=None) -> Inv
 
         trns["DOCNUM"] = next_invoice_number(db)
 
-    invoice = _import_invoice(db, trns, spls, warnings)
+    invoice = _import_invoice(db, trns, spls, warnings, sub_customers)
     if invoice is None:
         return None
     invoice.is_sales_receipt = True
@@ -1864,7 +2218,9 @@ def _import_cash_sale(db: Session, trns: dict, spls: list, warnings=None) -> Inv
     return invoice
 
 
-def _import_estimate(db: Session, trns: dict, spls: list, warnings=None) -> Estimate:
+def _import_estimate(
+    db: Session, trns: dict, spls: list, warnings=None, sub_customers: bool = False
+) -> Estimate:
     """Create an Estimate from IIF TRNS/SPL data."""
     doc_num = trns.get("DOCNUM", "").strip()
 
@@ -1882,7 +2238,8 @@ def _import_estimate(db: Session, trns: dict, spls: list, warnings=None) -> Esti
         raise DataProblem(
             f"ESTIMATE {doc_num or '(no number)'}: missing customer NAME on TRNS line"
         )
-    customer, job = resolve_customer_and_job(db, cust_name)
+    _warn_nested_name(warnings, cust_name, sub_customers)
+    customer, job = resolve_customer_and_job(db, cust_name, sub_customers=sub_customers)
 
     est_date = _parse_iif_date(trns.get("DATE", ""))
     total = abs(_parse_decimal(trns.get("AMOUNT", "")))
@@ -1981,6 +2338,211 @@ def _parse_city_state_zip(s: str) -> tuple:
     return city, state, zipcode
 
 
+# QuickBooks keeps five free address lines. The import reads ADDR1-5 by
+# position, as it always has (ADDR1 the company or name, ADDR2-3 the street,
+# ADDR4 the city line), and departs from that only where the old reading is
+# certainly wrong: a line that is certainly a street or a city line, by the
+# strict patterns below. Nothing looser is guessed at.
+
+# the states, DC, the territories, the freely associated states and the
+# military's APO/FPO codes, which take a US ZIP code
+_US_CODES = frozenset(
+    "AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN "
+    "MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA "
+    "WV WI WY PR GU VI AS MP FM MH PW AA AE AP".split()
+)
+# the Canadian provinces and territories, which take a postal code (A1A 1A1)
+_CA_CODES = frozenset("AB BC MB NB NL NS NT NU ON PE QC SK YT".split())
+# "City, ST 12345", "City ST 12345-6789", "City, ST A1A 1A1": a city with no
+# digits or commas, a two-letter code, a ZIP or postal code
+_CITY_LINE = re.compile(
+    r"^(?P<city>[^\W\d_][^\W\d_ .'-]*(?:[ .'-]+[^\W\d_][^\W\d_.'-]*)*\.?)"
+    r"(?P<sep>\s*,\s*|\s+)(?P<st>[A-Za-z]{2})\s+"
+    r"(?:(?P<zip>\d{5}(?:-\d{4})?)|(?P<postal>[A-Za-z]\d[A-Za-z] ?\d[A-Za-z]\d))$"
+)
+# words that label a reference number, not a city ("Store ID 55012",
+# "Ref PA 19103"); a city line holding one is not a city line
+_LABELS = frozenset(
+    "id ref acct account customer member store dept attn net tax invoice "
+    "lockbox suite ste unit apt bldg floor vendor vend client supplier cust "
+    "job order site employee route rep box bin".split()
+)
+# state codes that are also English words ("Vendor ID 55012", "Due IN
+# 46204", "Call ME 04101"): with no comma before them, a line ending in one
+# is not certainly a city line
+_WORD_CODES = frozenset("ID IN ME OR OK HI AS".split())
+# a house number, a street name and a street type ("1200 Lakeshore Road",
+# "4631 W Indian Trail", "12 Oak St NW"), or a P.O. box; a company named with
+# a number ("84 Lumber Company", "3M Company") is not one
+_STREET = re.compile(
+    r"^(?:\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?(?:\s+\S+)+?\s+"
+    r"(?:st|street|ave|av|avenue|rd|road|blvd|boulevard|dr|drive|ln|lane|way"
+    r"|ct|court|pl|place|pkwy|parkway|hwy|highway|cir|circle|ter|terrace"
+    r"|trl|trail|sq|square|pike)\.?(?:\s+(?:n|s|e|w|ne|nw|se|sw)\.?)?$"
+    r"|p\.?\s?o\.?\s?box\s+\S|post\s+office\s+box\s+\S)",
+    re.IGNORECASE,
+)
+# a line that starts like a street, suffix or not ("2877 S Rosebush", "PO
+# Box 7"): a bill-to or ship-to first line like this is kept when no other
+# line of the block starts like one (it is the only street, _only_street)
+_HOUSE = re.compile(
+    r"^(?:\d+[A-Za-z]?(?:-\d+[A-Za-z]?)?\s+\S"
+    r"|p\.?\s?o\.?\s?box\s+\S|post\s+office\s+box\s+\S)",
+    re.IGNORECASE,
+)
+# a unit line: "Suite 200", "Ste. 5", "Apt 4B", "Unit 12", "# 7"
+_UNIT = re.compile(
+    r"^(?:(?:suite|ste|apt|unit)\.?\s*#?\s*|#\s*)[A-Za-z0-9-]+$", re.IGNORECASE
+)
+
+
+def _strict_city_line(line: str):
+    """(city, state, ZIP) from a line that is certainly a city line, as
+    written; None for anything else."""
+    m = _CITY_LINE.match(line.strip())
+    if not m or _LABELS & set(_plain(m.group("city")).split()):
+        return None
+    st = m.group("st")
+    if "," not in m.group("sep") and st.upper() in _WORD_CODES:
+        return None
+    if m.group("zip") and st.upper() in _US_CODES:
+        return m.group("city"), st, m.group("zip")
+    if m.group("postal") and st.upper() in _CA_CODES:
+        return m.group("city"), st, m.group("postal")
+    return None
+
+
+def _street_first(row: dict, lines: list, vendor: bool) -> int:
+    """The index of the city line when ADDR1 is certainly a street (a
+    street-first address); 0 otherwise. ADDR1 is a street (_STREET), is not
+    the row's name, company or print-as name (for a vendor, not the start of
+    one, nor one the start of it), and the very next line (or the one after
+    a unit line) is a city line, with no other city line below it and no
+    city, state and ZIP the old reading found on ADDR4."""
+    first = _plain(lines[0])
+    names = {_plain(row.get(k, "")) for k in ("NAME", "COMPANYNAME", "PRINTAS")} - {""}
+    if not _STREET.match(lines[0]) or first in names:
+        return 0
+    if vendor and any(n.startswith(first) or first.startswith(n) for n in names):
+        return 0
+    at = 2 if _UNIT.match(lines[1]) else 1
+    if not _strict_city_line(lines[at]):
+        return 0
+    if any(_strict_city_line(ln) for ln in lines[at + 1 :] if ln):
+        return 0
+    if all(_parse_city_state_zip(lines[3])):
+        # the old reading found a city, state and ZIP on ADDR4: it stands
+        return 0
+    return at
+
+
+def _addr_lines(row: dict, vendor: bool) -> dict:
+    """ADDR1-5 as the import always read them: ADDR1 a vendor's company (a
+    customer's name line, left off), ADDR2 and ADDR3 the street, ADDR4 split
+    into city, state and ZIP (_parse_city_state_zip). A filled company name
+    column is the company. It departs from that only where the old reading
+    is certainly wrong:
+
+    - street-first (_street_first): ADDR1 is the street and the city line
+      gives the city, state and ZIP; every other line stays a street line;
+    - ADDR4 a city line (_strict_city_line): it is split by the pattern, so
+      "Ottawa, ON  K1A 0B1" keeps its postal code whole and "Bayshore CA
+      94326" is split at all;
+    - ADDR4 empty and the last line the only city line: it gives the city,
+      state and ZIP instead of staying a street line.
+
+    A vendor's company name column is the company when ADDR1 is empty or
+    the same name; any other ADDR1 stays the company, as it always was."""
+    lines = [row.get(f"ADDR{i}", "").strip() for i in range(1, 6)]
+    company = row.get("COMPANYNAME", "").strip()
+    if vendor and lines[0] and lines[0].lower() != company.lower():
+        company = lines[0]
+    street = [lines[1], lines[2]]
+    city, state, zipcode = _parse_city_state_zip(lines[3])
+    at = _street_first(row, lines, vendor)
+    if at:
+        if vendor:
+            company = row.get("COMPANYNAME", "").strip()
+        city, state, zipcode = _strict_city_line(lines[at])
+        rest = [ln for i, ln in enumerate(lines[1:], 1) if ln and i != at]
+        street = [lines[0], ", ".join(rest)]
+    elif _strict_city_line(lines[3]):
+        city, state, zipcode = _strict_city_line(lines[3])
+    elif not lines[3]:
+        filled = [i for i in (1, 2, 4) if lines[i]]
+        cities = [i for i in range(5) if _strict_city_line(lines[i])]
+        if filled and cities == filled[-1:]:
+            city, state, zipcode = _strict_city_line(lines[filled[-1]])
+            if filled[-1] < 3:
+                street[filled[-1] - 1] = ""
+    return {
+        "company": company or None,
+        "address1": street[0] or None,
+        "address2": street[1] or None,
+        "city": city or None,
+        "state": state or None,
+        "zip": zipcode or None,
+    }
+
+
+def _has_lines(row: dict, prefix: str) -> bool:
+    return any(row.get(f"{prefix}{i}", "").strip() for i in range(1, 6))
+
+
+def _plain(text: str) -> str:
+    """A name with its case, punctuation and runs of spaces set aside."""
+    return " ".join(re.sub(r"[^\w\s]", "", text.lower()).split())
+
+
+def _row_names(row: dict) -> set:
+    """The ways a customer's first bill-to or ship-to line can be its name:
+    the list name, either part of a "Parent:Sub" name, the company, the
+    print-as name, and First [M] Last or Last, First."""
+    name = row.get("NAME", "")
+    first, mid, last = (
+        row.get(k, "").strip() for k in ("FIRSTNAME", "MIDINIT", "LASTNAME")
+    )
+    names = [name, *name.split(":"), row.get("COMPANYNAME", ""), row.get("PRINTAS", "")]
+    if first and last:
+        names += [f"{first} {last}", f"{first} {mid} {last}", f"{last}, {first}"]
+    return {_plain(n) for n in names} - {""}
+
+
+def _only_street(lines: list) -> bool:
+    """The first line starts like a street (_HOUSE) and no other line does.
+    Such a line is kept even when it is the customer's name: a job or a
+    property named after its street ("2877 S Rosebush", "12 Larkspur Ln")
+    has no other street line, and leaving it off would lose the street. A
+    customer named "84 Lumber" with its street on a later line is not one."""
+    return bool(_HOUSE.match(lines[0])) and not any(
+        _HOUSE.match(ln) for ln in lines[1:]
+    )
+
+
+def _list_address(row: dict, prefix: str) -> dict:
+    """A customer's bill-to (BADDR1-5) or ship-to (SADDR1-5): a first line
+    that is the customer's name (_row_names) is left off, unless it is the
+    block's only street line (_only_street), the one city line
+    (_strict_city_line) gives the city, state and ZIP (two or more give
+    none), and every other line is the street, in order (the first one
+    Address 1, the rest Address 2)."""
+    lines = [row.get(f"{prefix}{i}", "").strip() for i in range(1, 6)]
+    lines = [ln for ln in lines if ln]
+    if lines and not _only_street(lines) and _plain(lines[0]) in _row_names(row):
+        lines = lines[1:]
+    city = state = zipcode = None
+    cities = [i for i, ln in enumerate(lines) if _strict_city_line(ln)]
+    if len(cities) == 1:
+        city, state, zipcode = _strict_city_line(lines.pop(cities[0]))
+    return {
+        "address1": lines[0] if lines else None,
+        "address2": ", ".join(lines[1:]) or None,
+        "city": city,
+        "state": state,
+        "zip": zipcode,
+    }
+
+
 # ============================================================================
 # Validation (pre-flight check without importing)
 # ============================================================================
@@ -2005,6 +2567,8 @@ def validate_iif(content: str) -> dict:
         "caps_name_examples": [],
         "unsupported": [],
         "unsupported_counts": {},
+        "customer_job_names": 0,
+        "nested_customer_job_names": [],
     }
 
     try:
@@ -2043,7 +2607,12 @@ def validate_iif(content: str) -> dict:
             report["errors"].append(f"Account row {i + 1}: missing NAME")
             report["valid"] = False
         atype = row.get("ACCNTTYPE", "").strip().upper()
-        if atype and atype not in IIF_TO_ACCOUNT_TYPE:
+        if atype in IIF_SKIPPED_TYPES:
+            report["warnings"].append(
+                f"Account '{name}': non-posting (estimates, purchase orders), "
+                f"will be skipped"
+            )
+        elif atype and atype not in IIF_TO_ACCOUNT_TYPE:
             report["warnings"].append(
                 f"Account '{name}': unrecognized type '{atype}' (will default to Expense)"
             )
@@ -2066,12 +2635,48 @@ def validate_iif(content: str) -> dict:
         if not row.get("NAME", "").strip():
             report["errors"].append(f"Customer row {i + 1}: missing NAME")
             report["valid"] = False
+        elif split_customer_job(row["NAME"])[1]:
+            # "Customer:Job" rows: jobs, or sub-customers if the person
+            # importing says so (#638)
+            report["customer_job_names"] += 1
+            name = row["NAME"].strip()
+            if nested_customer_job(name):
+                # "A:B:C": one level is kept, and the person is told
+                # before importing (#638 review)
+                parent_name, child = split_customer_job(name)
+                report["nested_customer_job_names"].append(name)
+                report["warnings"].append(
+                    f"Customer '{name}' has more than one level (a sub-job, "
+                    f"or a sub-customer under a sub-customer); it will be "
+                    f"imported as '{parent_name}' with job or sub-customer "
+                    f"'{child}' (one level deep)"
+                )
 
     # Validate vendors
     for i, row in enumerate(parsed.get("VEND", [])):
         if not row.get("NAME", "").strip():
             report["errors"].append(f"Vendor row {i + 1}: missing NAME")
             report["valid"] = False
+
+    # A value longer than its column is cut to fit on import, and said so:
+    # the same sentences before the person decides (column_fit)
+    for section, model, fields in (
+        ("CUST", Customer, _customer_fields),
+        ("VEND", Vendor, _vendor_fields),
+    ):
+        for row in parsed.get(section, []):
+            name = row.get("NAME", "").strip()[:200]
+            if not name or (section == "CUST" and split_customer_job(name)[1]):
+                # a "Customer:Job" row is a job, or a sub-customer under its
+                # own name, as the person importing chooses: said on import
+                continue
+            try:
+                record = model(name=name, **fields(row))
+            except Exception:
+                continue  # the import names the row it cannot read
+            for sentence in fit_notes(record):
+                if sentence not in report["warnings"]:
+                    report["warnings"].append(sentence)
 
     # Validate items
     for i, row in enumerate(parsed.get("INVITEM", [])):
@@ -2139,8 +2744,39 @@ def validate_iif(content: str) -> dict:
 # ============================================================================
 
 
-def import_all(db: Session, content: str, retitle_names: bool = False) -> dict:
-    """Import an entire IIF file into Slowbooks.
+def import_all(
+    db: Session,
+    content: str,
+    retitle_names: bool = False,
+    adjusting: bool = False,
+    posted_by: str = None,
+    sub_customers: bool = False,
+) -> dict:
+    """Import an entire IIF file (see _import_all). A value longer than its
+    column is cut to the column's length and the answer says so
+    (column_fit): PostgreSQL refuses the row otherwise."""
+    cut: list[str] = []
+    with fit_to_columns(db, cut):
+        result = _import_all(
+            db,
+            content,
+            retitle_names=retitle_names,
+            adjusting=adjusting,
+            posted_by=posted_by,
+            sub_customers=sub_customers,
+        )
+    return add_notes(result, cut)
+
+
+def _import_all(
+    db: Session,
+    content: str,
+    retitle_names: bool = False,
+    adjusting: bool = False,
+    posted_by: str = None,
+    sub_customers: bool = False,
+) -> dict:
+    """Import an entire IIF file into SlowBooks.
 
     Processes in dependency order: classes -> accounts -> customers ->
     vendors -> items -> transactions.
@@ -2148,6 +2784,8 @@ def import_all(db: Session, content: str, retitle_names: bool = False) -> dict:
 
     ``retitle_names``: the person importing asked for ALL-CAPS customer,
     vendor and account names in normal capitalization (retitle_all_caps).
+    ``sub_customers``: the file's "Customer:Job" names are sub-customers,
+    not jobs (#638; see import_customers).
     """
     result = {
         "classes": 0,
@@ -2162,6 +2800,8 @@ def import_all(db: Session, content: str, retitle_names: bool = False) -> dict:
         "estimates": 0,
         "bills": 0,
         "deposits": 0,
+        "ledger_entries": 0,
+        "journal_entries": 0,
         "names_changed": 0,
         "errors": [],
         "warnings": [],
@@ -2194,9 +2834,10 @@ def import_all(db: Session, content: str, retitle_names: bool = False) -> dict:
             result["opening_balance_lines"] = ob.get("line_count", 0)
 
     if parsed["CUST"]:
-        r = import_customers(db, parsed["CUST"])
+        r = import_customers(db, parsed["CUST"], sub_customers=sub_customers)
         result["customers"] = r["imported"]
         result["errors"].extend(r["errors"])
+        result["warnings"].extend(r.get("warnings", []))
 
     if parsed["VEND"]:
         r = import_vendors(db, parsed["VEND"])
@@ -2210,7 +2851,9 @@ def import_all(db: Session, content: str, retitle_names: bool = False) -> dict:
 
     # Import transactions
     if parsed["TRNS"]:
-        r = import_transactions(db, parsed["TRNS"])
+        r = import_transactions(
+            db, parsed["TRNS"], adjusting, posted_by, sub_customers=sub_customers
+        )
         counts = r["imported"]
         result["invoices"] = counts.get("invoices", 0)
         result["payments"] = counts.get("payments", 0)
@@ -2218,6 +2861,8 @@ def import_all(db: Session, content: str, retitle_names: bool = False) -> dict:
         result["estimates"] = counts.get("estimates", 0)
         result["bills"] = counts.get("bills", 0)
         result["deposits"] = counts.get("deposits", 0)
+        result["ledger_entries"] = counts.get("ledger_entries", 0)
+        result["journal_entries"] = counts.get("journal_entries", 0)
         result["duplicates_skipped"] = counts.get("duplicates_skipped", 0)
         # every parsed block accounted for: imported + duplicates +
         # unsupported + failed = transaction_blocks (#288)
@@ -2225,7 +2870,15 @@ def import_all(db: Session, content: str, retitle_names: bool = False) -> dict:
         result["unsupported"] = counts.get("unsupported", 0)
         result["unsupported_blocks"] = r.get("unsupported", [])
         result["errors"].extend(r["errors"])
-        result["warnings"].extend(r.get("warnings", []))
+        # said once: a three-level name the customer list already
+        # warned about is not repeated for each transaction naming it
+        result["warnings"].extend(
+            w for w in r.get("warnings", []) if w not in result["warnings"]
+        )
 
     db.commit()
+    # the payments it created get their cash-basis lines now (#483)
+    from app.services.cash_basis import backfill_after_import
+
+    backfill_after_import(db)
     return result

@@ -4,11 +4,13 @@
 # ============================================================================
 
 import re
+from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.models.email_templates import EmailTemplate
 from app.schemas.common import StrictModel
 from app.schemas.email_templates import (
@@ -24,21 +26,32 @@ router = APIRouter(prefix="/api/email-templates", tags=["email-templates"])
 DEFAULT_TEMPLATES = [
     {
         "name": "invoice_email",
-        "subject_template": "{{ doc_label }} #{{ invoice.invoice_number }} from {{ company.company_name }}",
+        "subject_template": "{{ doc_label }} #{{ invoice.invoice_number }} from {{ company.display_name or company.company_name }}",
         "body_template": """<p>Dear {{ customer_name }},</p>
 <p>Please find attached {{ doc_label }} #{{ invoice.invoice_number }} for {{ invoice.total | currency }}.</p>
 <p>Payment is due by {{ invoice.due_date | fdate }}.</p>
 {% if pay_url %}<p><a href="{{ pay_url }}">Pay Online</a></p>{% endif %}
 <p>Thank you for your business.</p>
-<p>{{ company.company_name }}</p>""",
+<p>{{ company.display_name or company.company_name }}</p>""",
         "template_type": "invoice",
+    },
+    # #957: the estimate's Email reads this one, by the fixed name.
+    {
+        "name": "estimate_email",
+        "subject_template": "{{ doc_label }} #{{ estimate.estimate_number }} from {{ company.display_name or company.company_name }}",
+        "body_template": """<p>Dear {{ customer_name }},</p>
+<p>Please find attached {{ doc_label }} #{{ estimate.estimate_number }} for {{ estimate.total | currency }}.</p>
+{% if estimate.expiration_date %}<p>This {{ doc_label | lower }} is good through {{ estimate.expiration_date | fdate }}.</p>{% endif %}
+<p>Thank you for the opportunity.</p>
+<p>{{ company.display_name or company.company_name }}</p>""",
+        "template_type": "estimate",
     },
     {
         "name": "payment_receipt",
-        "subject_template": "Payment Receipt from {{ company.company_name }}",
+        "subject_template": "Payment Receipt from {{ company.display_name or company.company_name }}",
         "body_template": """<p>Dear {{ customer_name }},</p>
 <p>We have received your payment of {{ amount | currency }}. Thank you!</p>
-<p>{{ company.company_name }}</p>""",
+<p>{{ company.display_name or company.company_name }}</p>""",
         "template_type": "payment_receipt",
     },
     {
@@ -47,16 +60,16 @@ DEFAULT_TEMPLATES = [
         "body_template": """<p>Dear {{ customer_name }},</p>
 <p>This is a friendly reminder that {{ doc_label }} #{{ invoice.invoice_number }} for {{ invoice.balance_due | currency }} was due on {{ invoice.due_date | fdate }}.</p>
 <p>Please arrange payment at your earliest convenience.</p>
-<p>{{ company.company_name }}</p>""",
+<p>{{ company.display_name or company.company_name }}</p>""",
         "template_type": "past_due",
     },
     {
         "name": "collection_letter_30",
-        "subject_template": "Payment Reminder — {{ company.company_name }}",
+        "subject_template": "Payment Reminder — {{ company.display_name or company.company_name }}",
         "body_template": """<p>Dear {{ customer_name }},</p>
 <p>Our records indicate that payment of {{ total_due | currency }} is past due. Please review the enclosed statement and remit payment promptly.</p>
 <p>If you have already sent payment, please disregard this notice.</p>
-<p>{{ company.company_name }}</p>""",
+<p>{{ company.display_name or company.company_name }}</p>""",
         "template_type": "collection",
     },
     # Nonprofit: the donor acknowledgment letter (PDF + email). Variables:
@@ -89,9 +102,45 @@ def get_template(template_id: int, db: Session = Depends(get_db)):
 
 
 class _TemplatePreviewRequest(StrictModel):
-    invoice_id: int
+    # An invoice template previews against `invoice_id`; an estimate template
+    # (named `estimate_email` or of type `estimate`, #957) against
+    # `estimate_id`, or the most recent estimate when none is picked.
+    invoice_id: Optional[int] = None
+    estimate_id: Optional[int] = None
+    template_name: str = ""
+    template_type: str = ""
     subject_template: str = ""
     body_template: str = ""
+
+
+def _is_estimate_preview(data: "_TemplatePreviewRequest") -> bool:
+    return (
+        data.template_name == "estimate_email"
+        or data.template_type == "estimate"
+        or (data.estimate_id is not None and data.invoice_id is None)
+    )
+
+
+def _estimate_preview_context(db: Session, data: "_TemplatePreviewRequest", company):
+    from app.models.estimates import Estimate
+    from app.services.email_service import estimate_email_context
+
+    q = db.query(Estimate)
+    if data.estimate_id is not None:
+        est = q.filter(Estimate.id == data.estimate_id).first()
+        if not est:
+            raise HTTPException(status_code=404, detail="Estimate not found")
+    else:
+        est = q.order_by(Estimate.date.desc(), Estimate.id.desc()).first()
+        if not est:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    "There is no estimate to preview against yet. Create an "
+                    "estimate, then preview this template."
+                ),
+            )
+    return estimate_email_context(est, company)
 
 
 @router.post("/preview")
@@ -100,7 +149,8 @@ def preview_template(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    """Render candidate template text against a real invoice, without saving.
+    """Render candidate template text against a real invoice (or, for the
+    `estimate_email` template, a real estimate), without saving.
 
     #140 gave the send dialog a preview of what it is about to send. This is
     the other half: the operator editing `invoice_email` under Settings can
@@ -114,23 +164,31 @@ def preview_template(
         classify_blanks,
         invoice_email_context,
         recording_template_env,
+        render_subject,
     )
     from app.services.payments import enabled_providers
     from app.services.settings_service import get_all_settings
 
-    inv = db.query(Invoice).filter(Invoice.id == data.invoice_id).first()
-    if not inv:
-        raise HTTPException(status_code=404, detail="Invoice not found")
-
     company = get_all_settings(db)
-    pay_url = None
-    if inv.payment_token and enabled_providers(db):
-        pay_url = f"{str(request.base_url).rstrip('/')}/pay/{inv.payment_token}"
+    if _is_estimate_preview(data):
+        ctx = _estimate_preview_context(db, data, company)
+    else:
+        if data.invoice_id is None:
+            raise HTTPException(
+                status_code=400, detail="Choose an invoice to preview against."
+            )
+        inv = db.query(Invoice).filter(Invoice.id == data.invoice_id).first()
+        if not inv:
+            raise HTTPException(status_code=404, detail="Invoice not found")
 
-    ctx = invoice_email_context(inv, company, pay_url=pay_url)
+        pay_url = None
+        if inv.payment_token and enabled_providers(db):
+            pay_url = f"{str(request.base_url).rstrip('/')}/pay/{inv.payment_token}"
+
+        ctx = invoice_email_context(inv, company, pay_url=pay_url)
     env, resolved_to_nothing = recording_template_env()
     try:
-        subject = env.from_string(data.subject_template).render(**ctx)
+        subject = render_subject(env, data.subject_template, ctx)
         body = env.from_string(data.body_template).render(**ctx)
     except (TemplateError, Exception) as exc:
         # Everything here renders text the client supplied: a syntax error, a
@@ -181,7 +239,9 @@ def update_template(
     template = db.query(EmailTemplate).filter(EmailTemplate.id == template_id).first()
     if not template:
         raise HTTPException(status_code=404, detail="Template not found")
-    for key, val in data.model_dump(exclude_unset=True).items():
+    for key, val in reject_null_updates(
+        EmailTemplate, data.model_dump(exclude_unset=True)
+    ).items():
         setattr(template, key, val)
     db.commit()
     db.refresh(template)
@@ -204,7 +264,9 @@ _JINJA_TAG = re.compile(r"(\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\})", re.S)
 def _prose_in_company_words(template_text: str, terms) -> str:
     """Swap the words in the prose and leave every Jinja expression alone —
     `{{ invoice.invoice_number }}` is a variable name, not a sentence, and
-    the first cut turned it into `{{ pledge.invoice_number }}`."""
+    the first cut turned it into `{{ pledge.invoice_number }}`. The same
+    holds for `{{ estimate.estimate_number }}` in `estimate_email` (#957):
+    its document word comes from `{{ doc_label }}`, never from the prose."""
     parts = _JINJA_TAG.split(template_text)
     return "".join(part if i % 2 else terms.text(part) for i, part in enumerate(parts))
 

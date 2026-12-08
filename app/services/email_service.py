@@ -4,7 +4,12 @@
 # ============================================================================
 
 import logging
+import re
 import smtplib
+import ssl
+import time
+import traceback
+from email.utils import getaddresses, parseaddr
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from email.mime.application import MIMEApplication
@@ -34,12 +39,331 @@ def _get_smtp_settings(db: Session) -> dict:
         "smtp_from_email",
         "smtp_from_name",
         "smtp_use_tls",
+        "smtp_always_cc",
+        "smtp_always_bcc",
     ]
     from app.services.settings_service import _maybe_decrypt
 
     rows = db.query(Settings).filter(Settings.key.in_(keys)).all()
     settings = {r.key: _maybe_decrypt(r.key, r.value) for r in rows}
     return settings
+
+
+# Caps on one Cc or Bcc field. 254 is the longest address RFC 5321 lets
+# through; 50 copies is past any real send and keeps a pasted mailing list
+# from going out as one mail (2.30.0 gate, check 20).
+MAX_ADDRESSES = 50
+MAX_ADDRESS_LENGTH = 254
+
+
+# An address the SMTP envelope will take: ASCII local@domain, no spaces or
+# header punctuation. A display name is accepted on input and dropped.
+_ADDR_SPEC = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9.-]+$")
+# The log columns are String(500); a pasted list longer than that is cut
+# there so the send's own log row can never fail the insert on PostgreSQL.
+LOG_ADDRESSES_MAX = 500
+
+
+# One entry of a typed list: a quoted display name may hold a comma, so the
+# split respects quotes. ("Smith, Bob" <bob@x.com>, carol@x.com)
+_ENTRY = re.compile(r'(?:"[^"]*"|[^,])+')
+
+
+def parse_addresses(value) -> tuple:
+    """(kept, rejected): ``value`` is a comma- or semicolon-separated string,
+    or a list, of addresses, each possibly with a display name. Kept entries
+    are bare addr-specs, deduplicated without regard to case, in order;
+    rejected ones are the entries that are not an address (non-ASCII,
+    malformed, or text left over from a header-injection attempt)."""
+    if not value:
+        return [], []
+    pieces = [value] if isinstance(value, str) else [str(v or "") for v in value]
+    entries = []
+    for piece in pieces:
+        # a semicolon is a separator to the people typing it; a CR/LF can
+        # only be an injection attempt, and what it carried is not an address
+        piece = piece.replace("\r", " ").replace("\n", " ").replace(";", ",")
+        entries.extend(" ".join(e.split()) for e in _ENTRY.findall(piece))
+    kept, rejected, seen = [], [], set()
+    for entry in entries:
+        if not entry:
+            continue
+        parsed = getaddresses([entry])
+        addr = parsed[0][1].strip() if len(parsed) == 1 else ""
+        if not _ADDR_SPEC.fullmatch(addr):
+            rejected.append(entry)
+            continue
+        if addr.lower() in seen:
+            continue
+        seen.add(addr.lower())
+        kept.append(addr)
+    return kept, rejected
+
+
+def clean_addresses(value, label: str = "address") -> list:
+    """The usable addresses in ``value`` (see parse_addresses), in order,
+    duplicates and anything that is not an address dropped.
+
+    Raises ValueError, worded for the operator, when the field holds more
+    than MAX_ADDRESSES or an address longer than MAX_ADDRESS_LENGTH;
+    ``label`` names the field in that sentence ("Cc", "Bcc")."""
+    kept = parse_addresses(value)[0]
+    for addr in kept:
+        if len(addr) > MAX_ADDRESS_LENGTH:
+            raise ValueError(
+                f"A {label} address is too long: an email address is at most "
+                f"{MAX_ADDRESS_LENGTH} characters."
+            )
+    if len(kept) > MAX_ADDRESSES:
+        raise ValueError(
+            f"Too many {label} addresses: at most {MAX_ADDRESSES} on one email."
+        )
+    return kept
+
+
+def copy_lists(smtp: dict, cc=None, bcc=None) -> tuple:
+    """The Cc and Bcc lists a send carries: the typed copies merged with the
+    always-copy settings, each list cleaned once more so an address both
+    typed and in Settings is copied once (sb-qa, #611) and the caps apply to
+    the merged list, not the typed one alone (W-52, 2.31.0 gate). Raises
+    ValueError in a sentence naming the field and the limit; a route asks
+    before it renders anything and answers 400 with that sentence."""
+    cc_list = clean_addresses(
+        clean_addresses(cc, "Cc")
+        + clean_addresses(smtp.get("smtp_always_cc", ""), "Cc"),
+        "Cc",
+    )
+    bcc_list = clean_addresses(
+        clean_addresses(bcc, "Bcc")
+        + clean_addresses(smtp.get("smtp_always_bcc", ""), "Bcc"),
+        "Bcc",
+    )
+    return cc_list, bcc_list
+
+
+def bad_addresses(value) -> list:
+    """The pieces of ``value`` that cannot be sent to, for an error message."""
+    return parse_addresses(value)[1]
+
+
+def _clip(text, limit: int = LOG_ADDRESSES_MAX):
+    if text is None or len(text) <= limit:
+        return text
+    return text[: limit - 1] + "…"
+
+
+def _without(addresses: list, taken: list) -> list:
+    """``addresses`` minus any already in ``taken`` (case-insensitive)."""
+    lower = {a.lower() for a in taken}
+    return [a for a in addresses if a.lower() not in lower]
+
+
+def smtp_tls_context() -> ssl.SSLContext:
+    """The context every TLS connection to the mail server is made with:
+    the certificate verified against the system's (or, on the packaged Mac
+    build, the bundled — app/tls_trust.py) authorities, the host name
+    checked, TLS 1.2 at least. There is no setting that loosens it."""
+    context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    return context
+
+
+# One socket wait, and the longest one whole reply may take. smtplib's
+# timeout bounds each read, and a reply may run to any number of "250-…"
+# lines: a server that sends one more often than the timeout would hold a
+# send (and the request, or the batch, behind it) for as long as it liked.
+_SOCKET_TIMEOUT = 30
+_REPLY_TIMEOUT = 60
+
+
+class _ReplyClock:
+    """The reply stream smtplib reads lines from, each read given what is
+    left of the reply's time."""
+
+    def __init__(self, stream, sock, ends: float):
+        self._stream, self._sock, self._ends = stream, sock, ends
+
+    def readline(self, *args):
+        left = self._ends - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("timed out")
+        self._sock.settimeout(min(_SOCKET_TIMEOUT, left))
+        return self._stream.readline(*args)
+
+    def close(self):
+        self._stream.close()
+
+
+_PLAIN_SMTP = smtplib.SMTP
+
+
+class _ReplyBoundSMTP(_PLAIN_SMTP):
+    """smtplib.SMTP with every reply, however many lines, bounded in time
+    (_REPLY_TIMEOUT). A reply that runs over reads as a socket that timed
+    out."""
+
+    def getreply(self):
+        if self.sock is None:
+            return super().getreply()
+        if self.file is None:
+            self.file = self.sock.makefile("rb")
+        stream = self.file
+        self.file = _ReplyClock(stream, self.sock, time.monotonic() + _REPLY_TIMEOUT)
+        try:
+            return super().getreply()
+        finally:
+            # close() and starttls() drop the stream; otherwise it goes
+            # back as it was, and the socket to its usual wait
+            if self.file is not None:
+                self.file = stream
+            if self.sock is not None:
+                try:
+                    self.sock.settimeout(_SOCKET_TIMEOUT)
+                except OSError:
+                    pass
+
+
+def _watch_body(server) -> None:
+    """Sets `server.body_given` True once the whole message has been handed
+    to the server: a connection lost after that may have delivered it.
+    Works on whatever connection a send is made on (smtplib's data() sends
+    the DATA command, then the message)."""
+    send, data = getattr(server, "send", None), getattr(server, "data", None)
+    if not (callable(send) and callable(data)):
+        return
+    sends = [None]
+
+    def watched_send(s):
+        send(s)
+        if sends[0] is not None:
+            sends[0] += 1
+            if sends[0] == 2:
+                server.body_given = True
+
+    def watched_data(msg):
+        sends[0] = 0
+        try:
+            return data(msg)
+        finally:
+            sends[0] = None
+
+    try:
+        server.body_given = False
+        server.send, server.data = watched_send, watched_data
+    except (AttributeError, TypeError):
+        pass
+
+
+# the commands that begin a step of a send, and the name the step is
+# recorded under (EHLO and the HELO that follows a refused EHLO are one)
+_STEPS = {
+    "ehlo": "helo",
+    "helo": "helo",
+    "starttls": "starttls",
+    "auth": "auth",
+    "mail": "mail",
+    "rcpt": "rcpt",
+    "data": "data",
+}
+
+
+def _watch_steps(server) -> None:
+    """Keeps `server.heard`: [the step of the send under way, the reply
+    last read in it]. A server that greeted us and then ended the
+    connection is said to have done that, at that step, and a refusal it
+    gave there before it hung up is not lost. Works on whatever connection
+    a send is made on, as _watch_body does."""
+    putcmd, getreply = getattr(server, "putcmd", None), getattr(
+        server, "getreply", None
+    )
+    if not (callable(putcmd) and callable(getreply)):
+        return
+    heard = ["", None]
+
+    def watched_putcmd(cmd, *args, **kwargs):
+        step = _STEPS.get(str(cmd).strip().lower())
+        answering = heard[0] == "auth" and _reply_code(heard[1]) == 334
+        if step and not answering:
+            # (while the server waits for the rest of a sign-in, what is
+            # sent is an answer to it, whatever it spells)
+            if step != heard[0] or step not in ("helo", "auth"):
+                # each command is judged by its own reply; a sign-in (one
+                # method tried after another) and a greeting (EHLO, then
+                # HELO) are each one step
+                heard[1] = None
+            heard[0] = step
+        return putcmd(cmd, *args, **kwargs)
+
+    def watched_getreply():
+        reply = getreply()
+        heard[1] = reply
+        return reply
+
+    try:
+        server.heard = heard
+        server.putcmd, server.getreply = watched_putcmd, watched_getreply
+    except (AttributeError, TypeError):
+        pass
+
+
+def _reply_code(reply):
+    if isinstance(reply, tuple) and reply and isinstance(reply[0], int):
+        return reply[0]
+    return None
+
+
+def _heard(server):
+    """(step, last reply) as _watch_steps kept them, or ("", None)."""
+    heard = getattr(server, "heard", None)
+    if isinstance(heard, list) and len(heard) == 2 and isinstance(heard[0], str):
+        return heard[0], heard[1]
+    return "", None
+
+
+def _connect(host: str, port: int):
+    """The connection a send is made on. smtplib.SMTP is looked up when
+    called, so whatever stands in for it is used as it is."""
+    made = smtplib.SMTP
+    if made is _PLAIN_SMTP:
+        made = _ReplyBoundSMTP
+    return made(host, port, timeout=_SOCKET_TIMEOUT)
+
+
+def _secure(server: smtplib.SMTP, host: str) -> None:
+    """EHLO → STARTTLS (verified) → EHLO, before anything else is said.
+
+    Raises MailTLSError when the server offers no STARTTLS or the
+    handshake or the certificate check fails; the caller then closes the
+    socket, so neither the login nor the message is ever sent."""
+    from app.services.email_errors import (
+        MailTLSError,
+        no_starttls_text,
+        starttls_refused,
+        tls_failure_text,
+    )
+
+    server.ehlo_or_helo_if_needed()
+    if not server.has_extn("starttls"):
+        logger.warning("Mail server %s did not offer STARTTLS; nothing sent", host)
+        raise MailTLSError(no_starttls_text(host))
+    try:
+        server.starttls(context=smtp_tls_context())
+    except ssl.SSLError as e:
+        # the raw OpenSSL reason, for whoever reads the server log; the
+        # password is not in it (nothing about the login exists yet)
+        logger.warning(
+            "TLS to mail server %s failed (nothing sent): %s: %s",
+            host,
+            type(e).__name__,
+            getattr(e, "verify_message", None) or e,
+        )
+        raise MailTLSError(tls_failure_text(e, host)) from e
+    except smtplib.SMTPResponseException as e:
+        # the reply code alone for the server log; the reply itself is kept
+        # on the email log row, an administrator's
+        logger.warning("Mail server %s refused STARTTLS (%s)", host, e.smtp_code)
+        raise starttls_refused(e, host) from e
+    server.ehlo()
 
 
 def send_email(
@@ -51,8 +375,18 @@ def send_email(
     attachment_name: str = None,
     entity_type: str = None,
     entity_id: int = None,
+    cc=None,
+    bcc=None,
 ) -> bool:
-    """Send an email via SMTP. Returns True on success."""
+    """Send an email via SMTP. Returns True on success.
+
+    ``cc`` and ``bcc`` are addresses (list, or a comma-separated string)
+    copied on this one send. Settings ``smtp_always_cc`` /
+    ``smtp_always_bcc`` are added to every send (#611), so batch sends
+    (statements, collection letters, acknowledgments) carry them too. Cc
+    goes in the headers; Bcc is envelope-only and never written as a
+    header, which is the whole point of a blind copy.
+    """
     smtp = _get_smtp_settings(db)
 
     host = smtp.get("smtp_host", "")
@@ -60,34 +394,73 @@ def send_email(
     user = smtp.get("smtp_user", "")
     password = smtp.get("smtp_password", "")
     from_email = smtp.get("smtp_from_email", user)
-    from_name = smtp.get("smtp_from_name", "Slowbooks Pro")
+    from_name = smtp.get("smtp_from_name", "SlowBooks Pro")
     use_tls = smtp.get("smtp_use_tls", "true").lower() == "true"
 
-    if not host or not from_email:
+    # Sanitize email headers to prevent injection
+    to_email = (to_email or "").replace("\r", "").replace("\n", "").strip()
+    subject = (subject or "").replace("\r", "").replace("\n", " ").strip()
+    # Routes taking typed copies check them first and answer 400; a list
+    # over the cap reaching here (an always-copy setting, a caller that did
+    # not check) is a failed send with the reason logged, never a crash.
+    from app.services.email_errors import (
+        MailLocalError,
+        MailTLSError,
+        RecipientsPartlyRefused,
+        address_letters_error,
+        host_name_error,
+        sign_in_letters_error,
+        stored_text,
+    )
+
+    try:
+        cc_list, bcc_list = copy_lists(smtp, cc, bcc)
+    except ValueError as e:
         log = EmailLog(
             entity_type=entity_type or "",
             entity_id=entity_id or 0,
             recipient=to_email,
             subject=subject,
             status="failed",
-            error_message="SMTP not configured",
+            # copy_lists' own sentence (which field, and the limit)
+            error_message=stored_text(str(e)),
+        )
+        db.add(log)
+        db.commit()
+        return False
+    # An address already receiving the mail is not copied on it again.
+    cc_list = _without(cc_list, [to_email])
+    bcc_list = _without(bcc_list, [to_email] + cc_list)
+    cc_text = ", ".join(cc_list) or None
+    bcc_text = ", ".join(bcc_list) or None
+    log_cc, log_bcc = _clip(cc_text), _clip(bcc_text)
+
+    if not host or not from_email:
+        log = EmailLog(
+            entity_type=entity_type or "",
+            entity_id=entity_id or 0,
+            recipient=to_email,
+            cc=log_cc,
+            bcc=log_bcc,
+            subject=subject,
+            status="failed",
+            error_message=stored_text("SMTP not configured", stage="setup"),
         )
         db.add(log)
         db.commit()
         return False
 
-    # Sanitize email headers to prevent injection
-    to_email = to_email.replace("\r", "").replace("\n", "").strip()
-    subject = subject.replace("\r", "").replace("\n", " ").strip()
-
     msg = MIMEMultipart()
     msg["From"] = f"{from_name} <{from_email}>"
     msg["To"] = to_email
+    if cc_list:
+        msg["Cc"] = cc_text
     msg["Subject"] = subject
     msg.attach(MIMEText(html_body, "html"))
 
     if attachment_bytes and attachment_name:
-        part = MIMEApplication(attachment_bytes, Name=attachment_name)
+        subtype = "pdf" if attachment_name.lower().endswith(".pdf") else "octet-stream"
+        part = MIMEApplication(attachment_bytes, subtype, Name=attachment_name)
         # add_header encodes a name with accents or other letters the RFC
         # 2231 way (filename*=utf-8''…). Setting the header as one string
         # sent "Statement_Łódź Signs.pdf" as an encoded-word covering the
@@ -96,44 +469,141 @@ def send_email(
         msg.attach(part)
 
     server = None
+    signed_in = False
     try:
+        # An SMTP envelope is ASCII: smtplib would fail on such an address
+        # part-way through the conversation with a codec error. Said
+        # before anything is sent, naming the address.
+        unsendable = [
+            a
+            for a in [from_email, to_email] + cc_list + bcc_list
+            if not (parseaddr(a)[1] or a).isascii()
+        ]
+        if unsendable:
+            # each once (Test Email goes from and to one address)
+            raise address_letters_error(list(dict.fromkeys(unsendable)))
+        try:
+            server = _connect(host, port)
+        except UnicodeError:
+            # a host no connection can be made to ("smtp..example.com": an
+            # empty label), which Python reports as a codec error
+            raise host_name_error() from None
+        _watch_body(server)
+        _watch_steps(server)
         if use_tls:
-            server = smtplib.SMTP(host, port, timeout=30)
-            server.starttls()
-        else:
-            server = smtplib.SMTP(host, port, timeout=30)
+            # verified every time; a failure raises before the login below
+            _secure(server, host)
 
         if user and password:
-            server.login(user, password)
+            if not use_tls:
+                server.ehlo_or_helo_if_needed()
+                if not server.has_extn("auth") and server.has_extn("starttls"):
+                    # sign-in is offered only after STARTTLS (Gmail on 587);
+                    # say so rather than "SMTP AUTH extension not supported
+                    # by server." (W-217). Nothing has been sent.
+                    from app.services.email_errors import sign_in_needs_tls_text
 
-        server.sendmail(from_email, [to_email], msg.as_string())
-        server.quit()
+                    raise MailTLSError(sign_in_needs_tls_text(host))
+            try:
+                server.login(user, password)
+            except UnicodeEncodeError:
+                # SMTP sign-in is ASCII: smtplib fails before it sends
+                # anything, and its error names a character of the password
+                raise sign_in_letters_error() from None
+            signed_in = True
+
+        everyone = [to_email] + cc_list + bcc_list
+        refused = server.sendmail(from_email, everyone, msg.as_string())
+        if not isinstance(refused, dict):
+            refused = {}
+        # The server has taken the message (250 after its body): it is sent,
+        # whatever happens at QUIT. A hang-up or a timeout there must not
+        # turn a delivered email into a failed one that gets sent again.
+        try:
+            server.quit()
+        except Exception:
+            try:
+                server.close()
+            except Exception:
+                pass
         server = None
+
+        # sendmail() raises only when EVERY recipient is refused; the ones
+        # refused among others come back in its answer
+        turned_away = {str(a).lower() for a in refused}
+        partly = None
+        if refused:
+            partly = RecipientsPartlyRefused(
+                refused, [a for a in everyone if a.lower() not in turned_away]
+            )
+        if to_email.lower() in turned_away:
+            # the person it was for did not get it: a failed send, though a
+            # copy went out (the row and the sentence say both)
+            raise partly
 
         log = EmailLog(
             entity_type=entity_type or "",
             entity_id=entity_id or 0,
             recipient=to_email,
+            cc=log_cc,
+            bcc=log_bcc,
             subject=subject,
             status="sent",
         )
+        if partly is not None:
+            # sent, with a copy the server refused: recorded on the row, so
+            # the log never reads as if that address received it
+            log.error_message = stored_text(partly)
         db.add(log)
         db.commit()
         return True
 
     except Exception as e:
+        # how far the conversation had got, before anything more is said
+        lost_at, last_reply = _heard(server)
         if server:
             try:
-                server.quit()
+                if isinstance(e, MailTLSError):
+                    server.close()  # say nothing more to an unverified server
+                else:
+                    server.quit()
             except Exception:
                 pass
+        if not isinstance(
+            e,
+            (
+                smtplib.SMTPException,
+                OSError,
+                MailTLSError,
+                MailLocalError,
+                RecipientsPartlyRefused,
+            ),
+        ):
+            # a fault of ours: its kind and where it was raised, for the
+            # server log; never its text, which may quote what it was
+            # working on
+            logger.error(
+                "Email send failed with %s at:\n%s",
+                type(e).__name__,
+                "".join(traceback.format_tb(e.__traceback__)),
+            )
         log = EmailLog(
             entity_type=entity_type or "",
             entity_id=entity_id or 0,
             recipient=to_email,
+            cc=log_cc,
+            bcc=log_bcc,
             subject=subject,
             status="failed",
-            error_message=str(e),
+            # the stage tagged, then the server's reply as readable text
+            # (or the plain cause), never str(e)
+            error_message=stored_text(
+                e,
+                after_body=getattr(server, "body_given", False) is True,
+                signed_in=signed_in,
+                lost_at=lost_at,
+                last_reply=last_reply,
+            ),
         )
         db.add(log)
         db.commit()
@@ -147,10 +617,17 @@ def render_template_from_db(db: Session, template_name: str, context: dict) -> t
     tpl = db.query(EmailTemplate).filter(EmailTemplate.name == template_name).first()
     if tpl:
         env = template_env()
-        subject = env.from_string(tpl.subject_template).render(**context)
+        subject = render_subject(env, tpl.subject_template, context)
         body = env.from_string(tpl.body_template).render(**context)
         return subject, body
     return None, None
+
+
+def render_subject(env, subject_template: str, context: dict) -> str:
+    """A subject is a header, not HTML: rendered in the same sandbox with
+    autoescape off, so "Pike's Plumbing" reaches the Subject line as
+    typed rather than as "Pike&#39;s Plumbing". The body keeps autoescape."""
+    return env.overlay(autoescape=False).from_string(subject_template).render(**context)
 
 
 def template_env():
@@ -285,13 +762,30 @@ def invoice_email_label(invoice, company_settings: dict) -> str:
     return document_label(invoice, terms_for(company_settings))
 
 
+def customer_facing_company(company_settings: dict) -> dict:
+    """The company as a customer-facing email may name it (#679): secrets
+    redacted, and `company_name` reading the display name when one is set,
+    so a template saved before the setting existed, written as
+    `{{ company.company_name }}`, says the trade name on an invoice email
+    without the operator editing every saved template. The legal name stays
+    under `legal_name`; the tax and payroll forms never use this."""
+    from app.services.settings_service import redact_secrets
+
+    company = dict(redact_secrets(company_settings))
+    legal = company.get("company_name", "")
+    company["legal_name"] = legal
+    display = (company.get("display_name") or "").strip()
+    if display:
+        company["company_name"] = display
+    return company
+
+
 def invoice_email_context(invoice, company_settings: dict, pay_url: str = None) -> dict:
     """What a saved `invoice_email` template can reference.
 
     Kept in one place so the preview and the send cannot drift — the reason
     they could before is that there was no shared renderer at all.
     """
-    from app.services.settings_service import redact_secrets
     from app.services.terminology import terms_for
 
     terms = terms_for(company_settings)
@@ -303,7 +797,7 @@ def invoice_email_context(invoice, company_settings: dict, pay_url: str = None) 
         # would dump every decrypted credential into an email addressed to
         # whoever the sender chooses. Redacted at the point the context is
         # built, so no caller can forget.
-        "company": redact_secrets(company_settings),
+        "company": customer_facing_company(company_settings),
         "customer_name": (
             invoice.customer.name if invoice.customer else terms("Customer")
         ),
@@ -358,7 +852,13 @@ def render_invoice_email_parts(
     not only nonprofit installs (#140, third part).
     """
     ctx = invoice_email_context(invoice, company_settings, pay_url=pay_url)
-    default_subject = f"{ctx['doc_label']} #{invoice.invoice_number}"
+    # The subject names the company as the seeded template does (2.31.5
+    # gate, NEW-200 / C-1): a company that never loaded the default
+    # templates sent "Invoice #1001" with no name.
+    company_name = ctx["company"].get("company_name") or ""
+    default_subject = f"{ctx['doc_label']} #{invoice.invoice_number}" + (
+        f" from {company_name}" if company_name else ""
+    )
 
     body = None
     tpl_subject = None
@@ -381,6 +881,72 @@ def render_invoice_email_parts(
     return (subject or tpl_subject or default_subject), _note_paragraph(note) + body
 
 
+def estimate_email_context(estimate, company_settings: dict) -> dict:
+    """What a saved `estimate_email` template can reference (#957).
+
+    The invoice context's shape, for an estimate: the preview and the send
+    both build it here so they cannot drift. No `pay_url` — an estimate is
+    not paid online.
+    """
+    from app.services.terminology import terms_for
+
+    terms = terms_for(company_settings)
+    return {
+        "estimate": estimate,
+        "est": estimate,  # the PDF template's name for it
+        # GHSA-c3v4-f43f-4wqm: redacted here, never the raw settings.
+        "company": customer_facing_company(company_settings),
+        "customer_name": (
+            estimate.customer.name if estimate.customer else terms("Customer")
+        ),
+        # "Estimate" is a protected word in every vocabulary (construction
+        # keeps it, as the PDF's title does); terms() is asked anyway so a
+        # future vocabulary that renames it is honoured in one place.
+        "doc_label": terms("Estimate"),
+        "terms": terms,
+    }
+
+
+def render_estimate_email_parts(
+    db, estimate, company_settings: dict, note: str = None
+) -> tuple[str, str]:
+    """(subject, html_body) for an estimate email (#957).
+
+    The saved template named `estimate_email` under Settings -> Email
+    Templates is used when one exists; otherwise, or when it fails to
+    render, the fixed sentences estimates have sent since 2.31.11. The
+    operator's note is prepended either way, as on an invoice.
+    """
+    import html as _html
+
+    ctx = estimate_email_context(estimate, company_settings)
+    company_name = (ctx["company"].get("company_name") or "").strip()
+    default_subject = f"{ctx['doc_label']} #{estimate.estimate_number}" + (
+        f" from {company_name}" if company_name else ""
+    )
+
+    body = None
+    tpl_subject = None
+    if db is not None:
+        try:
+            tpl_subject, tpl_body = render_template_from_db(db, "estimate_email", ctx)
+            if tpl_body:
+                body = tpl_body
+        except Exception:
+            # A saved template with a bad expression must not stop the mail
+            # going out; fall through to the built-in sentences.
+            logger.exception("saved estimate_email template failed to render")
+            tpl_subject = None
+
+    if body is None:
+        body = (
+            f"<p>Please find {_html.escape(ctx['doc_label'].lower())} "
+            f"#{_html.escape(str(estimate.estimate_number))} attached.</p>"
+        ) + (f"<p>{_html.escape(company_name)}</p>" if company_name else "")
+
+    return (tpl_subject or default_subject), _note_paragraph(note) + body
+
+
 def render_invoice_email(
     invoice, company_settings: dict, pay_url: str = None, note: str = None, db=None
 ) -> str:
@@ -399,7 +965,10 @@ def _fallback_invoice_body(invoice, company_settings: dict, ctx: dict) -> str:
     import html as _html
 
     customer_name = _html.escape(ctx["customer_name"])
-    company_name = _html.escape(company_settings.get("company_name", "Our Company"))
+    company_name = _html.escape(
+        company_settings.get("display_name")
+        or company_settings.get("company_name", "Our Company")
+    )
     invoice_number = _html.escape(str(invoice.invoice_number))
     doc_label = ctx["doc_label"]
     thanks = (

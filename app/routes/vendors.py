@@ -1,28 +1,57 @@
 from datetime import date
-from decimal import Decimal
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.models.bills import Bill, BillPayment, BillStatus
 from app.models.contacts import Vendor
 from app.schemas.contacts import VendorCreate, VendorUpdate, VendorResponse
-from app.routes._helpers import get_or_404
+from app.routes._helpers import get_or_404, reject_null_updates
 from app.services.contact_balances import ZERO, vendor_balances
 from app.services.duplicate_detection import find_duplicates
 from app.services.form_1099 import clear_type_unless_1099
+from app.services.vendor_bank_rule import set_vendor_rule, vendor_rules
+from app.services.vendor_payments import bank_entries_for, vendor_payment_history
 
 router = APIRouter(prefix="/api/vendors", tags=["vendors"])
+
+
+def clear_sub_fields_unless_sub(vendor: Vendor) -> None:
+    """The license and certificate-of-insurance fields describe a
+    subcontractor; on any other vendor they are cleared rather than kept
+    as data the forms would never show (mirrors clear_type_unless_1099)."""
+    if vendor.vendor_type != "sub":
+        vendor.license_number = None
+        vendor.coi_carrier = None
+        vendor.coi_policy_number = None
+        vendor.coi_expires = None
+
+
+def nec_for_sub(vendor: Vendor) -> None:
+    """Turn on 1099-NEC when a vendor is first marked a Sub — a sub's labor
+    is reportable — but only when its 1099 type is still blank, so a Sub
+    already on 1099-MISC (or INT/DIV) keeps it. Call this on the transition
+    into Sub, never on every write: an incorporated Sub taken off 1099 later
+    must stay off. Mirrors the vendor form's toggleSubFields (#431)."""
+    if vendor.vendor_type == "sub" and not vendor.vendor_1099_type:
+        vendor.is_1099_vendor = True
+        vendor.vendor_1099_type = "NEC"
 
 
 def _responses(db: Session, vendors: list[Vendor]) -> list[VendorResponse]:
     """The vendors with what is owed to each, summed from the open bills,
     credits and unapplied payments (Vendor.balance is never written)."""
     balances = vendor_balances(db, [v.id for v in vendors])
+    rules = vendor_rules(db, [v.id for v in vendors])
     out = []
     for v in vendors:
         resp = VendorResponse.model_validate(v)
         resp.balance = balances.get(v.id, ZERO)
+        if v.id in rules:
+            resp.bank_feed_rule = True
+            resp.bank_rule_id = rules[v.id].id
         out.append(resp)
     return out
 
@@ -43,8 +72,16 @@ def list_vendors(
         q = q.filter(Vendor.is_active)
     if inactive_only:  # the list page's Inactive view (#210)
         q = q.filter(Vendor.is_active.is_(False))
-    if search:
-        q = q.filter(Vendor.name.ilike(f"%{search}%"))
+    if search:  # name, company, email or phone, as the list's box filters (#569)
+        like = f"%{search}%"
+        q = q.filter(
+            or_(
+                Vendor.name.ilike(like),
+                Vendor.company.ilike(like),
+                Vendor.email.ilike(like),
+                Vendor.phone.ilike(like),
+            )
+        )
     return _responses(db, q.order_by(Vendor.name).all())
 
 
@@ -81,8 +118,18 @@ def create_vendor(
                 },
             )
     vendor = Vendor(**data.model_dump())
+    # A new vendor marked a Sub turns on 1099-NEC, unless the client set the
+    # 1099 answer itself — the form always does, and an API caller may say
+    # "false" for an incorporated sub. Only an API create that leaves the
+    # 1099 answer out gets the default.
+    if "is_1099_vendor" not in data.model_dump(exclude_unset=True):
+        nec_for_sub(vendor)
     clear_type_unless_1099(vendor)
+    clear_sub_fields_unless_sub(vendor)
     db.add(vendor)
+    if data.bank_feed_rule:
+        db.flush()
+        set_vendor_rule(db, vendor, True)
     db.commit()
     db.refresh(vendor)
     return _response(db, vendor)
@@ -91,9 +138,19 @@ def create_vendor(
 @router.put("/{vendor_id}", response_model=VendorResponse)
 def update_vendor(vendor_id: int, data: VendorUpdate, db: Session = Depends(get_db)):
     vendor = get_or_404(db, Vendor, vendor_id)
-    for key, val in data.model_dump(exclude_unset=True).items():
+    was_sub = vendor.vendor_type == "sub"
+    update_data = reject_null_updates(Vendor, data.model_dump(exclude_unset=True))
+    for key, val in update_data.items():
         setattr(vendor, key, val)
+    # Marking a vendor a Sub for the first time turns on 1099-NEC (blank type
+    # only). Re-saving a Sub, or saving one with 1099 deliberately off, is
+    # left alone — the rule fires on the transition, not on every write.
+    if "vendor_type" in update_data and not was_sub:
+        nec_for_sub(vendor)
     clear_type_unless_1099(vendor)
+    clear_sub_fields_unless_sub(vendor)
+    if data.bank_feed_rule is not None:
+        set_vendor_rule(db, vendor, data.bank_feed_rule)
     db.commit()
     db.refresh(vendor)
     return _response(db, vendor)
@@ -107,55 +164,111 @@ def delete_vendor(vendor_id: int, db: Session = Depends(get_db)):
     return {"message": "Vendor deactivated"}
 
 
-@router.get("/{vendor_id}/payments/csv")
-def vendor_payments_csv(
+@router.get("/{vendor_id}/bank-entries")
+def vendor_bank_entries(
     vendor_id: int,
     start_date: date | None = Query(default=None),
     end_date: date | None = Query(default=None),
     db: Session = Depends(get_db),
 ):
-    """The vendor's payments as a CSV, with a paid-to-date total (#335):
-    what a client asks for ("how much have we paid them this year")."""
-    import csv
-    import io
+    """What was paid to this vendor straight from a bank or card account
+    — lines added from a bank feed (#491) — newest first. The page reads
+    them through the payment history now (#569); kept for API readers."""
+    get_or_404(db, Vendor, vendor_id)
+    return list(reversed(bank_entries_for(db, vendor_id, start_date, end_date)))
 
-    from fastapi.responses import Response
 
-    from app.models.bills import BillPayment
+@router.get("/{vendor_id}/summary")
+def vendor_summary(vendor_id: int, db: Session = Depends(get_db)):
+    """What Enter Bill shows beside the form once a vendor is picked (#601):
+    what is owed (the same figure as the vendor page and A/P aging), the last
+    five bills and payments, and the vendor's notes."""
+    vendor = get_or_404(db, Vendor, vendor_id)
+    bills = (
+        db.query(Bill)
+        .filter(Bill.vendor_id == vendor_id, Bill.status != BillStatus.VOID)
+        .order_by(Bill.date.desc(), Bill.id.desc())
+        .limit(5)
+        .all()
+    )
+    payments = (
+        db.query(BillPayment)
+        .filter(BillPayment.vendor_id == vendor_id, BillPayment.is_voided.is_(False))
+        .order_by(BillPayment.date.desc(), BillPayment.id.desc())
+        .limit(5)
+        .all()
+    )
+    return {
+        "vendor_id": vendor.id,
+        "name": vendor.name,
+        "balance": str(vendor_balances(db, [vendor_id]).get(vendor_id, ZERO)),
+        "notes": vendor.notes,
+        "is_1099_vendor": bool(vendor.is_1099_vendor),
+        "bills": [
+            {
+                "id": b.id,
+                "date": b.date.isoformat(),
+                "bill_number": b.bill_number,
+                "total": str(b.total or ZERO),
+                "balance_due": str(b.balance_due or ZERO),
+                "status": b.status.value if b.status else None,
+            }
+            for b in bills
+        ],
+        "payments": [
+            {
+                "id": p.id,
+                "date": p.date.isoformat(),
+                "amount": str(p.amount),
+                "method": p.method,
+                "check_number": p.check_number,
+            }
+            for p in payments
+        ],
+    }
+
+
+@router.get("/{vendor_id}/payment-history")
+def vendor_payment_history_route(
+    vendor_id: int,
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """Every bill payment, direct expense and bank-feed entry to the vendor
+    (#569), oldest first with a running total, subtotals by kind, and the
+    all-time total beside the range's. No dates is year to date; one date
+    leaves the other side open."""
+    get_or_404(db, Vendor, vendor_id)
+    if start_date is None and end_date is None:
+        today = date.today()
+        start_date, end_date = date(today.year, 1, 1), today
+    out = vendor_payment_history(db, vendor_id, start_date, end_date)
+    out["all_time"] = vendor_payment_history(db, vendor_id)["total"]
+    return out
+
+
+@router.get("/{vendor_id}/payments/csv")
+def vendor_payments_csv(
+    request: Request,
+    vendor_id: int,
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """The vendor's payment history as a CSV (#335, #569), through the CSV
+    export service: what a client asks for ("how much have we paid them
+    this year"). No dates is all time; the page sends its range."""
+    from app.routes.csv import _csv_response
+    from app.services.csv_export import export_vendor_payments
+    from app.services.request_utils import file_name
 
     vendor = get_or_404(db, Vendor, vendor_id)
-    q = db.query(BillPayment).filter(BillPayment.vendor_id == vendor_id)
-    if start_date:
-        q = q.filter(BillPayment.date >= start_date)
-    if end_date:
-        q = q.filter(BillPayment.date <= end_date)
-    payments = q.order_by(BillPayment.date, BillPayment.id).all()
-    out = io.StringIO()
-    w = csv.writer(out, lineterminator="\n")
-    w.writerow(["Vendor", vendor.name])
-    w.writerow(["Period", f"{start_date or 'start'} to {end_date or 'today'}"])
-    w.writerow([])
-    w.writerow(["Date", "Method", "Check #", "Amount", "Paid from", "Notes", "Voided"])
-    total = Decimal("0")
-    for p in payments:
-        amount = Decimal(str(p.amount or 0))
-        if not p.is_voided:
-            total += amount
-        w.writerow(
-            [
-                p.date.isoformat(),
-                p.method or "",
-                p.check_number or "",
-                f"{amount:.2f}",
-                (p.pay_from_account.name if p.pay_from_account else ""),
-                (p.notes or "").replace("\n", " "),
-                "yes" if p.is_voided else "",
-            ]
-        )
-    w.writerow(["", "", "Total paid", f"{total:.2f}", "", "", ""])
-    slug = "".join(ch if ch.isalnum() else "_" for ch in vendor.name)[:40]
-    return Response(
-        out.getvalue(),
-        media_type="text/csv",
-        headers={"Content-Disposition": f'attachment; filename="Payments_{slug}.csv"'},
+    # content_disposition makes the name safe for the header (ASCII fallback
+    # plus filename*=UTF-8''…), so a non-Latin-1 vendor ("Łódź Supply") no
+    # longer 500s; request lets the desktop shim get its inline header.
+    return _csv_response(
+        export_vendor_payments(db, vendor_id, start_date, end_date),
+        file_name("Payments", vendor.name) + ".csv",
+        request,
     )

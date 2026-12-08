@@ -26,9 +26,13 @@ const VendorsPage = {
                 <button class="btn btn-primary" onclick="VendorsPage.showForm()" style="margin-top:10px;">+ Create your first vendor</button>
             </div>`;
         } else {
+            // a contractor's list shows which vendors are subs and when each
+            // certificate of insurance runs out
+            const subs = Terms.isConstruction();
             html += `<div class="table-container"><table>
                 <thead><tr>
                     <th scope="col">Name</th><th scope="col">Company</th><th scope="col">Phone</th><th scope="col">Email</th>
+                    ${subs ? '<th scope="col">Sub</th><th scope="col">COI expires</th>' : ''}
                     <th scope="col" class="amount">Balance</th><th scope="col">Actions</th>
                 </tr></thead><tbody>`;
             for (const v of vendors) {
@@ -41,6 +45,7 @@ const VendorsPage = {
                     <td>${escapeHtml(v.company) || ''}</td>
                     <td>${escapeHtml(v.phone) || ''}</td>
                     <td>${escapeHtml(v.email) || ''}</td>
+                    ${subs ? `<td>${v.vendor_type === 'sub' ? '<span class="badge badge-sent">Sub</span>' : ''}</td><td>${VendorsPage.coiCell(v)}</td>` : ''}
                     <td class="amount">${formatCurrency(v.balance)}</td>
                     <td class="actions">
                         <button class="btn btn-sm btn-secondary" onclick="event.stopPropagation(); VendorsPage.showForm(${v.id})">Edit</button>
@@ -51,6 +56,17 @@ const VendorsPage = {
             html += `</tbody></table></div>`;
         }
         return html;
+    },
+
+    // A sub's COI expiry for the list: red once past (or with no date),
+    // amber within 30 days, else plain. Blank for a vendor that is not a sub.
+    coiCell(v) {
+        if (v.vendor_type !== 'sub') return '';
+        if (!v.coi_expires) return '<span style="color:var(--text-danger)" title="No certificate of insurance date on file">None on file</span>';
+        const days = Math.floor((new Date(v.coi_expires + 'T00:00:00') - new Date(new Date().toDateString())) / 86400000);
+        const color = days < 0 ? 'var(--text-danger)' : (days <= 30 ? '#b26a00' : 'inherit');
+        const note = days < 0 ? ` (expired ${-days} day${days === -1 ? '' : 's'} ago)` : (days <= 30 ? ` (${days} day${days === 1 ? '' : 's'})` : '');
+        return `<span style="color:${color}" title="Certificate of insurance expires ${escapeHtml(v.coi_expires)}">${formatDate(v.coi_expires)}${note}</span>`;
     },
 
     // The search box narrows the list as you type (#335): name, company,
@@ -72,16 +88,18 @@ const VendorsPage = {
     // Row-click destination, the mirror of CustomersPage.showDetails: what
     // we know about the vendor on one screen — contact, address, terms, the
     // default account, 1099, NOTES (editable inline), what's owed, the last
-    // 10 bills, the last 10 payments, and credits not applied yet.
+    // 10 bills, the payment history (#569), and credits not applied yet.
     async showDetails(id) {
-        let vendor, bills, payments, credits, accounts;
+        let vendor, bills, credits, accounts, history;
         try {
-            [vendor, bills, payments, credits, accounts] = await Promise.all([
+            [vendor, bills, credits, accounts, history] = await Promise.all([
                 API.get(`/vendors/${id}`),
                 fetchAllPages(`/bills?vendor_id=${id}`).catch(() => []),
-                API.get(`/bill-payments?vendor_id=${id}`).catch(() => []),
                 API.get(`/vendor-credits?vendor_id=${id}`).catch(() => []),
                 API.get('/accounts').catch(() => []),
+                // every payment to the vendor, year to date (#569): bill
+                // payments, direct expenses and bank-feed entries (#491)
+                API.get(`/vendors/${id}/payment-history`).catch(() => null),
             ]);
         } catch (err) {
             toast(err.message, 'error');
@@ -94,9 +112,9 @@ const VendorsPage = {
             vendor.country && vendor.country !== 'CA' ? vendor.country : '',  // bsq: domestic is Canada
         ].filter(Boolean).join('\n');
         const acct = accounts.find(a => a.id === vendor.default_expense_account_id);
-        const acctLabel = acct ? `${acct.account_number ? acct.account_number + ' - ' : ''}${acct.name}` : '';
+        const acctLabel = acct ? accountWords(acct) : '';
 
-        // -- Bills + payments — last 10 each, newest first, click-through --
+        // -- Bills — last 10, newest first, click-through --
         // a row opens the document at its own address, the page's address
         // kept behind it so Back returns here with focus on the link
         // (NEW-38's rule, the vendor's side; NEW-23 review); the row is
@@ -112,20 +130,6 @@ const VendorsPage = {
                 <td class="amount">${formatCurrency(b.total)}</td>
                 <td class="amount">${formatCurrency(b.balance_due)}</td>
             </tr>`).join('');
-        const payRows = payments.slice(0, 10).map(p =>
-            `<tr style="cursor:pointer" onclick="${hop(`#/bill-payments/${p.id}`)}">
-                <td>${rowLink(`#/bill-payments/${p.id}`, `bill-payment:${p.id}`, formatDate(p.date))}</td>
-                <td>${escapeHtml(p.method || '')}${p.is_voided ? ' <span style="color:var(--text-danger)">(void)</span>' : ''}</td>
-                <td>${escapeHtml(p.check_number || '')}</td>
-                <td class="amount">${formatCurrency(p.amount)}</td>
-            </tr>`).join('');
-
-        // -- Credits the vendor owes us, not yet applied to a bill --
-        // paid to date (#335): this year and all time, voided payments aside
-        const thisYear = String(new Date().getFullYear());
-        const live = payments.filter(p => !p.is_voided);
-        const paidAllTime = live.reduce((sum, p) => sum + parseFloat(p.amount || 0), 0);
-        const paidThisYear = live.filter(p => String(p.date || '').startsWith(thisYear)).reduce((sum, p) => sum + parseFloat(p.amount || 0), 0);
         const open = credits.filter(c => c.status !== 'void' && parseFloat(c.balance_remaining) > 0);
         const creditsHtml = open.length === 0 ? '' : `
             <div style="margin-bottom:14px">
@@ -208,6 +212,7 @@ const VendorsPage = {
                     </table>`}
             </div>
 
+<<<<<<< HEAD
             <!-- recent payments -->
             <div>
                 <h4 style="font-size:11px;text-transform:uppercase;color:var(--text-muted);margin:0 0 4px 0">Recent payments (${payments.length})</h4>
@@ -219,11 +224,87 @@ const VendorsPage = {
                         <tbody>${payRows}</tbody>
                     </table>`}
             </div>`;
+=======
+            <!-- payment history (#569): the three kinds in one list -->
+            <div id="vend-history-${id}">${VendorsPage._historyHtml(id, history)}</div>`;
+>>>>>>> v2.32.3
 
         // The page's own address (#/vendors/3, App.routes): Back from a
         // report opened below returns here, a reload keeps the page.
-        openModal(`Vendor — ${vendor.name}`, html);
+        openModal(`Vendor — ${vendor.name}`, html + (typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('vendor', vendor.id)));
         App.documentAddress(`#/vendors/${vendor.id}`);  // after the dialog: it marks it as its own
+    },
+
+    // Payment history (#569): every bill payment, direct expense and bank
+    // or card entry to the vendor in the range, oldest first with a running
+    // total, voided rows marked and left out of the totals. The range is
+    // year to date until changed; Export CSV carries the same range through
+    // the CSV export service. "Paid this year" reads so only while the range
+    // is the default, else it names the dates.
+    _KINDS: { bill_payment: 'Bill payment', expense: 'Expense', bank_entry: 'Bank entry' },
+
+    _historyHtml(id, h) {
+        const head = 'font-size:11px;text-transform:uppercase;color:var(--text-muted);margin:0 0 4px 0';
+        if (!h) {
+            return `<h4 style="${head}">Payment history</h4>
+                <p style="color:var(--text-muted);font-size:13px;margin:0">Could not load the payments.</p>`;
+        }
+        const rows = h.rows || [];
+        const start = h.start_date || '', end = h.end_date || '';
+        const today = new Date();
+        const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        const ytd = start === `${today.getFullYear()}-01-01` && end === iso(today);
+        const label = ytd ? 'this year'
+            : start && end ? `${formatDate(start)} to ${formatDate(end)}`
+            : start ? `from ${formatDate(start)}` : end ? `through ${formatDate(end)}` : 'all time';
+        const csv = `/api/vendors/${id}/payments/csv?start_date=${encodeURIComponent(start)}&end_date=${encodeURIComponent(end)}`;
+        const hop = (href) => `ReportsPage._leaveFrom(this);closeModal({ keepAddress: true });App.navigate('${href}')`;
+        const body = rows.map(r => {
+            const href = (r.link || '').replace(/^\/(?=#)/, '');
+            const words = escapeHtml([r.reference, r.memo].filter(Boolean).join(' · '));
+            return `<tr style="cursor:pointer${r.is_voided ? ';opacity:.6' : ''}" onclick="${hop(href)}">
+                <td><a href="${href}" data-row-key="${r.kind}:${r.id}" style="color:var(--text-link); text-decoration:none;" onclick="event.preventDefault()">${formatDate(r.date)}</a></td>
+                <td>${VendorsPage._KINDS[r.kind] || escapeHtml(r.kind)}${r.kind === 'bill_payment' && r.method ? ` <span style="color:var(--text-muted)">${escapeHtml(r.method)}</span>` : ''}${r.is_voided ? ' <span style="color:var(--text-danger)">(void)</span>' : ''}</td>
+                <td>${escapeHtml(r.paid_from || '')}</td>
+                <td>${words}</td>
+                <td class="amount">${formatCurrency(r.amount)}</td>
+                <td class="amount">${r.is_voided ? '' : formatCurrency(r.running_total)}</td>
+            </tr>`;
+        }).join('');
+        return `
+            <h4 style="${head}">Payment history (${rows.length})</h4>
+            <div role="group" aria-label="Payment history range" style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px;margin:0 0 6px 0">
+                <label>From <input type="date" id="vend-hist-from-${id}" value="${escapeHtml(start)}" style="font-size:12px"></label>
+                <label>To <input type="date" id="vend-hist-to-${id}" value="${escapeHtml(end)}" style="font-size:12px"></label>
+                <button type="button" class="btn btn-sm btn-secondary" onclick="VendorsPage._reloadHistory(${id})">Show</button>
+                <a class="btn btn-sm btn-secondary" href="${csv}" download>Export CSV</a>
+            </div>
+            <p style="font-size:12px; margin:0 0 6px 0;">Paid ${escapeHtml(label)}: <strong>${formatCurrency(h.total)}</strong> &middot; all time: <strong>${formatCurrency(h.all_time)}</strong></p>
+            ${rows.length === 0 ? '<p style="color:var(--text-muted);font-size:13px;margin:0">No payments yet</p>' : `
+            <table class="data-table" style="font-size:12px">
+                <thead><tr><th scope="col">Date</th><th scope="col">Type</th><th scope="col">Paid from</th><th scope="col">Ref / memo</th><th scope="col" class="amount">Amount</th><th scope="col" class="amount">Running total</th></tr></thead>
+                <tbody>${body}</tbody>
+            </table>`}`;
+    },
+
+    async _reloadHistory(id) {
+        const box = document.getElementById(`vend-history-${id}`);
+        if (!box) return;
+        const from = document.getElementById(`vend-hist-from-${id}`);
+        const to = document.getElementById(`vend-hist-to-${id}`);
+        const q = [];
+        if (from && from.value) q.push(`start_date=${from.value}`);
+        if (to && to.value) q.push(`end_date=${to.value}`);
+        let h = null;
+        try {
+            h = await API.get(`/vendors/${id}/payment-history${q.length ? '?' + q.join('&') : ''}`);
+        } catch (err) {
+            toast(err.message, 'error');
+            return;
+        }
+        box.innerHTML = VendorsPage._historyHtml(id, h);
+        const btn = box.querySelector('button');
+        if (btn) btn.focus();
     },
 
     // Reports for this vendor (#238), each through the report's own address
@@ -294,11 +375,18 @@ const VendorsPage = {
     },
 
     async showForm(id = null) {
+        // 1099 is off by default for every new vendor (a lumber yard or the
+        // power company is not reportable); marking a vendor a Sub turns it
+        // on — see toggleSubFields (#431).
         let v = { name:'', company:'', email:'', phone:'', fax:'', website:'',
             address1:'', address2:'', city:'', state:'', zip:'', country:'CA',
             terms:'Net 30', tax_id:'', account_number:'', default_expense_account_id:'',
-            is_1099_vendor:false, vendor_1099_type:'', w9_on_file:false, notes:'' };
+            is_1099_vendor:false, vendor_1099_type:'', w9_on_file:false,
+            vendor_type:'', license_number:'', coi_carrier:'', coi_policy_number:'', coi_expires:'',
+            notes:'' };
         if (id) v = await API.get(`/vendors/${id}`);
+        // the terms list (#664); the vendor's own terms stay offered
+        await PaymentTerms.load();
 
         // Cost of goods too: a flour mill or a panel supplier is bought
         // against 5100 Materials Cost, not an expense (W-L18, F8).
@@ -340,15 +428,18 @@ const VendorsPage = {
                 <div class="form-grid" style="margin-top:16px;">
                     <div class="form-group"><label>Terms</label>
                         <select name="terms">
-                            ${['Net 15','Net 30','Net 45','Net 60','Due on Receipt'].map(t =>
-                                `<option ${v.terms===t?'selected':''}>${t}</option>`).join('')}
+                            ${PaymentTerms.optionsHtml(v.terms)}
                         </select></div>
                     <div class="form-group"><label>Business Number (BN)</label>
                         <input name="tax_id" value="${escapeHtml(v.tax_id || '')}"></div>
                     <div class="form-group"><label>Account #</label>
                         <input name="account_number" value="${escapeHtml(v.account_number || '')}"></div>
                     <div class="form-group"><label>Default Expense or COGS Account</label>
-                        <select name="default_expense_account_id"><option value="">-- None --</option>${acctOpts}</select></div>
+                        <select name="default_expense_account_id" onchange="VendorsPage.bankRuleAccountChanged(this)"><option value="">-- None --</option>${acctOpts}</select></div>
+                    <div class="form-group"><label for="vendor-bank-rule">Bank feed ${hint(v.default_expense_account_id ? 'A bank rule: a statement line whose payee has this vendor\'s name is categorised to that account and added for this vendor.' : 'Choose the default account first.', 'Bank feed', 'vendor-bank-rule-hint')}</label>
+                        <label style="font-weight:normal; display:flex; gap:6px; align-items:flex-start;">
+                            <input type="checkbox" id="vendor-bank-rule" name="bank_feed_rule" value="true" ${v.bank_feed_rule ? 'checked' : ''} ${v.default_expense_account_id ? '' : 'disabled'} aria-describedby="vendor-bank-rule-hint">
+                            <span>Lines from this payee post to the default account</span></label></div>
                     ${id ? `<div class="form-group"><label>Status</label>
                         <select name="is_active" title="An inactive vendor keeps its history but leaves the pickers on bills, expenses and orders">
                             <option value="true" ${v.is_active !== false ? 'selected' : ''}>Active</option>
@@ -357,6 +448,23 @@ const VendorsPage = {
                     <div class="form-group full-width"><label>Notes</label>
                         <textarea name="notes">${escapeHtml(v.notes || '')}</textarea></div>
                 </div>
+                ${(Terms.isConstruction() || v.vendor_type) ? `
+                <h3 style="margin:16px 0 8px; font-size:14px; color:var(--gray-600);">Trade license and insurance</h3>
+                <div class="form-grid">
+                    <div class="form-group"><label>${T('Subcontractor')}</label>
+                        <select name="vendor_type" onchange="VendorsPage.toggleSubFields(this)" title="A subcontractor carries a trade license and a certificate of insurance">
+                            <option value="" ${v.vendor_type !== 'sub' ? 'selected' : ''}>No</option>
+                            <option value="sub" ${v.vendor_type === 'sub' ? 'selected' : ''}>Yes</option>
+                        </select></div>
+                    <div class="form-group sub-field" ${v.vendor_type === 'sub' ? '' : 'hidden'}><label>License #</label>
+                        <input name="license_number" maxlength="100" value="${escapeHtml(v.license_number || '')}"></div>
+                    <div class="form-group sub-field" ${v.vendor_type === 'sub' ? '' : 'hidden'}><label>Insurance Carrier</label>
+                        <input name="coi_carrier" maxlength="200" value="${escapeHtml(v.coi_carrier || '')}"></div>
+                    <div class="form-group sub-field" ${v.vendor_type === 'sub' ? '' : 'hidden'}><label>Policy #</label>
+                        <input name="coi_policy_number" maxlength="100" value="${escapeHtml(v.coi_policy_number || '')}"></div>
+                    <div class="form-group sub-field" ${v.vendor_type === 'sub' ? '' : 'hidden'}><label>Insurance Expires</label>
+                        <input name="coi_expires" type="date" value="${escapeHtml(v.coi_expires || '')}"></div>
+                </div>` : ''}
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">${id ? 'Update' : 'Create'} Vendor</button>
@@ -375,14 +483,45 @@ const VendorsPage = {
         if (!on) type.value = '';
     },
 
+    // The license and COI fields describe a subcontractor only: they show
+    // under "Yes" and hide otherwise. Marking a vendor a Sub makes it a
+    // 1099-NEC vendor (a sub's labor is reportable) — but only when the
+    // 1099 type is still blank, so a Sub already on MISC is not switched
+    // silently; turning it off clears the four fields so a hidden input
+    // does not submit stale data (#431).
+    toggleSubFields(select) {
+        const on = select.value === 'sub';
+        const form = select.form;
+        if (!form) return;
+        form.querySelectorAll('.sub-field').forEach(el => { el.hidden = !on; });
+        if (on) {
+            const type = form.elements.namedItem('vendor_1099_type');
+            if (type && !type.value) {
+                const is1099 = form.elements.namedItem('is_1099_vendor');
+                if (is1099) { is1099.value = 'true'; VendorsPage.toggle1099Type(is1099); }
+                type.value = 'NEC';
+            }
+        } else {
+            ['license_number', 'coi_carrier', 'coi_policy_number', 'coi_expires'].forEach(n => {
+                const el = form.elements.namedItem(n);
+                if (el) el.value = '';
+            });
+        }
+    },
+
     async save(e, id, force) {
         e.preventDefault();
         const data = Object.fromEntries(new FormData(e.target).entries());
         data.default_expense_account_id = data.default_expense_account_id ? parseInt(data.default_expense_account_id) : null;
+        // the bank-feed rule (#493): a box left unticked turns it off
+        data.bank_feed_rule = data.bank_feed_rule === 'true' && !!data.default_expense_account_id;
         data.is_1099_vendor = data.is_1099_vendor === 'true';
         data.vendor_1099_type = data.vendor_1099_type || null;
         if ('w9_on_file' in data) data.w9_on_file = data.w9_on_file === 'true';
         if ('is_active' in data) data.is_active = data.is_active === 'true';
+        // Sub fields: a blank select or date is cleared, not "" (#431).
+        if ('vendor_type' in data) data.vendor_type = data.vendor_type || null;
+        if ('coi_expires' in data) data.coi_expires = data.coi_expires || null;
         try {
             if (id) {
                 await API.put(`/vendors/${id}`, data);
@@ -402,6 +541,17 @@ const VendorsPage = {
             }
             toast(err.message, 'error');
         }
+    },
+
+    // The bank-feed box needs the default account it posts to (#493).
+    bankRuleAccountChanged(sel) {
+        const box = document.getElementById('vendor-bank-rule');
+        if (!box) return;
+        box.disabled = !sel.value;
+        if (!sel.value) box.checked = false;
+        Hints.setText('vendor-bank-rule-hint', sel.value
+            ? "A bank rule: a statement line whose payee has this vendor's name is categorised to that account and added for this vendor."
+            : 'Choose the default account first.');
     },
 
     _confirmDuplicate(formEl, id, data, duplicates) {
@@ -445,7 +595,8 @@ const VendorsPage = {
  * credits, expenses, card charges and the vendor's default. They listed
  * expense accounts only, so materials could not be pointed at 5100
  * Materials Cost (W-L18, F8). `keepId` keeps an account already chosen on
- * the record even when it is of another type or inactive.
+ * the record even when it is of another type or inactive. Bills, expenses
+ * and card charges also offer the balance-sheet accounts (#766).
  */
 const PurchaseAccounts = {
     filter(accounts, ...keepIds) {
@@ -454,12 +605,40 @@ const PurchaseAccounts = {
             ((a.account_type === 'expense' || a.account_type === 'cogs') && a.is_active !== false)
             || keep.has(Number(a.id)));
     },
+    // A balance-sheet account a purchase can post to (#766): a loan's
+    // principal, an escrow or prepaid asset, equity. Not a bank or card
+    // account (those pay for things), nor a control asset whose figure a
+    // sub-ledger keeps: Accounts Receivable (the invoices), Undeposited
+    // Funds (Make Deposits: a bill line there showed as a payment waiting
+    // to be deposited) and Inventory (the items: a line there raised the
+    // asset with no item behind it), W-143; nor Accounts Payable, which
+    // the bill itself posts to. The control liabilities and equity stay:
+    // a bill can pay the sales tax owed. `is_control` is the server's
+    // registry (#122), so the picker keeps no list of numbers.
+    isBalanceSheet(a) {
+        return (a.account_type === 'asset' || a.account_type === 'liability' || a.account_type === 'equity')
+            && !a.bank_kind
+            && !(a.account_type === 'asset' && a.is_control)
+            && a.detail_type !== 'accounts_receivable' && a.detail_type !== 'accounts_payable';
+    },
+    // The cost accounts and the balance-sheet accounts (#766): what a bill,
+    // an expense or a card charge can post a line to, as QuickBooks' Enter
+    // Bills allows, so a loan payment splits between interest and
+    // principal. The server took any account already; the picker did not
+    // offer them. A purchase order keeps `filter`: it commits cost.
+    withBalanceSheet(accounts, ...keepIds) {
+        const keep = new Set(keepIds.filter(Boolean).map(Number));
+        return accounts.filter(a =>
+            ((a.account_type === 'expense' || a.account_type === 'cogs' || PurchaseAccounts.isBalanceSheet(a))
+                && a.is_active !== false)
+            || keep.has(Number(a.id)));
+    },
     // Grouped, cost of goods first, so the COGS accounts read as a set and
-    // not as a few odd expenses (#214); anything else the record already
-    // uses comes last.
+    // not as a few odd expenses (#214); the balance-sheet accounts, and
+    // anything else the record already uses, come last as Other accounts.
     options(accounts, selectedId) {
         const opt = a => `<option value="${a.id}" ${selectedId && a.id == selectedId ? 'selected' : ''}>`
-            + `${a.account_number ? escapeHtml(a.account_number) + ' - ' : ''}${escapeHtml(a.name)}</option>`;
+            + `${accountLabel(a)}</option>`;
         const groups = [['cogs', 'Cost of Goods Sold'], ['expense', 'Expenses']];
         let html = '';
         for (const [type, label] of groups) {
@@ -467,25 +646,27 @@ const PurchaseAccounts = {
             if (these.length) html += `<optgroup label="${label}">${these.map(opt).join('')}</optgroup>`;
         }
         const rest = accounts.filter(a => !groups.some(([type]) => type === a.account_type));
-        if (rest.length) html += `<optgroup label="Other">${rest.map(opt).join('')}</optgroup>`;
+        if (rest.length) html += `<optgroup label="Other accounts">${rest.map(opt).join('')}</optgroup>`;
         return html;
     },
 };
 
 /** Line arithmetic for the purchase forms, the way the server stores it. */
 const PurchaseLines = {
-    // Half up to the cent, as the server rounds and as SalesLines.cents does:
-    // shift by exponent, not by multiplying. 2.5 x 13.37 is 33.42499999...
-    // in floating point, Number.EPSILON is far below its last digit, and
-    // x 100 rounded to $33.42 while the server stored $33.43 (2.22.1 gate,
-    // NEW-48: bills, purchase orders and vendor credits).
+    // To the cent, half away from zero, as the server's _q rounds and as
+    // SalesLines.cents does (a copy, so this helper runs on its own). The
+    // point is moved in decimal text, not by multiplying: 2.5 x 13.37 is
+    // 33.42499999... in floating point and x 100 rounded to $33.42 while the
+    // server stored $33.43 (2.22.1 gate, NEW-48: bills, purchase orders and
+    // vendor credits). The text is the value to 15 significant digits, all
+    // a double holds, so 0.3 x 2.15 (0.6449999999999999) is 0.645, $0.65 (#783).
     cents(x) {
         const n = Number(x) || 0;
-        const a = Math.abs(n);
-        let r = Number(`${a}e2`);
-        r = Number.isFinite(r) ? Math.round(r) : Math.round(a * 100);
-        const back = Number(`${r}e-2`); // NaN past 1e21, where the string has an exponent
-        return (n < 0 ? -1 : 1) * (Number.isFinite(back) ? back : r / 100);
+        if (!Number.isFinite(n)) return n;
+        const [digits, exp] = Math.abs(n).toPrecision(15).split('e');
+        const r = Math.round(Number(`${digits}e${Number(exp || 0) + 2}`));
+        const back = Number(`${r}e-2`); // NaN past 1e21, where r's text has an exponent
+        return (n < 0 && r ? -1 : 1) * (Number.isFinite(back) ? back : r / 100);
     },
     // Each line is rounded to the cent before it is added up.
     lineAmount(row) {
@@ -516,7 +697,27 @@ const VendorQuickAdd = {
         const change = `VendorQuickAdd.selected('${id}');${onchange}`;
         return `
             <select name="vendor_id" id="${id}" ${required ? 'required' : ''} onchange="${change}">
-                <option value="">Select...</option><option value="${this.NEW}">+ New Vendor</option>${opts}</select>
+                <option value="">Select...</option><option value="${this.NEW}">+ New Vendor</option>${opts}</select>${this.panel(id)}`;
+    },
+
+    // A sign-in that can't add a vendor (read-only, an accountant's) is not
+    // offered "+ New Vendor": the server would refuse the save.
+    canAdd() {
+        return !(typeof App !== 'undefined' && App && typeof App.isLocked === 'function' && App.isLocked());
+    },
+
+    // The "+ New Vendor" choice for a page that draws its own select (the
+    // bank rule form, #1221), or nothing for a sign-in that can't add.
+    // explicit: a type-ahead box takes it only when it is chosen, never as
+    // what an unmatched name falls to (combobox.js, data-explicit).
+    option({ explicit = false } = {}) {
+        if (!this.canAdd()) return '';
+        return `<option value="${this.NEW}"${explicit ? ' data-explicit' : ''}>+ New Vendor</option>`;
+    },
+
+    // The quick-add box under the select: the name and Save/Cancel.
+    panel(id) {
+        return `
             <div id="${id}-new" style="display:none; margin-top:8px; padding:8px; border:1px solid var(--gray-300); border-radius:4px; background:var(--primary-light);">
                 <div style="font-weight:700; font-size:11px; margin-bottom:6px;">Quick Add Vendor</div>
                 <input id="${id}-new-name" placeholder="Name *" aria-label="Vendor name" aria-required="true" style="width:100%; margin-bottom:4px;">
@@ -561,8 +762,13 @@ const VendorQuickAdd = {
         return null;
     },
 
+    // The last vendor each picker made or took ({id, name, added}), by the
+    // select's id: a form can tell a vendor its own Save made (#1221).
+    made: {},
+
     async _create(id, name) {
         let vendor;
+        let added = true;
         try {
             vendor = await API.post('/vendors', { name });
         } catch (err) {
@@ -571,8 +777,10 @@ const VendorQuickAdd = {
             const dupes = err.status === 409 && err.detail && err.detail.duplicates;
             if (!dupes || !dupes.length) throw err;
             vendor = dupes[0];
+            added = false;
             toast(`Using existing vendor "${vendor.name}"`);
         }
+        this.made[id] = { id: vendor.id, name: vendor.name, added };
         const sel = $(`#${id}`);
         if (sel) {
             if (!sel.querySelector(`option[value="${vendor.id}"]`)) {

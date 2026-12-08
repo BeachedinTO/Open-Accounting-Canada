@@ -10,12 +10,15 @@ const ctx = {
   JSON,
   setTimeout: () => 0,
   T: (s) => s,
-  Terms: { text: (s) => s },
+  Terms: { text: (s) => s, isNonprofit: () => false, isConstruction: () => false },
   escapeHtml: (s) => String(s == null ? '' : s),
   API: { get: async (path) => (path === '/settings' ? settings : path === '/uploads/logo' ? logo : {}) },
   App: { role: 'admin' },
 };
 vm.createContext(ctx);
+vm.runInContext(fs.readFileSync('app/static/js/payment_terms.js', 'utf8') + '\nthis.PaymentTerms = PaymentTerms;', ctx);
+// the section notes' helper (#977), loaded before settings.js as on the page
+vm.runInContext(fs.readFileSync('app/static/js/hint.js', 'utf8'), ctx);
 vm.runInContext(fs.readFileSync('app/static/js/settings.js', 'utf8') + '\nthis.SettingsPage = SettingsPage;', ctx);
 const S = ctx.SettingsPage;
 

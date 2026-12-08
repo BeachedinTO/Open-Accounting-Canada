@@ -73,12 +73,21 @@ class El {
     return this.getAttribute('value') ?? '';
   }
   set value(v) { this._value = String(v); }
+  // Reads and writes go to the data-* attributes, as a browser's dataset does:
+  // the sidebar marks a role-hidden item with li.dataset.hiddenRole (#457).
   get dataset() {
-    const out = {};
-    for (const [k, v] of Object.entries(this.attrs)) {
-      if (k.startsWith('data-')) out[k.slice(5).replace(/-(\w)/g, (_m, c) => c.toUpperCase())] = v;
-    }
-    return out;
+    const attrs = this.attrs;
+    const key = (k) => 'data-' + String(k).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
+    return new Proxy({}, {
+      get: (_t, k) => (typeof k === 'string' && key(k) in attrs ? attrs[key(k)] : undefined),
+      set: (_t, k, v) => { attrs[key(k)] = String(v); return true; },
+      has: (_t, k) => typeof k === 'string' && key(k) in attrs,
+      deleteProperty: (_t, k) => { delete attrs[key(k)]; return true; },
+      ownKeys: () => Object.keys(attrs).filter(k => k.startsWith('data-'))
+        .map(k => k.slice(5).replace(/-(\w)/g, (_m, c) => c.toUpperCase())),
+      getOwnPropertyDescriptor: (_t, k) => (typeof k === 'string' && key(k) in attrs
+        ? { value: attrs[key(k)], enumerable: true, configurable: true, writable: true } : undefined),
+    });
   }
   getAttribute(k) { return k in this.attrs ? String(this.attrs[k]) : null; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
@@ -223,6 +232,8 @@ const ANSWERS = {
   '/uploads/logo': { path: '/api/uploads/logo/3', missing: false, from_shared_folder: false },
   '/backups': [{ filename: 'harbor-light_2026-09-25_2210.db', file_size: 184320, backup_type: 'manual', created_at: '2026-09-25T22:10:04+00:00' }],
   '/email-templates': [{ id: 1, name: 'Invoice', template_type: 'invoice', subject_template: 'Invoice {{ invoice.invoice_number }}' }],
+  '/invoice-messages': [{ id: 1, name: 'Zelle', body: 'To pay by Zelle use pay@example.com.', is_default: true }],
+  '/invoice-messages?kind=invoice': [{ id: 1, name: 'Zelle', body: 'To pay by Zelle use pay@example.com.', is_default: true }],
   '/email-templates/1': { id: 1, name: 'Invoice', template_type: 'invoice', subject_template: 'Invoice', body_template: '<p>Hello</p>' },
   '/invoices?is_sales_receipt=false&limit=50': [{ id: 7, invoice_number: '1001', customer_name: 'Maple Street Cafe' }],
   '/analytics/ai-config': {
@@ -312,8 +323,10 @@ function newWindow(role, answers = {}) {
     $: sel => document.querySelector(sel),
     $$: sel => document.querySelectorAll(sel),
     escapeHtml: s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]),
+    accountWords: (a, name = null, sep = ' - ') => { const n = name !== null ? name : (a.name || ''); return a.account_number ? `${a.account_number}${sep}${n}` : n; },
+    accountLabel: (a, name = null, sep = ' - ') => { const n = name !== null ? name : (a.name || ''); return String(a.account_number ? `${a.account_number}${sep}${n}` : n).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); },
     T: s => s,
-    Terms: { text: s => s, isNonprofit: () => false },
+    Terms: { text: s => s, isNonprofit: () => false, isConstruction: () => false },
     formatDate: s => s,
     formatCurrency: n => `$${Number(n).toFixed(2)}`,
     toast() {},
@@ -339,6 +352,9 @@ function newWindow(role, answers = {}) {
     ctx.App.hideWriteControls(modal);
   };
   vm.createContext(ctx);
+  vm.runInContext(fs.readFileSync('app/static/js/payment_terms.js', 'utf8') + '\nthis.PaymentTerms = PaymentTerms;', ctx);
+  // the section notes' helper (#977), loaded before settings.js as on the page
+  vm.runInContext(fs.readFileSync('app/static/js/hint.js', 'utf8'), ctx);
   for (const name of PAGES) {
     const src = fs.readFileSync(`app/static/js/${name}.js`, 'utf8');
     const obj = /^const ([A-Z]\w*) = \{/m.exec(src)[1];
@@ -369,6 +385,8 @@ const label = (el) => {
 function controls(root, prefix) {
   const shown = {}, offered = {};
   for (const el of root.querySelectorAll('button, a.btn, input, select, textarea')) {
+    // a tortoise opens its note and asks the server nothing (#977)
+    if ('data-hint' in el.attrs) continue;
     const section = el.closest('.settings-section, .iif-section');
     const heading = section && section.querySelector('h3');
     const where = prefix || (heading ? heading.textContent.replace(/\s+/g, ' ').replace(/^[^\w]+/, '').trim() : '');
@@ -408,8 +426,10 @@ async function settings(role, late) {
     notes: notes(page),
     readonly_notes: page.querySelectorAll('.readonly-note').filter(visible).length,
     dirty: SettingsPage.isDirty(),
-    // a button with no type submits the form it is in: Save Settings
-    submits: form.querySelectorAll('button').filter(b => b.type === 'submit').map(label),
+    // a button with no type submits the form it is in; Save Settings sits
+    // after the form and submits it by its form attribute (NEW-210)
+    submits: page.querySelectorAll('button').filter(b => b.type === 'submit'
+      && (b.closest('#settings-form') || b.getAttribute('form') === 'settings-form')).map(label),
   };
   // leaving Settings: whether it asks about unsaved changes
   await App.navigate('#/reports');
@@ -444,7 +464,8 @@ async function migrate(role, late) {
   const link = sidebar.querySelector('a[data-page="migrate"]');
   return {
     text: page.textContent.replace(/\s+/g, ' ').trim(),
-    buttons: page.querySelectorAll('button, a.btn').filter(visible).map(b => b.textContent.trim()),
+    // a tortoise opens its note and asks the server nothing (#977)
+    buttons: page.querySelectorAll('button, a.btn').filter(b => !('data-hint' in b.attrs)).filter(visible).map(b => b.textContent.trim()),
     sidebar_link_shown: visible(link),
   };
 }

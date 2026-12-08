@@ -7,8 +7,9 @@ a heading row per account, sub-accounts one column in, each transaction in
 every account it touches with the other side in Split, and QuickBooks' own
 Total row under each section. Import from Report CSV refused it as an
 unrecognized layout. It now posts each transaction as one balanced journal
-entry, after checking the whole file first, and refuses a file that fails
-whole.
+entry, after checking the whole file first. A file that fails posts nothing
+on its first upload and lists its problems for the person to accept or
+leave out (#663, tests/test_qb_ledger_problems.py).
 
 The fixture is invented books in the layout of a real export the importer
 was built against (a small practice's year, every account matching the
@@ -118,9 +119,10 @@ def test_the_report_comes_across_as_balanced_journals(
     assert _net(db_session, "Supplies", "Office Expense") == Decimal("45.00")
     assert _net(db_session, "Software", "Office Expense") == Decimal("30.00")
     assert _net(db_session, "Card Fees") == Decimal("25.00")
-    check = next(t for t in journals if t.reference.startswith("Check 1001"))
+    # QuickBooks' Num is the reference, its Name the payee (#663)
+    check = next(t for t in journals if t.reference == "1001")
     assert (
-        check.date.isoformat() == "2024-01-08" and "Office Depot" in check.description
+        check.date.isoformat() == "2024-01-08" and check.description == "Office Depot"
     )
     assert len(check.lines) == 3
 
@@ -138,14 +140,14 @@ def test_a_second_upload_posts_nothing_twice(client, db_session, seed_accounts):
     )
 
 
-def test_accounts_not_in_the_chart_refuse_the_file_whole(
+def test_accounts_not_in_the_chart_post_nothing_until_answered(
     client, db_session, seed_accounts
 ):
     data = _upload(client, FIXTURE.read_bytes())
-    assert data["journals"] == 0
-    assert any(
-        "not in the chart" in e and "Lists to IIF Files" in e for e in data["errors"]
-    ), data["errors"]
+    assert data["journals"] == 0 and data["errors"] == []
+    missing = [p for p in data["problems"] if p["kind"] == "missing_account"]
+    assert {p["path"] for p in missing} >= {"Operating Checking 4321", "Card Clearing"}
+    assert "Lists to IIF Files" in data["problem_notes"]["missing_account"]
     assert (
         db_session.query(Transaction)
         .filter(Transaction.source_type == SOURCE_TYPE)
@@ -175,7 +177,7 @@ def test_a_report_without_account_headings_says_which_report_to_export(
     ]
 
 
-def test_a_section_that_does_not_add_up_refuses_the_file(
+def test_a_section_that_does_not_add_up_posts_nothing_until_answered(
     client, db_session, seed_accounts
 ):
     _chart(db_session)
@@ -189,10 +191,97 @@ def test_a_section_that_does_not_add_up_refuses_the_file(
     )
     assert "1,100.00" in text
     data = _upload(client, text.encode("cp1252"))
+    assert data["journals"] == 0 and data["ready"] == 8
+    (notice,) = data["problems"]
+    assert notice["kind"] == "cut_off" and "Rent" in notice["text"]
+    assert "cut short or edited" in data["problem_notes"]["cut_off"]
+    assert (
+        db_session.query(Transaction)
+        .filter(Transaction.source_type == SOURCE_TYPE)
+        .count()
+        == 0
+    )
+
+
+def _two_sections_report(second_rent_total: str = "327.96") -> bytes:
+    """A report that lists Rent as two separate sections, each with its own
+    Total row (a real 2019 export did this), one label column before Type."""
+
+    def row(ttype, date, num, name, memo, split, debit, credit):
+        return f",{ttype},{date},{num},{name},{memo},{split},{debit},{credit},"
+
+    def total(text, debit, credit):
+        return f"{text},,,,,,,{debit},{credit},"
+
+    lines = [
+        ",Type,Date,Num,Name,Memo,Split,Debit,Credit,Balance",
+        "Operating Checking 4321,,,,,,,,,",
+        row("Check", "01/05/2026", "101", "Landlord", "Jan rent", "Rent", "", "150.00"),
+        row("Check", "02/05/2026", "102", "Landlord", "Feb rent", "Rent", "", "207.96"),
+        row("Check", "02/20/2026", "103", "Landlord", "Late fee", "Rent", "", "120.00"),
+        total("Total Operating Checking 4321", "0.00", "477.96"),
+        "Rent,,,,,,,,,",
+        row(
+            "Check",
+            "01/05/2026",
+            "101",
+            "Landlord",
+            "Jan rent",
+            "Operating Checking 4321",
+            "150.00",
+            "",
+        ),
+        total("Total Rent", "150.00", "0.00"),
+        "Rent,,,,,,,,,",
+        row(
+            "Check",
+            "02/05/2026",
+            "102",
+            "Landlord",
+            "Feb rent",
+            "Operating Checking 4321",
+            "207.96",
+            "",
+        ),
+        row(
+            "Check",
+            "02/20/2026",
+            "103",
+            "Landlord",
+            "Late fee",
+            "Operating Checking 4321",
+            "120.00",
+            "",
+        ),
+        total("Total Rent", second_rent_total, "0.00"),
+        total("TOTAL", "477.96", "477.96"),
+    ]
+    return ("\r\n".join(lines) + "\r\n").encode("cp1252")
+
+
+def test_an_account_listed_as_two_sections_is_checked_section_by_section(
+    client, db_session, seed_accounts
+):
+    _chart(db_session)
+    data = _upload(client, _two_sections_report())
+    assert data["errors"] == [], data["errors"]
+    assert data["journals"] == 3
+    assert _net(db_session, "Rent") == Decimal("477.96")
+    assert _net(db_session, "Operating Checking 4321") == Decimal("-477.96")
+
+
+def test_one_of_two_same_named_sections_that_does_not_add_up_is_named(
+    client, db_session, seed_accounts
+):
+    _chart(db_session)
+    data = _upload(client, _two_sections_report(second_rent_total="300.00"))
     assert data["journals"] == 0
-    assert any(
-        "Rent" in e and "cut short or edited" in e for e in data["errors"]
-    ), data["errors"]
+    (notice,) = data["problems"]
+    assert len(notice["details"]) == 1, notice
+    # that section's own figures, not the two sections added together
+    assert "Rent" in notice["details"][0]
+    assert "327.96" in notice["details"][0] and "300.00" in notice["details"][0]
+    assert "477.96" not in notice["details"][0]
     assert (
         db_session.query(Transaction)
         .filter(Transaction.source_type == SOURCE_TYPE)
@@ -207,7 +296,7 @@ def test_the_page_counts_the_journal_entries():
     )
     assert "journals: 'Journal entries'" in js
     assert (
-        "'checks', 'journals', 'time_entries']" in js
+        "'checks', 'journals', 'time_entries', 'posted', 'splits']" in js
     )  # time joined the count in 2.23.4
 
 
@@ -219,7 +308,11 @@ def test_the_entries_list_on_journal_entries_with_their_word(
     _chart(db_session)
     _upload(client, FIXTURE.read_bytes())
     listed = [
-        e for e in client.get("/api/journal").json() if e["source_type"] == SOURCE_TYPE
+        e
+        for e in client.get("/api/journal", params={"start_date": "1900-01-01"}).json()[
+            "entries"
+        ]
+        if e["source_type"] == SOURCE_TYPE
     ]
     assert len(listed) == 8
     utils = (Path(__file__).resolve().parents[1] / "app/static/js/utils.js").read_text(
@@ -234,7 +327,7 @@ def test_the_entries_list_on_journal_entries_with_their_word(
     )  # the toast counts them (NEW-123)
     assert (
         "Transaction Detail\n" in js
-        or "Transaction Detail" in js.split("Import from Report CSV")[1][:1500]
+        or "Transaction Detail" in js.split("Import from Report CSV</h3>")[1][:1500]
     )
 
 
@@ -299,6 +392,5 @@ def test_a_journal_line_without_an_account_number_reads_cleanly():
     js = (Path(__file__).resolve().parents[1] / "app/static/js/journal.js").read_text(
         encoding="utf-8"
     )
-    assert (
-        "${l.account_number ? `${escapeHtml(l.account_number)} - ` : ''}" in js
-    )  # NEW-126
+    # NEW-126; through the one label helper since #567
+    assert "`<tr><td>${accountLabel(l, l.account_name)}</td>" in js

@@ -2,10 +2,11 @@
 # Classes — CRUD for the QB-style tracking dimension.
 #
 # The system-default "Uncategorized" row is immutable: no rename, no
-# archive, no delete — by-class reports rely on it always existing as the
-# bucket for untagged activity. Classes referenced by any document or
-# transaction can be archived (hidden from dropdowns) but never deleted,
-# so historical reports stay stable.
+# archive, no delete — by-class reports use it as the bucket for untagged
+# activity. It comes with the company file (its migration) or with the
+# first class made; a read never makes it (#662). Classes referenced by
+# any document or transaction can be archived (hidden from dropdowns) but
+# never deleted, so historical reports stay stable.
 # ============================================================================
 
 from datetime import date
@@ -14,12 +15,18 @@ from decimal import Decimal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.services.terminology import said
 from app.database import get_db
 from app.models.accounts import Account, AccountType
 from app.models.classes import TxnClass
 from app.models.transactions import Transaction, TransactionLine
 from app.schemas.classes import ClassCreate, ClassResponse, ClassUpdate
-from app.services.classes_service import class_attribution, uncategorized_class_id
+from app.services.classes_service import (
+    class_attribution,
+    find_uncategorized_class_id,
+    uncategorized_class_id,
+)
+from app.services.fiscal_year import fiscal_year_start
 
 router = APIRouter(prefix="/api/classes", tags=["classes"])
 
@@ -44,10 +51,10 @@ def _class_dict(c: TxnClass) -> dict:
     }
 
 
-def _dates(start_date, end_date):
-    # the report defaults: this year to today
+def _dates(db, start_date, end_date):
+    # the report defaults: this fiscal year to today (#444)
     if not start_date:
-        start_date = date(date.today().year, 1, 1)
+        start_date = fiscal_year_start(db, date.today())
     if not end_date:
         end_date = date.today()
     return start_date, end_date
@@ -55,9 +62,6 @@ def _dates(start_date, end_date):
 
 @router.get("", response_model=list[ClassResponse])
 def list_classes(include_archived: bool = False, db: Session = Depends(get_db)):
-    # Ensure the default row exists before the first listing renders.
-    uncategorized_class_id(db)
-    db.commit()
     q = db.query(TxnClass)
     if not include_archived:
         q = q.filter(TxnClass.is_archived.is_(False))
@@ -81,12 +85,21 @@ def classes_activity(
 ):
     from app.routes.reports.financial import profit_loss_by_class
 
-    start_date, end_date = _dates(start_date, end_date)
-    uncategorized_class_id(db)
-    db.commit()
+    start_date, end_date = _dates(db, start_date, end_date)
     report = profit_loss_by_class(start_date, end_date, db)
     by_id = {c["class_id"]: c for c in report["classes"]}
-    keys = ("income", "cogs", "gross_profit", "expenses", "net_income")
+    # the grid's figures: income and expenses include Other Income / Other
+    # Expense, as in 2.27.0 (#390), so income - cogs - expenses = net; the
+    # two Other figures ride along on their own
+    keys = (
+        "income",
+        "cogs",
+        "gross_profit",
+        "expenses",
+        "other_income",
+        "other_expense",
+        "net_income",
+    )
     rows = []
     known = set()
     for c in db.query(TxnClass).order_by(
@@ -98,24 +111,29 @@ def classes_activity(
         figures = by_id.get(c.id) or {k: 0.0 for k in keys}
         rows.append({**_class_dict(c), **{k: float(figures[k]) for k in keys}})
     # a class deleted since it was used would be a column with no row: kept
-    # as "Unknown", so the rows still add up to the P&L
+    # as "Unknown", so the rows still add up to the P&L; so is untagged
+    # activity while the company has no default class (None, #662), first
     for cid, figures in by_id.items():
         if cid not in known:
-            rows.append(
-                {
-                    "id": cid,
-                    "name": figures["class_name"],
-                    "is_archived": False,
-                    "is_system_default": False,
-                    **{k: float(figures[k]) for k in keys},
-                }
-            )
+            row = {
+                "id": cid,
+                "name": figures["class_name"],
+                "is_archived": False,
+                "is_system_default": cid is None,
+                **{k: float(figures[k]) for k in keys},
+            }
+            if cid is None:
+                rows.insert(0, row)
+            else:
+                rows.append(row)
     totals = {k: float(sum(Decimal(str(r[k])) for r in rows)) for k in keys}
     company = {
         "income": float(report["total_income"]),
         "cogs": float(report["total_cogs"]),
         "gross_profit": float(report["total_gross_profit"]),
         "expenses": float(report["total_expenses"]),
+        "other_income": float(report["total_other_income"]),
+        "other_expense": float(report["total_other_expense"]),
         "net_income": float(report["total_net_income"]),
     }
     return {
@@ -147,7 +165,7 @@ def class_summary(
     from app.routes.reports.financial import profit_loss
 
     cls = _class_or_404(db, class_id)
-    start_date, end_date = _dates(start_date, end_date)
+    start_date, end_date = _dates(db, start_date, end_date)
     mine = profit_loss(start_date, end_date, db, class_id=class_id)
     company = profit_loss(start_date, end_date, db)
     out = {k: v for k, v in mine.items() if k not in ("class_id", "class_name")}
@@ -180,8 +198,7 @@ def class_transactions(
     )
 
     cls = _class_or_404(db, class_id)
-    uncat_id = uncategorized_class_id(db)
-    db.commit()
+    uncat_id = find_uncategorized_class_id(db)
     q = (
         db.query(TransactionLine, Transaction, Account)
         .join(Transaction, TransactionLine.transaction_id == Transaction.id)
@@ -245,10 +262,13 @@ def class_transactions(
 
 @router.post("", response_model=ClassResponse, status_code=201)
 def create_class(data: ClassCreate, db: Session = Depends(get_db)):
+    # the system default comes with the first class (#662); made before the
+    # name check, so a class named Uncategorized meets it there
+    uncategorized_class_id(db)
     existing = db.query(TxnClass).filter(TxnClass.name.ilike(data.name)).first()
     if existing:
         raise HTTPException(
-            status_code=409, detail=f"Class '{existing.name}' already exists"
+            status_code=409, detail=said("Class '{}' already exists", existing.name)
         )
     row = TxnClass(
         name=data.name,
@@ -283,7 +303,7 @@ def update_class(class_id: int, data: ClassUpdate, db: Session = Depends(get_db)
         )
         if clash:
             raise HTTPException(
-                status_code=409, detail=f"Class '{clash.name}' already exists"
+                status_code=409, detail=said("Class '{}' already exists", clash.name)
             )
         row.name = data.name
     if data.is_archived is not None:
@@ -325,6 +345,9 @@ def delete_class(class_id: int, db: Session = Depends(get_db)):
             status_code=400,
             detail="Class is used by posted transactions — archive it instead",
         )
+    from app.services.memorized_service import refuse_if_memorized
+
+    refuse_if_memorized(db, "Class", "class_id", class_id)
     db.delete(row)
     db.commit()
     return {"message": "Class deleted"}

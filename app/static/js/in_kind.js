@@ -23,11 +23,8 @@ const InKindPage = {
         </tr>`).join('');
         return `
             <div class="page-header">
-                <h2>In-Kind Gifts</h2>
+                <div style="display:flex; gap:4px; align-items:center;"><h2>In-Kind Gifts</h2>${hint("Donated property and services. The value you enter is the donor's estimate for the books; the acknowledgment letter describes the gift without a dollar figure.", 'In-Kind Gifts')}</div>
                 <button class="btn btn-primary" onclick="InKindPage.showForm()">+ In-Kind Gift</button>
-            </div>
-            <div class="toolbar" style="font-size:11px; color:var(--gray-500);">
-                Donated property and services. The value you enter is the donor's estimate for the books; the acknowledgment letter describes the gift without a dollar figure.
             </div>
             ${gifts.length === 0 ? `<div class="empty-state"><p>No in-kind gifts yet.</p></div>` : `
             <div class="table-container"><table>
@@ -37,12 +34,12 @@ const InKindPage = {
     },
 
     async showForm() {
-        const [customers, accounts] = await Promise.all([API.get('/customers?active_only=true'), API.get('/accounts')]);
+        const [customers, accounts] = await Promise.all([API.get('/customers?active_only=true&tree=1'), API.get('/accounts')]);
         InKindPage._customers = customers;
         InKindPage._accounts = accounts;
         const classGroup = await classFormGroupHtml();
         const jobGroup = await jobFormGroupHtml(null, 'ik-customer');
-        const custOpts = customers.map(c => `<option value="${c.id}">${escapeHtml(c.name)}</option>`).join('');
+        const custOpts = customers.map(c => `<option value="${c.id}">${escapeHtml(customerLabel(c))}</option>`).join('');
         InKindPage._lineCount = 0;
         openModal('In-Kind Gift', `
             <form onsubmit="InKindPage.save(event)">
@@ -72,11 +69,11 @@ const InKindPage = {
 
     lineHtml(idx) {
         const accts = InKindPage._accounts.filter(a => ['asset', 'expense', 'cogs'].includes(a.account_type));
-        const opts = `<option value="">Select...</option>` + accts.map(a => `<option value="${a.id}">${escapeHtml(`${a.account_number || ''} ${a.name}`.trim())}</option>`).join('');
+        const opts = `<option value="">Select...</option>` + accts.map(a => `<option value="${a.id}">${accountLabel(a, null, ' ')}</option>`).join('');
         return `<tr data-ikline="${idx}">
             <td><input class="ik-desc" placeholder="Yamaha U1 upright piano" required style="min-width:180px"></td>
             <td><input class="ik-qty" type="number" step="0.01" min="0.01" value="1" oninput="InKindPage.recalc()"></td>
-            <td><input class="ik-fv" type="number" step="0.01" min="0" value="0" oninput="InKindPage.recalc()"></td>
+            <td><input class="ik-fv money" type="number" step="0.01" min="0" value="0" oninput="InKindPage.recalc()"></td>
             <td class="col-amount ik-amount">$0.00</td>
             <td><select class="ik-debit" required>${opts}</select></td>
             <td><button type="button" class="btn btn-sm btn-danger" aria-label="Remove line" onclick="this.closest('tr').remove();InKindPage.recalc()">X</button></td>
@@ -85,14 +82,27 @@ const InKindPage = {
 
     addLine() { $('#ik-lines').insertAdjacentHTML('beforeend', InKindPage.lineHtml(InKindPage._lineCount++)); },
 
+    // A line's quantity and fair value as they are read everywhere: by the
+    // running total, by the $0.00 question and by the gift that is posted.
+    // A quantity left blank (or not a number) is 1, as it always posted.
+    lineValues(row) {
+        return {
+            quantity: parseFloat(row.querySelector('.ik-qty')?.value) || 1,
+            fair_value: parseFloat(row.querySelector('.ik-fv')?.value) || 0,
+        };
+    },
+
+    // Draws each line's amount and the total, and returns the total.
     recalc() {
         let total = 0;
         $$('#ik-lines tr').forEach(row => {
-            const amt = (parseFloat(row.querySelector('.ik-qty')?.value) || 0) * (parseFloat(row.querySelector('.ik-fv')?.value) || 0);
+            const v = InKindPage.lineValues(row);
+            const amt = v.quantity * v.fair_value;
             total += amt;
             const cell = row.querySelector('.ik-amount'); if (cell) cell.textContent = formatCurrency(amt);
         });
         const t = $('#ik-total'); if (t) t.textContent = `Total: ${formatCurrency(total)}`;
+        return total;
     },
 
     async save(e) {
@@ -102,11 +112,13 @@ const InKindPage = {
         $$('#ik-lines tr').forEach(row => {
             lines.push({
                 description: row.querySelector('.ik-desc')?.value || '',
-                quantity: parseFloat(row.querySelector('.ik-qty')?.value) || 1,
-                fair_value: parseFloat(row.querySelector('.ik-fv')?.value) || 0,
+                ...InKindPage.lineValues(row),
                 debit_account_id: parseInt(row.querySelector('.ik-debit')?.value) || null,
             });
         });
+        // the total the form shows decides the $0.00 question
+        if (!ZeroTotal.ask('In-Kind Gift', InKindPage.recalc())) return;
+        if (!(await TxnWarn.ok(form))) return;
         if (!(await ClassWarn.ok(form))) return;
         try {
             const g = await API.post('/in-kind-gifts', {
@@ -117,7 +129,7 @@ const InKindPage = {
                 job_id: jobIdFromForm(form),
                 lines,
             });
-            toast(`${g.number} posted`);
+            toastPosted(`${g.number} posted`);
             closeModal();
             App.navigate('#/in-kind-gifts');
         } catch (err) { toast(err.message, 'error'); }

@@ -28,11 +28,16 @@ def test_the_entry_row_follows_the_entries_on_a_populated_register():
     populated = js[js.index("} else {", js.index("if (!reg.entries.length) {")) :][
         :2600
     ]
-    assert "</tbody>${filtered ? '' : quickRow}</table>" in populated
+    # under a date filter too (#663); a class filter puts a line in its place
+    assert "</tbody>${quickRow}</table>" in populated
+    assert "const quickRow = f.class_id ? BankingPage._entryRowOff(" in js
     # the brought-forward balance opens the oldest-first table (NEW-142)
     assert "<tbody>${opening}${rows}</tbody>" in populated
-    # and the row's memo has a column of its own
-    assert '<th scope="col">Memo</th>' in populated
+    # and the row's memo has a column of its own, in the one header the
+    # empty and the populated register share (#729)
+    assert "<table>${head}<tbody>${opening}${rows}</tbody>" in populated
+    head = js[js.index("const head = `<thead>") :][:600]
+    assert '<th scope="col">Memo</th>' in head
 
 
 def test_the_register_shows_the_memo_typed_into_the_row(client, seed_accounts):
@@ -107,11 +112,10 @@ def test_an_account_with_no_number_lists_last_and_by_its_name(client, seed_accou
     assert listed[-1]["name"] == "Software Subscriptions"
     assert listed[0]["account_number"]
     utils = _js("utils.js")
-    assert "function accountLabel(a, name = null)" in utils
-    assert (
-        "return number ? `${escapeHtml(number)} - ${escapeHtml(shown)}` : escapeHtml(shown);"
-        in utils
-    )
+    # accountLabel escapes accountWords, the one rule (#567 split the two)
+    assert "function accountLabel(a, name = null, sep = ' - ')" in utils
+    assert "return escapeHtml(accountWords(a, name, sep));" in utils
+    assert "return number ? `${number}${sep}${shown}` : shown;" in utils
     # every picker that printed "number - name" goes through it
     for name in (
         "bank_rules.js",
@@ -136,9 +140,13 @@ def test_a_split_line_half_filled_is_refused_not_dropped():
     )
     assert "has an account but no amount. Enter its share, or remove the line." in body
     assert "if (!account && amount === '') return;" in body
+    # the save builds its body through _entryData (#388), which reads the
+    # split lines; a refusal there stops the save with its sentence
+    data = js[js.index("_entryData(form, accountId) {") :][:300]
+    assert "const splits = BankingPage._splitLines(form);" in data
     save = js[js.index("async saveEntry(e, accountId) {") :][:400]
     assert (
-        "try { splits = BankingPage._splitLines(form); } catch (err) { toast(err.message, 'error'); return; }"
+        "try { data = BankingPage._entryData(form, accountId); } catch (err) { toast(err.message, 'error'); return; }"
         in save
     )
 
@@ -170,13 +178,14 @@ def test_the_reconcile_day_box_refilters_and_keeps_its_day():
 
 def test_a_business_companys_sidebar_choices_leave_out_the_nonprofit_pages():
     js = _js("settings.js")
-    body = js[js.index("_hiddenMenuChoices(raw) {") :][:1600]
-    assert (
-        "if (li.hidden || (typeof li.closest === 'function' && li.closest('[hidden]'))) return;"
-        in body
-    )
+    body = js[js.index("_hiddenMenuChoices(raw) {") :][:3200]
+    # an item hidden for another reason is left out; one the menu setting
+    # hid stays on the list so it can be shown again (#457)
+    assert "if (d.hiddenKind || d.hiddenRole) return;" in body
+    assert "parent.closest('[hidden]')" in body
     app = _js("app.js")
-    assert "$$('[data-nonprofit]').forEach(el => { el.hidden = !np; });" in app
+    assert "$$('[data-nonprofit]').forEach(el => kind(el, !np));" in app
+    assert "el.dataset.hiddenKind = hide ? '1' : '';" in app
 
 
 def test_a_pay_run_with_nowhere_to_post_says_so_instead_of_a_500(

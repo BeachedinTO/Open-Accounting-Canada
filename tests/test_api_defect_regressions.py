@@ -18,7 +18,7 @@ def _bearer(token):
     return c
 
 
-def _mint(client, label="sweep", role="admin"):
+def _mint(client, label="sweep", role="readonly"):
     r = client.post("/api/tokens", json={"label": label, "role": role})
     assert r.status_code == 201, r.text
     return r.json()["token"]
@@ -131,36 +131,52 @@ def test_delete_unused_account_still_works(client):
 
 # ---------------------------------------------------------------------------
 # The closing-date lock could be switched off by the principal it constrains.
+# No token reaches settings any more: an admin-role token from before 2.29.0
+# is refused at the door (#659) and no other role writes settings, so these
+# pin both refusals, each by its own sentence.
 # ---------------------------------------------------------------------------
 
 
-def test_token_cannot_clear_or_roll_back_closing_date(client):
+def test_token_cannot_clear_or_roll_back_closing_date(client, legacy_admin_token):
     assert (
         client.put("/api/settings", json={"closing_date": "2026-06-30"}).status_code
         == 200
     )
-    tc = _bearer(_mint(client))
+    keeper = client.post("/api/tokens", json={"label": "keeper", "role": "bookkeeper"})
+    assert keeper.status_code == 201, keeper.text
+    refusals = (
+        (_bearer(legacy_admin_token()), "can't be administrators"),
+        (_bearer(keeper.json()["token"]), "Your role doesn't allow this action"),
+    )
+    for tc, sentence in refusals:
+        cleared = tc.put("/api/settings", json={"closing_date": ""})
+        assert cleared.status_code == 403, cleared.text
+        assert sentence in cleared.json()["detail"]
 
-    cleared = tc.put("/api/settings", json={"closing_date": ""})
-    assert cleared.status_code == 403, cleared.text
-
-    rolled = tc.put("/api/settings", json={"closing_date": "2026-01-01"})
-    assert rolled.status_code == 403, rolled.text
+        rolled = tc.put("/api/settings", json={"closing_date": "2026-01-01"})
+        assert rolled.status_code == 403, rolled.text
+        assert sentence in rolled.json()["detail"]
 
     assert client.get("/api/settings").json()["closing_date"] == "2026-06-30"
 
 
-def test_token_may_still_tighten_the_closing_date(client):
+def test_no_token_tightens_the_closing_date_either(client, legacy_admin_token):
+    """Settings are an administrator's, and since #659 no token is one: the
+    admin token from before 2.29.0 that used to reach this is refused at
+    the door, so a token can neither loosen nor tighten the closing date."""
     client.put("/api/settings", json={"closing_date": "2026-06-30"})
-    tc = _bearer(_mint(client))
+    tc = _bearer(legacy_admin_token())
     r = tc.put("/api/settings", json={"closing_date": "2026-07-31"})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 403, r.text
+    assert "can't be administrators" in r.json()["detail"]
+    assert client.get("/api/settings").json()["closing_date"] == "2026-06-30"
 
 
-def test_token_cannot_set_closing_date_password(client):
-    tc = _bearer(_mint(client))
+def test_token_cannot_set_closing_date_password(client, legacy_admin_token):
+    tc = _bearer(legacy_admin_token())
     r = tc.put("/api/settings", json={"closing_date_password": "agent-set-this"})
     assert r.status_code == 403, r.text
+    assert "can't be administrators" in r.json()["detail"]
 
 
 def test_session_user_may_still_clear_closing_date(client):
@@ -169,12 +185,14 @@ def test_session_user_may_still_clear_closing_date(client):
     assert r.status_code == 200, r.text
 
 
-def test_token_settings_writes_are_otherwise_unaffected(client):
-    """The guard must not block unrelated settings updates once a lock is set."""
+def test_session_settings_writes_are_otherwise_unaffected(client):
+    """The closing-date guard must not block unrelated settings updates
+    once a lock is set (a signed-in administrator's; no token writes
+    settings since #659)."""
     client.put("/api/settings", json={"closing_date": "2026-06-30"})
-    tc = _bearer(_mint(client))
-    r = tc.put("/api/settings", json={"company_name": "Still Editable LLC"})
+    r = client.put("/api/settings", json={"company_name": "Still Editable LLC"})
     assert r.status_code == 200, r.text
+    assert client.get("/api/settings").json()["company_name"] == "Still Editable LLC"
 
 
 # ---------------------------------------------------------------------------

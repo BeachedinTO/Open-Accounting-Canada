@@ -13,6 +13,7 @@ from app.schemas.common import StrictModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.models.fixed_assets import (
     DepreciationMethod,
     FixedAsset,
@@ -156,13 +157,9 @@ def _payloads(db: Session, assets: list) -> list[dict]:
 
 @router.get("/types")
 def list_types(include_inactive: bool = False, db: Session = Depends(get_db)):
-    # Companies created before 2.9.0 have no types at all; give them the
-    # same default a new company gets, the first time the page asks.
-    if db.query(FixedAssetType.id).first() is None:
-        from app.seed.fixed_assets import ensure_default_asset_type
-
-        if ensure_default_asset_type(db) is not None:
-            db.commit()
+    # The company's own types. A new company gets the default one at setup,
+    # books from before 2.9.0 got it from the migration; a read never makes
+    # it (#662).
     q = db.query(FixedAssetType)
     if not include_inactive:
         q = q.filter(FixedAssetType.is_active.is_(True))
@@ -185,7 +182,9 @@ def update_type(type_id: int, data: AssetTypeUpdate, db: Session = Depends(get_d
     row = db.get(FixedAssetType, type_id)
     if not row:
         raise HTTPException(status_code=404, detail="Asset type not found")
-    for key, value in data.model_dump(exclude_unset=True).items():
+    for key, value in reject_null_updates(
+        FixedAssetType, data.model_dump(exclude_unset=True)
+    ).items():
         setattr(row, key, value)
     db.commit()
     db.refresh(row)
@@ -270,7 +269,7 @@ def update_asset(asset_id: int, data: AssetUpdate, db: Session = Depends(get_db)
         raise HTTPException(status_code=404, detail="Asset not found")
     if asset.status == FixedAssetStatus.DISPOSED:
         raise HTTPException(status_code=400, detail="Disposed assets are read-only")
-    fields = data.model_dump(exclude_unset=True)
+    fields = reject_null_updates(FixedAsset, data.model_dump(exclude_unset=True))
     if "purchase_price" in fields or "salvage_value" in fields:
         check_amounts(
             fields.get("purchase_price", asset.purchase_price),

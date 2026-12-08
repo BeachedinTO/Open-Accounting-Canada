@@ -16,8 +16,11 @@
 # ============================================================================
 
 import uuid
+from datetime import date as dt_date
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from app.services.terminology import said
 from app.schemas.common import StrictModel
 from sqlalchemy.orm import Session
 
@@ -32,6 +35,17 @@ class CheckoutSessionRequest(StrictModel):
     payment_token: str
 
 
+class PayoutRequest(StrictModel):
+    """A provider payout that arrived without a bank feed (#584): the net
+    that landed in the bank, the processor's fee for the batch (0 when it
+    was already booked at capture), the date, and the bank account."""
+
+    date: dt_date
+    bank_account_id: int
+    net: Decimal
+    fee: Decimal = Decimal("0")
+
+
 router = APIRouter(prefix="/api/payments", tags=["payments"])
 
 
@@ -39,7 +53,9 @@ def _resolve_provider(name: str):
     try:
         return get_provider(name)
     except KeyError:
-        raise HTTPException(status_code=400, detail=f"Unknown payment provider: {name}")
+        raise HTTPException(
+            status_code=400, detail=said("Unknown payment provider: {}", name)
+        )
 
 
 def _require_provider(db: Session, name: str):
@@ -73,7 +89,18 @@ def create_checkout(
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     if invoice.status in (InvoiceStatus.PAID, InvoiceStatus.VOID):
-        raise HTTPException(status_code=400, detail="Invoice is already paid or void")
+        from app.services.donor_documents import invoice_name
+        from app.services.terminology import said, terms_from_db
+
+        # the payer is told which document, by the name it prints under (a
+        # nonprofit's program-fee invoice is an Invoice, not a Pledge)
+        raise HTTPException(
+            status_code=400,
+            detail=said(
+                "{} is already paid or void",
+                invoice_name(invoice, terms_from_db(db)),
+            ),
+        )
     if invoice.balance_due <= 0:
         raise HTTPException(status_code=400, detail="No balance due")
     from app.services.currency import document_currency, home_currency
@@ -139,6 +166,7 @@ async def provider_webhook(
         invoice_id,
         result.external_id,
         result.amount,
+        fee=result.fee,
     )
     return {"status": status}
 
@@ -166,6 +194,14 @@ def check_status(provider_name: str, invoice_id: int, db: Session = Depends(get_
     if not external_id:
         return {"status": "no_checkout"}
 
+    # Already recorded (the webhook, or an earlier poll, got there first):
+    # skip poll_status, which with clearing on would make an extra provider
+    # call just to fetch a fee we won't post again.
+    from app.models.payments import Payment
+
+    if db.query(Payment).filter(Payment.reference == external_id).first():
+        return {"status": "already_processed", "provider_status": "paid"}
+
     result = provider.poll_status(external_id, settings)
     if result.status == "paid" and result.amount is not None:
         recorded = record_provider_payment(
@@ -175,35 +211,122 @@ def check_status(provider_name: str, invoice_id: int, db: Session = Depends(get_
             result.invoice_id or invoice.id,
             result.external_id,
             result.amount,
+            fee=result.fee,
         )
         return {"status": recorded, "provider_status": result.status}
     return {"status": "not_paid", "provider_status": result.status}
 
 
+NO_PAYMENT_LINK = (
+    "This invoice has no payment link yet. Copy Payment Link on the invoice "
+    "makes it (POST on this path)."
+)
+
+
+def _pay_url(request: Request, invoice: Invoice) -> dict:
+    base_url = str(request.base_url).rstrip("/")
+    return {"url": f"{base_url}/pay/{invoice.payment_token}"}
+
+
 @router.get("/payment-link/{invoice_id}")
 def get_payment_link(invoice_id: int, request: Request, db: Session = Depends(get_db)):
-    """Get the public payment URL for an invoice (provider-agnostic)."""
+    """The invoice's public payment URL as it stands. A read (#659): it used
+    to make the link when the invoice had none, a write a bookkeeper's
+    token or an agent's read tool reached. With none, ``url`` is null and
+    ``note`` says how to make one; POST on this path makes it. The read is
+    a bookkeeper's or an administrator's (#822): the middleware refuses a
+    read-only or accountant sign-in or token before this runs
+    (app.main._SENDING_READ_RE), since copying the link is how the invoice
+    is sent."""
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
-
     if not invoice.payment_token:
-        # Making the link writes the invoice's token: a read-only sign-in
-        # reads a link that exists but can't make one (skytech, 2.18.0
-        # gate: this GET was a write the read-only role could reach).
-        from app.routes._roles import current_role
+        return {"url": None, "note": NO_PAYMENT_LINK}
+    return _pay_url(request, invoice)
 
-        if current_role(request) == "readonly":
-            raise HTTPException(
-                status_code=403,
-                detail="This invoice has no payment link yet, and a read-only "
-                "sign-in can't make one: ask an administrator or bookkeeper.",
-            )
+
+@router.post("/payment-link/{invoice_id}")
+def make_payment_link(invoice_id: int, request: Request, db: Session = Depends(get_db)):
+    """Make the invoice's public payment link, or answer the one it has
+    (the link is stable: making it twice is the same link). A write, so
+    the roles that may write reach it and a read-only one cannot (#659)."""
+    invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if not invoice.payment_token:
         invoice.payment_token = str(uuid.uuid4())
         db.commit()
+    return _pay_url(request, invoice)
 
-    base_url = str(request.base_url).rstrip("/")
-    return {"url": f"{base_url}/pay/{invoice.payment_token}"}
+
+@router.post("/{provider_name}/payout")
+def record_payout(
+    provider_name: str, data: PayoutRequest, db: Session = Depends(get_db)
+):
+    """Record a provider payout that arrived without a bank feed (#584):
+    post it from the bank account, clearing the provider's clearing account
+    for the gross (net + fee) and booking any fee, the same split a feed
+    payout uses. Needs clearing on, or a balance still waiting in the clearing
+    account; the gross may not exceed that balance."""
+    from app.models.accounts import Account
+    from app.services.accounting import _q
+    from app.services.bank_posting import post_bank_entry, require_bank_account
+    from app.services.payments.clearing import (
+        DISPLAY_NAMES,
+        PROVIDER_NAMES,
+        clearing_account_id,
+        clearing_balance,
+        fee_account_id,
+        payouts_allowed,
+    )
+
+    if provider_name not in PROVIDER_NAMES:
+        raise HTTPException(
+            status_code=400, detail=said("Unknown payment provider: {}", provider_name)
+        )
+    display = DISPLAY_NAMES[provider_name]
+    # Allowed while clearing is on, and after it is turned off until the
+    # clearing balance is paid out.
+    if not payouts_allowed(db, provider_name):
+        raise HTTPException(
+            status_code=400,
+            detail=f"{display} clearing is off and holds nothing to pay out; turn it on first",
+        )
+    net, fee = _q(data.net), _q(data.fee)
+    if fee < 0:
+        raise HTTPException(status_code=400, detail="The fee cannot be negative")
+    if net <= 0:
+        raise HTTPException(status_code=400, detail="The payout must be more than zero")
+
+    gross = net + fee  # CR clearing the gross, DR fee, DR bank the net
+    held = clearing_balance(db, provider_name)
+    if gross > held:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The gross ({gross:,.2f}) is more than {display} Clearing holds "
+                f"({held:,.2f}). Enter the net that reached the bank and only the "
+                "fee not already booked at capture."
+            ),
+        )
+    bank = require_bank_account(db, data.bank_account_id)  # 400 if not bank-kind
+    clearing = db.get(Account, clearing_account_id(db, provider_name))
+    splits = [(clearing, gross, f"{display} payout")]
+    if fee > 0:
+        fee_acct = db.get(Account, fee_account_id(db, provider_name))
+        splits.append((fee_acct, -fee, f"{display} payout fee"))
+    txn = post_bank_entry(
+        db,
+        bank,
+        data.date,
+        net,
+        clearing,
+        payee=f"{display} payout",
+        splits=splits,
+    )
+    db.commit()
+    return {"status": "payout_recorded", "transaction_id": txn.id}
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,11 @@ from typing import Optional
 
 from pydantic import BaseModel
 from app.schemas.common import StrictModel
+<<<<<<< HEAD
 from app.schemas.expenses import PurchaseLineCreate
+=======
+from app.schemas.attachments import PendingAttachmentIds
+>>>>>>> v2.32.3
 
 
 class CCChargeCreate(StrictModel):
@@ -23,6 +27,8 @@ class CCChargeCreate(StrictModel):
     customer_id: Optional[int] = None  # bsq: charges the customer's own job
     lines: list[PurchaseLineCreate] = []  # bsq: split, each pre-HST
     function: Optional[str] = None  # nonprofit: program | management | fundraising
+    # Files attached on the form before this first save (#796)
+    pending_attachments: PendingAttachmentIds = []
 
 
 class CCChargeResponse(BaseModel):

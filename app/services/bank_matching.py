@@ -10,24 +10,31 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 from fastapi import HTTPException
-from sqlalchemy import exists
+from sqlalchemy import exists, func
 from sqlalchemy.orm import Session
 
 from app.models.accounts import Account
+from app.models.contacts import Customer, Vendor
 from app.models.banking import BankAccount, BankTransaction
 from app.models.transactions import Transaction, TransactionLine
 from app.services.accounting import _q
 from app.services.bank_posting import post_bank_entry
 from app.services.bank_register import (
+    document_name,
+    document_names,
     payees_for,
     references_for,
     source_link,
     voided_transaction_ids,
 )
 from app.services.closing_date import check_closing_date
+from app.services.entry_text import BANK_ENTRY_HEADER, header_text
 
 AUTO_WINDOW_DAYS = 5
 CANDIDATE_WINDOW_DAYS = 30
+# the ranges Match offers (#1050): days either side of the line's date,
+# "all" for any date
+MATCH_RANGES = {"30": 30, "90": 90, "365": 365, "all": None}
 
 
 def _feed_account(db: Session, bt: BankTransaction) -> Account:
@@ -50,12 +57,13 @@ def candidate_lines(
     account_id: int,
     amount: Decimal,
     on_date: date,
-    window_days: int = CANDIDATE_WINDOW_DAYS,
+    window_days: int | None = CANDIDATE_WINDOW_DAYS,
     exclude_line_ids=frozenset(),
 ) -> list[dict]:
     """Unlinked, unreconciled ledger lines on `account_id` with exactly this
-    amount on the statement's side, within the window, nearest date first.
-    Voided postings and their reversals never qualify."""
+    amount on the statement's side, within the window (None: any date,
+    #1050), nearest date first. Voided postings and their reversals never
+    qualify."""
     amount = _q(amount)
     side = TransactionLine.debit if amount > 0 else TransactionLine.credit
     linked = exists().where(BankTransaction.transaction_line_id == TransactionLine.id)
@@ -67,9 +75,12 @@ def candidate_lines(
         .filter(TransactionLine.reconciliation_id.is_(None))
         .filter(~linked)
         .filter(~Transaction.source_type.like("%\\_void", escape="\\"))
-        .filter(Transaction.date >= on_date - timedelta(days=window_days))
-        .filter(Transaction.date <= on_date + timedelta(days=window_days))
     )
+    if window_days is not None:
+        q = q.filter(
+            Transaction.date >= on_date - timedelta(days=window_days),
+            Transaction.date <= on_date + timedelta(days=window_days),
+        )
     rows = [(tl, txn) for tl, txn in q.all() if tl.id not in exclude_line_ids]
     if not rows:
         return []
@@ -78,16 +89,19 @@ def candidate_lines(
     payees = payees_for(db, [txn for _, txn in rows])
     refs = references_for(db, list({txn.id: txn for _, txn in rows}.values()))
     rows.sort(key=lambda r: (abs((r[1].date - on_date).days), r[1].id, r[0].id))
+    names = document_names(db, (txn for _, txn in rows))
     return [
         {
             "line_id": tl.id,
             "transaction_id": txn.id,
             "date": txn.date.isoformat(),
             "days_off": abs((txn.date - on_date).days),
-            "description": txn.description or tl.description or "",
+            "description": header_text(txn, tl.description),
             "payee": payees.get(txn.id, ""),
             "reference": refs.get(txn.id, ""),
             "source_type": txn.source_type,
+            "source_kind": txn.source_kind,
+            "doc_label": document_name(txn, names),
             "source_link": source_link(txn),
             "amount": float(amount),
             "cleared": bool(tl.cleared),
@@ -189,6 +203,47 @@ def unmatch(db: Session, bt: BankTransaction) -> BankTransaction:
     return bt
 
 
+def vendor_named(db: Session, name: str | None) -> Vendor | None:
+    """The vendor whose name is `name`, ignoring capitals and the spaces
+    around it: an active one first, else an inactive one (its history is
+    still its own). None for an empty name or no such vendor."""
+    key = (name or "").strip().lower()
+    if not key:
+        return None
+    return (
+        db.query(Vendor)
+        .filter(func.lower(func.trim(Vendor.name)) == key)
+        .order_by(Vendor.is_active.desc(), Vendor.id)
+        .first()
+    )
+
+
+def _entry_vendor(
+    db: Session,
+    bt: BankTransaction,
+    payee: str | None,
+    vendor_id: int | None,
+    rule_vendor: bool = True,
+) -> Vendor | None:
+    """The vendor a feed line posts to (#491): the one asked for; else the
+    one named by the bank rule the statement line follows (#493), unless
+    `rule_vendor` is False (money in whose rule names a customer, #1075);
+    else the vendor its payee names."""
+    from app.services.bank_rules_engine import rule_for
+
+    if vendor_id is not None:
+        vendor = db.query(Vendor).filter(Vendor.id == vendor_id).first()
+        if not vendor:
+            raise HTTPException(status_code=404, detail="Vendor not found")
+        return vendor
+    rule = rule_for(db, bt.payee) if rule_vendor else None
+    if rule is not None and rule.vendor_id:
+        vendor = db.query(Vendor).filter(Vendor.id == rule.vendor_id).first()
+        if vendor is not None:
+            return vendor
+    return vendor_named(db, payee)
+
+
 def add(
     db: Session,
     bt: BankTransaction,
@@ -197,35 +252,102 @@ def add(
     memo: str | None = None,
     class_id: int | None = None,
     job_id: int | None = None,
+    vendor_id: int | None = None,
+    splits: list | None = None,
+    customer_id: int | None = None,
 ) -> BankTransaction:
-    """Post the statement line as a register entry and link it."""
+    """Post the statement line as a register entry and link it. The entry
+    names the vendor asked for, or the one whose name is the payee (#491);
+    a payee no vendor has is left as text, and the review row offers to
+    make it one (`attach_vendors`).
+
+    With `splits` ([(account, amount, memo[, dims]), …] adding up to the
+    statement amount, #584) the other side is several accounts — a provider
+    payout clears its clearing account and books the fee. Splits replace the
+    single category; the two are mutually exclusive."""
     acct = _feed_account(db, bt)
     if bt.transaction_line_id or bt.match_status == "added":
         raise HTTPException(
             status_code=400, detail="Statement line is already in the books"
         )
-    cat_id = category_account_id or bt.category_account_id
-    if not cat_id:
-        raise HTTPException(
-            status_code=400, detail="Pick a category (account) to add this line"
-        )
-    category = db.query(Account).filter(Account.id == cat_id).first()
-    if not category:
-        raise HTTPException(status_code=404, detail="Category account not found")
+    if splits:
+        if category_account_id:
+            raise HTTPException(
+                status_code=400,
+                detail="A split line replaces the category; pick one, not both",
+            )
+        category = splits[0][0]  # for post_bank_entry's account/transfer checks
+    else:
+        cat_id = category_account_id or bt.category_account_id
+        if not cat_id:
+            raise HTTPException(
+                status_code=400, detail="Pick a category (account) to add this line"
+            )
+        category = db.query(Account).filter(Account.id == cat_id).first()
+        if not category:
+            raise HTTPException(status_code=404, detail="Category account not found")
     check_closing_date(db, bt.date)
+    if not splits:
+        # what the review row picked and kept on the line (#904), where the
+        # caller named nothing; a split's lines carry their own
+        class_id, job_id, vendor_id, customer_id, payee = _with_picks(
+            db, bt, class_id, job_id, vendor_id, customer_id, payee
+        )
+    # the customer and memo the line's bank rule gives it (#1075), where
+    # nothing was picked or typed; the customer only on money in, and there
+    # it stands in for the rule's vendor
+    rule_cust = rule_text = None
+    if not splits:
+        from app.services.bank_rules_engine import rule_customer, rule_for, rule_memo
+
+        rule = rule_for(db, bt.payee)
+        rule_cust = rule_customer(db, rule, bt.amount)
+        rule_text = rule_memo(rule)
+        if customer_id is None and rule_cust is not None:
+            customer_id = rule_cust.id
+    # the memo typed on the row and kept on the line (#1049), where the
+    # caller sent none, then the rule's; a payout's split lines carry their
+    # own
+    memo = (
+        (memo or "").strip() or (None if splits else bt.pick_memo) or rule_text or None
+    )
+    typed = (payee or "").strip() or None
+    vendor = _entry_vendor(
+        db, bt, typed or bt.payee, vendor_id, rule_vendor=rule_cust is None
+    )
+    customer = db.get(Customer, customer_id) if customer_id and not splits else None
+    # the name picked, or the rule's vendor, is the entry's payee, so the
+    # register, the entry and every list by name show it; the bank's own
+    # words stay on the entry as its memo
+    payee = entry_payee(bt, typed, vendor, customer)
+    if not memo and payee != bt.payee:
+        memo = bt.description or bt.payee
+    if not splits and (class_id is None or job_id is None):
+        # the class and job the statement line's rule names (#675), where
+        # the caller named none; a split's lines carry their own
+        from app.services.bank_rules_engine import rule_dimensions
+
+        rule_class, rule_job = rule_dimensions(db, bt.payee)
+        class_id = class_id if class_id is not None else rule_class
+        job_id = job_id if job_id is not None else rule_job
     txn = post_bank_entry(
         db,
         acct,
         bt.date,
         bt.amount,
         category,
-        payee=payee or bt.payee,
+        payee=payee,
         memo=memo or bt.description,
         reference=bt.check_number,
         class_id=class_id,
         job_id=job_id,
         source_id=bt.id,
+        splits=splits,
+        customer_id=None if splits else customer_id,
     )
+    if vendor is not None and txn.source_type == "bank_entry":
+        # a transfer between two bank or card accounts has no vendor
+        txn.vendor_id = vendor.id
     db.flush()
     line = (
         db.query(TransactionLine)
@@ -238,7 +360,175 @@ def add(
     _link(bt, line, "added")
     if category_account_id:
         bt.category_account_id = category_account_id
+    # the entry has them now; the line is out of To review (#904)
+    clear_picks(bt)
     return bt
+
+
+def entry_payee(bt: BankTransaction, typed, vendor, customer) -> str | None:
+    """The payee a feed line posts with: a name typed for it; else, money
+    in, the customer picked and then the vendor, money out the vendor (the
+    one picked, the rule's or the one the bank text names) and then the
+    customer; else the bank's text, as before."""
+    if typed:
+        return typed
+    names = [customer, vendor] if _q(bt.amount) > 0 else [vendor, customer]
+    for party in names:
+        if party is not None and (party.name or "").strip():
+            return party.name.strip()
+    return bt.payee
+
+
+# The review row's picks kept on a statement line (#904): the request
+# field -> the line's column.
+PICKS = {
+    "class_id": "pick_class_id",
+    "job_id": "pick_job_id",
+    "vendor_id": "pick_vendor_id",
+    "customer_id": "pick_customer_id",
+    "payee": "pick_payee",
+    "memo": "pick_memo",
+}
+
+
+def clear_picks(bt: BankTransaction) -> None:
+    for column in PICKS.values():
+        setattr(bt, column, None)
+
+
+def set_picks(db: Session, bt: BankTransaction, picks: dict) -> BankTransaction:
+    """Keep what a review row picked besides the category (#904): the
+    class, the job, the vendor or customer, or a name typed that is no
+    vendor's. Saved as picked, the way the category is (set_category), so
+    another line's Add, Exclude, Match or Rule…, which draw the list again,
+    and a reload keep them. Each key given is saved (None clears it); a key
+    left out is left as it was. Each is checked as Add checks it: a live
+    class and job, a vendor or an active customer that exists."""
+    from app.services.dimensions import require_dimensions
+
+    if bt.transaction_line_id or bt.match_status == "added":
+        raise HTTPException(
+            status_code=400,
+            detail="This statement line is already in the books; its picks can't change here",
+        )
+    require_dimensions(db, picks.get("class_id"), picks.get("job_id"))
+    vendor_id = picks.get("vendor_id")
+    if vendor_id is not None and db.get(Vendor, vendor_id) is None:
+        raise HTTPException(status_code=404, detail="Vendor not found")
+    customer_id = picks.get("customer_id")
+    if customer_id is not None:
+        customer = db.get(Customer, customer_id)
+        if customer is None:
+            raise HTTPException(status_code=404, detail="Customer not found")
+        if not customer.is_active:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{customer.name} is inactive; pick another name",
+            )
+    for key, value in picks.items():
+        if key in ("payee", "memo"):
+            value = (value or "").strip() or None
+        setattr(bt, PICKS[key], value)
+    return bt
+
+
+def _with_picks(db, bt, class_id, job_id, vendor_id, customer_id, payee):
+    """The add call's class, job, vendor, customer and payee, each one the
+    caller left out taken from the line's kept picks (#904). A pick whose
+    record is gone since is passed over; one used is checked as a picked
+    one is (a live class and job of the customer named, an active
+    customer)."""
+    from app.services.dimensions import require_dimensions
+    from app.models.classes import TxnClass
+    from app.models.jobs import Job
+
+    used = False
+
+    def kept(value, column, model=None):
+        nonlocal used
+        if value is not None:
+            return value
+        pick = getattr(bt, column)
+        if pick is None or (model is not None and db.get(model, pick) is None):
+            return None
+        used = True
+        return pick
+
+    class_id = kept(class_id, "pick_class_id", TxnClass)
+    job_id = kept(job_id, "pick_job_id", Job)
+    vendor_id = kept(vendor_id, "pick_vendor_id", Vendor)
+    customer_id = kept(customer_id, "pick_customer_id", Customer)
+    if not payee and bt.pick_payee:
+        payee, used = bt.pick_payee, True
+    if used:
+        require_dimensions(db, class_id, job_id, customer_id)
+        customer = db.get(Customer, customer_id) if customer_id else None
+        if customer is not None and not customer.is_active:
+            raise HTTPException(
+                status_code=422,
+                detail=f"{customer.name} is inactive; pick another name",
+            )
+    return class_id, job_id, vendor_id, customer_id, payee
+
+
+def entry_vendors(db: Session, rows) -> dict[int, Vendor]:
+    """The vendor on each added statement line's entry, by line id."""
+    txn_ids = {r.transaction_id for r in rows if r.transaction_id}
+    if not txn_ids:
+        return {}
+    pairs = (
+        db.query(Transaction.id, Vendor)
+        .join(Vendor, Transaction.vendor_id == Vendor.id)
+        .filter(Transaction.id.in_(txn_ids))
+        .all()
+    )
+    by_txn = dict(pairs)
+    return {r.id: by_txn[r.transaction_id] for r in rows if r.transaction_id in by_txn}
+
+
+def needs_vendor(db: Session, bt: BankTransaction) -> bool:
+    """An added line whose entry is money out, has a payee and names no
+    vendor: the one the review row offers to make a vendor of."""
+    if bt.match_status != "added" or not bt.transaction_id or bt.amount >= 0:
+        return False
+    txn = db.query(Transaction).filter(Transaction.id == bt.transaction_id).first()
+    return bool(
+        txn
+        and txn.source_type == "bank_entry"
+        and txn.vendor_id is None
+        and (txn.description or "").strip()
+        and txn.description != BANK_ENTRY_HEADER
+    )
+
+
+def attach_vendors(db: Session, line_ids: list[int]) -> dict:
+    """Name a vendor on the entries these added feed lines posted (#491):
+    the vendor their payee names, made when there is none, the way the
+    register's "Add X as a vendor?" makes one. A line not added from the
+    feed, money in, a transfer or an entry that already names a vendor is
+    left as it is. Returns the vendors made and the entries linked."""
+    rows = (
+        db.query(BankTransaction)
+        .filter(BankTransaction.id.in_(line_ids or [-1]))
+        .order_by(BankTransaction.id)
+        .all()
+    )
+    created, linked = [], 0
+    for bt in rows:
+        if not needs_vendor(db, bt):
+            continue
+        txn = db.query(Transaction).get(bt.transaction_id)
+        name = txn.description.strip()
+        vendor = vendor_named(db, name)
+        if vendor is None:
+            vendor = Vendor(name=name)
+            db.add(vendor)
+            db.flush()
+            created.append({"id": vendor.id, "name": vendor.name})
+        txn.vendor_id = vendor.id
+        linked += 1
+    db.flush()
+    return {"created": created, "linked": linked}
 
 
 def set_category(
@@ -279,31 +569,81 @@ def exclude(bt: BankTransaction) -> BankTransaction:
 
 
 def restore(bt: BankTransaction) -> BankTransaction:
-    if bt.match_status != "excluded":
+    """Back to To review: a line the user excluded, or one an import set
+    aside as already in the books (bank_dedupe.IN_BOOKS)."""
+    from app.services.bank_dedupe import EXCLUDED
+
+    if bt.match_status not in EXCLUDED:
         raise HTTPException(status_code=400, detail="Statement line is not excluded")
     bt.match_status = "unmatched"
     return bt
 
 
-def add_all(db: Session, bank_account: BankAccount) -> dict:
+def add_all(
+    db: Session,
+    bank_account: BankAccount,
+    picks: dict | None = None,
+    only: list[int] | None = None,
+) -> dict:
     """Add every unmatched line that already carries a category (from a
-    rule or the user). Lines that cannot post are reported, not fatal."""
-    rows = (
-        db.query(BankTransaction)
-        .filter(
-            BankTransaction.bank_account_id == bank_account.id,
+    rule or the user). Lines that cannot post are reported, not fatal.
+    `picks` ({line id: {"class_id", "job_id", "vendor_id", "customer_id",
+    "payee", "memo"}}, #671) is what each review row chose besides its
+    category. With `only` (Add selected, #1053) just those lines are
+    added; one of them with no category, or no longer waiting, is reported
+    with the reason instead of being passed over in silence."""
+    picks = picks or {}
+    q = db.query(BankTransaction).filter(
+        BankTransaction.bank_account_id == bank_account.id
+    )
+    if only is None:
+        q = q.filter(
             BankTransaction.match_status == "unmatched",
             BankTransaction.category_account_id.isnot(None),
         )
-        .order_by(BankTransaction.date, BankTransaction.id)
-        .all()
-    )
-    added, skipped = 0, []
+    else:
+        q = q.filter(BankTransaction.id.in_(only or [-1]))
+    rows = q.order_by(BankTransaction.date, BankTransaction.id).all()
+    added, skipped, no_vendor = 0, [], []
+
+    def skip(bt, reason):
+        # each line not added is named by its date, the bank's text and
+        # its amount, for the page to say which one and why (W-190)
+        skipped.append(
+            {
+                "id": bt.id,
+                "reason": reason,
+                "date": bt.date.isoformat() if bt.date else None,
+                "payee": bt.payee or bt.description or None,
+                "amount": str(bt.amount),
+            }
+        )
+
+    if only is not None:
+        found = {bt.id for bt in rows}
+        skipped += [
+            {"id": i, "reason": "That line is not on this feed's To review list"}
+            for i in dict.fromkeys(only)
+            if i not in found
+        ]
+        waiting = []
+        for bt in rows:
+            if bt.transaction_line_id or bt.match_status in ("added", "auto", "manual"):
+                skip(bt, "That line is already in the books")
+            elif bt.match_status != "unmatched":
+                skip(bt, "That line is excluded; restore it to add it")
+            else:
+                waiting.append(bt)
+        rows = waiting
     for bt in rows:
         try:
             with db.begin_nested():
-                add(db, bt)
+                add(db, bt, **picks.get(bt.id, {}))
             added += 1
         except HTTPException as exc:
-            skipped.append({"id": bt.id, "reason": exc.detail})
-    return {"added": added, "skipped": skipped}
+            skip(bt, exc.detail)
+            continue
+        if needs_vendor(db, bt):
+            no_vendor.append(bt.id)
+    # the lines whose payee is no vendor yet, for the page to offer them
+    return {"added": added, "skipped": skipped, "without_vendor": no_vendor}

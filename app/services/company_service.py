@@ -29,17 +29,27 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.config import DATABASE_URL
+from app.services.terminology import said
 
 logger = logging.getLogger(__name__)
 
 # Strict pattern for Postgres database names: alphanumeric, underscores,
-# hyphens only.
-_VALID_DB_NAME = re.compile(r"^[a-zA-Z][a-zA-Z0-9_-]{0,62}$")
+# hyphens only. Applied with re.fullmatch (no ^...$) so a trailing "\n" can't
+# slip past -- Python's `$` matches just before a final newline.
+_VALID_DB_NAME = re.compile(r"[a-zA-Z][a-zA-Z0-9_-]{0,62}")
 
 # Strict allow-list for company .db filenames. Same trust-boundary shape as
-# backup_service._BACKUP_FILENAME_RE: safe character class, known extension,
+# backup_service._BACKUP_STEM_RE: safe character class, known extension,
 # NO path separators, NO ".." — validated before any path is constructed.
-_COMPANY_FILENAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}\.db$")
+_COMPANY_FILENAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\.db")
+
+# The sample company (#684): Henry Brown's Auto Body Shop, IRS Publication
+# 583. The picker names the file a sample; the books carry the business's
+# own name. A server (Postgres) install marks the row by its description.
+SAMPLE_COMPANY_NAME = "Sample: Henry Brown's Auto Body Shop"
+SAMPLE_BOOKS_NAME = "Henry Brown's Auto Body Shop"
+SAMPLE_DATABASE_NAME = "sample_henry_brown"
+SAMPLE_DESCRIPTION = "Sample company: IRS Publication 583, to try the app with"
 
 
 def _is_sqlite() -> bool:
@@ -91,7 +101,7 @@ def safe_company_filename(filename: str) -> str | None:
         return None
     if base.startswith(".") or ".." in base:
         return None
-    if not _COMPANY_FILENAME_RE.match(base):
+    if not _COMPANY_FILENAME_RE.fullmatch(base):
         return None
     return base
 
@@ -171,10 +181,14 @@ def _write_manifest(data: dict) -> None:
 
 
 def _current_company_file() -> str | None:
-    """Basename of the SQLite file the running app is connected to, if any."""
-    if not DATABASE_URL.startswith("sqlite:///"):
+    """Basename of the SQLite file the running app is connected to, if any:
+    on a Server Edition server, the company this request works in (#358)."""
+    from app.database import another_company_url
+
+    url = another_company_url() or DATABASE_URL
+    if not url.startswith("sqlite:///"):
         return None
-    raw = DATABASE_URL[len("sqlite:///") :]
+    raw = url[len("sqlite:///") :]
     if not raw or raw == ":memory:":
         return None
     return os.path.basename(raw)
@@ -182,14 +196,73 @@ def _current_company_file() -> str | None:
 
 def manifest_list_companies() -> list[dict]:
     current = _current_company_file()
-    return [
-        {
+    companies = []
+    for c in _read_manifest()["companies"]:
+        filename = c.get("file", "")
+        is_current = bool(filename) and filename == current
+        entry = {
             "name": c.get("name", ""),
-            "file": c.get("file", ""),
-            "is_current": bool(c.get("file")) and c.get("file") == current,
+            "file": filename,
+            "is_current": is_current,
+            "sample": bool(c.get("sample")),
+            # its file is gone from the company folder (#1054): deleted by
+            # hand, so the picker offers Remove from list
+            "missing": not is_current and _file_missing(filename),
         }
-        for c in _read_manifest()["companies"]
-    ]
+        note = None if is_current else _below_floor_note(filename)
+        if note:
+            entry["note"] = note
+        companies.append(entry)
+    return companies
+
+
+def _file_missing(filename: str) -> bool:
+    """True when the list names a company whose file is not in the company
+    folder: deleted or moved by hand (#1054), or a name no company file can
+    have."""
+    path = company_db_path(filename) if filename else None
+    return path is None or not path.exists()
+
+
+MISSING_NOT_LISTED = "That company is not on the list."
+MISSING_FILE_PRESENT = (
+    "That company's file is still in the company folder, so it stays on "
+    "the list. Open it to work in it."
+)
+
+
+def remove_missing_from_list(filename: str) -> dict:
+    """Take a company whose file is missing off the companies list (#1054).
+
+    Only the list's entry goes: nothing in the data folder is touched, and a
+    company whose file is still there is refused, so this can never stand in
+    for deleting a company. When it was the last company opened, the list
+    remembers the first one left instead."""
+    if not any(c.get("file") == filename for c in _read_manifest()["companies"]):
+        return {"success": False, "error": MISSING_NOT_LISTED}
+    if not _file_missing(filename):
+        return {"success": False, "error": MISSING_FILE_PRESENT}
+    _drop_manifest_entry(filename)
+    return {"success": True}
+
+
+def _below_floor_note(filename: str) -> str | None:
+    """The sentence the picker shows under a company file from before
+    2.29.0 (#769), which this build does not open. Read as the file lies;
+    None for every other file, and for one that cannot be read here (an
+    encrypted file: opening it says the same, once it is unlocked)."""
+    path = company_db_path(filename) if filename else None
+    if path is None or not path.exists():
+        return None
+    try:
+        from app.services.migration_floor import file_refusal
+
+        # a plain file only: an encrypted one says so when it is opened; a
+        # file a newer SlowBooks Pro last opened is said the same way (W-186)
+        return file_refusal(path, resolve_key=False)
+    except Exception:
+        logger.exception("Could not read the migration state of %s", filename)
+        return None
 
 
 def sync_manifest_name(company_name: str | None) -> bool:
@@ -227,6 +300,11 @@ def sync_manifest_name(company_name: str | None) -> bool:
     manifest = _read_manifest()
     changed = False
     for entry in manifest["companies"]:
+        if entry.get("sample") and name == SAMPLE_BOOKS_NAME:
+            # A sample's file is named "Sample: …" on the picker while its
+            # books carry the business's own name (#684); the two differ
+            # on purpose until someone renames the books.
+            continue
         if entry.get("file") == current and entry.get("name") != name:
             entry["name"] = name
             changed = True
@@ -341,6 +419,7 @@ def _init_company_db(url: str, company_name: str | None = None) -> None:
                             account_number=entry["account_number"],
                             account_type=AccountType(entry["account_type"]),
                             bank_kind=entry.get("bank_kind"),
+                            detail_type=entry.get("detail_type"),
                             is_system=True,
                         )
                     )
@@ -348,13 +427,22 @@ def _init_company_db(url: str, company_name: str | None = None) -> None:
                 from app.seed.fixed_assets import ensure_default_asset_type
 
                 ensure_default_asset_type(session)
+                from app.services.payment_terms import ensure_seeded
+
+                ensure_seeded(session)
                 session.commit()
     finally:
         engine.dispose()
 
 
-def manifest_create_company(name: str) -> dict:
-    """Create a new company file: migrate it, seed it, register it."""
+def manifest_create_company(
+    name: str, *, books_name: str | None = None, sample: bool = False
+) -> dict:
+    """Create a new company file: migrate it, seed it, register it.
+
+    ``books_name`` is the name written into the books when it differs from
+    the picker's (the sample company, #684); ``sample`` marks the manifest
+    entry as one."""
     name = (name or "").strip()
     if not name:
         return {"success": False, "error": "Company name is required"}
@@ -380,13 +468,13 @@ def manifest_create_company(name: str) -> dict:
     ):
         return {
             "success": False,
-            "error": f"A company file named '{filename}' already exists",
+            "error": said("A company file named '{}' already exists", filename),
         }
 
     companies_dir().mkdir(parents=True, exist_ok=True)
     url = "sqlite:///" + db_path.as_posix()
     try:
-        _init_company_db(url, company_name=name)
+        _init_company_db(url, company_name=books_name or name)
     except Exception:
         logger.exception("Failed to create company database %s", filename)
         db_path.unlink(missing_ok=True)
@@ -395,7 +483,10 @@ def manifest_create_company(name: str) -> dict:
             "error": "Failed to create company database. Check logs for details.",
         }
 
-    manifest["companies"].append({"name": name, "file": filename})
+    entry = {"name": name, "file": filename}
+    if sample:
+        entry["sample"] = True
+    manifest["companies"].append(entry)
     if not manifest.get("last_opened"):
         manifest["last_opened"] = filename
     _write_manifest(manifest)
@@ -451,6 +542,7 @@ def list_companies(db: Session) -> list[dict]:
                     c.last_accessed.isoformat() if c.last_accessed else None
                 ),
                 "is_current": is_current,
+                "sample": c.description == SAMPLE_DESCRIPTION,
             }
         )
     if current_db and not found_current:
@@ -465,6 +557,7 @@ def list_companies(db: Session) -> list[dict]:
                 "description": "the database this server is connected to",
                 "last_accessed": None,
                 "is_current": True,
+                "sample": False,
             },
         )
     return rows
@@ -479,17 +572,23 @@ def _current_database_name() -> str | None:
 
 
 def create_company(
-    db: Session, name: str, database_name: str = None, description: str = None
+    db: Session,
+    name: str,
+    database_name: str = None,
+    description: str = None,
+    *,
+    books_name: str | None = None,
+    sample: bool = False,
 ) -> dict:
     """Create a new company database (Postgres DB or SQLite file per mode)."""
     if _is_sqlite():
-        return manifest_create_company(name)
+        return manifest_create_company(name, books_name=books_name, sample=sample)
 
     if not database_name:
         return {"success": False, "error": "Database name is required"}
 
     # Validate database_name to prevent SQL injection
-    if not _VALID_DB_NAME.match(database_name):
+    if not _VALID_DB_NAME.fullmatch(database_name):
         return {
             "success": False,
             "error": "Invalid database name. Use only letters, numbers, underscores, and hyphens.",
@@ -500,7 +599,10 @@ def create_company(
     # Check if company already exists
     existing = db.query(Company).filter(Company.database_name == database_name).first()
     if existing:
-        return {"success": False, "error": f"Database '{database_name}' already exists"}
+        return {
+            "success": False,
+            "error": said("Database '{}' already exists", database_name),
+        }
 
     # Create the database
     base_url = _base_url()
@@ -523,7 +625,7 @@ def create_company(
         # both do. A create_all-only database would boot with zero accounts
         # and no alembic version stamp, so future upgrades would not apply
         # cleanly.
-        _init_company_db(base_url + database_name, company_name=name)
+        _init_company_db(base_url + database_name, company_name=books_name or name)
 
         # Register in master DB
         company = Company(
@@ -549,3 +651,110 @@ def create_company(
 def get_company_db_url(database_name: str) -> str:
     """Get the full database URL for a company."""
     return _base_url() + database_name
+
+
+def _seed_sample_db(url: str) -> dict:
+    """Build Henry Brown's books in the new company database at ``url``,
+    opened the way _init_company_db opens it to seed the chart."""
+    from app.seed.irs_sample import apply_company_settings, seed_sample
+
+    engine = create_engine(url)
+    try:
+        with Session(engine) as session:
+            try:
+                apply_company_settings(session)
+                made = seed_sample(session)
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+    finally:
+        engine.dispose()
+    return made
+
+
+def _drop_manifest_entry(filename: str) -> None:
+    manifest = _read_manifest()
+    manifest["companies"] = [
+        c for c in manifest["companies"] if c.get("file") != filename
+    ]
+    if manifest.get("last_opened") == filename:
+        manifest["last_opened"] = (
+            manifest["companies"][0]["file"] if manifest["companies"] else None
+        )
+    _write_manifest(manifest)
+
+
+def create_sample_company(db: Session) -> dict:
+    """Try a sample company (#684): a new company file named "Sample: Henry
+    Brown's Auto Body Shop", made the way + New Company makes one, then
+    filled with Henry Brown's books (app/seed/irs_sample.py). A second is
+    numbered; the company this request works in is never opened."""
+    if _is_sqlite():
+        taken = {c.get("file") for c in _read_manifest()["companies"]}
+        name = SAMPLE_COMPANY_NAME
+        n = 1
+        while True:
+            filename = company_filename_for(name)
+            path = company_db_path(filename) if filename else None
+            if (
+                filename not in taken
+                and path is not None
+                and not path.exists()
+                and company_name_taken_by(name) is None
+            ):
+                break
+            n += 1
+            name = f"{SAMPLE_COMPANY_NAME} {n}"
+        result = manifest_create_company(
+            name, books_name=SAMPLE_BOOKS_NAME, sample=True
+        )
+        if not result.get("success"):
+            return result
+        url = "sqlite:///" + path.as_posix()
+        try:
+            made = _seed_sample_db(url)
+        except Exception:
+            logger.exception("Failed to build the sample books in %s", filename)
+            _drop_manifest_entry(filename)
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(path) + suffix).unlink(missing_ok=True)
+            return {
+                "success": False,
+                "error": "Failed to build the sample company. Check logs for details.",
+            }
+        return {**result, "sample": True, "made": _counts(made)}
+
+    from app.models.companies import Company
+
+    taken = {c.database_name for c in db.query(Company).all()}
+    current = _current_database_name()
+    name, database_name, n = SAMPLE_COMPANY_NAME, SAMPLE_DATABASE_NAME, 1
+    while database_name in taken or database_name == current:
+        n += 1
+        name = f"{SAMPLE_COMPANY_NAME} {n}"
+        database_name = f"{SAMPLE_DATABASE_NAME}_{n}"
+    result = create_company(
+        db,
+        name,
+        database_name,
+        SAMPLE_DESCRIPTION,
+        books_name=SAMPLE_BOOKS_NAME,
+        sample=True,
+    )
+    if not result.get("success"):
+        return result
+    try:
+        made = _seed_sample_db(get_company_db_url(database_name))
+    except Exception:
+        logger.exception("Failed to build the sample books in %s", database_name)
+        return {
+            "success": False,
+            "error": "The sample company was created but its books could not be "
+            "filled in. Check server logs for details.",
+        }
+    return {**result, "name": name, "sample": True, "made": _counts(made)}
+
+
+def _counts(made: dict) -> dict:
+    return {k: (str(v) if not isinstance(v, int) else v) for k, v in made.items()}

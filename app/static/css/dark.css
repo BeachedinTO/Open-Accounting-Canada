@@ -1,5 +1,5 @@
 /* ============================================================================
- * Slowbooks Pro 2026 — Dark Mode Skin
+ * SlowBooks Pro 2026 — Dark Mode Skin
  * Feature 12: Toggle between QB2003 Blue theme and dark mode
  * Overrides CSS custom properties when [data-theme="dark"] is set on <html>
  * ============================================================================ */
@@ -74,6 +74,7 @@
 
     --success:        #4caf7a;
     --warning:        #e0a840;
+    --star-on:        #e0a840;
     --danger:         #e46969;   /* = --qb-red */
 }
 
@@ -95,9 +96,11 @@
     --focus-ring: var(--qb-gold);   /* the theme's own: 6.4:1 against the bar (style.css sets a light one) */
 }
 
-[data-theme="dark"] .topbar-brand { color: #e0e4ec; }
-[data-theme="dark"] .topbar-brand span { color: var(--qb-gold); }
+/* the company's logo keeps its white plate on the dark bar (style.css), the
+   bar's own dark line round it */
+[data-theme="dark"] #topbar .topbar-logo { border-color: #4a4e58; }
 [data-theme="dark"] .tb-btn { color: var(--text-secondary); }
+[data-theme="dark"] #topbar .skip-link--bar:hover { background: rgba(255,255,255,0.08); border-color: #4a4e58; color: #e0e4ec; }
 [data-theme="dark"] .tb-btn:hover { background: rgba(255,255,255,0.08); border-color: #4a4e58; color: #e0e4ec; }
 /* Back (NEW-42): gold words on a dark gold-tinted ground (6.7:1) and a gold
    border (6.4:1 against the bar's darker stop) while there is somewhere to
@@ -126,10 +129,12 @@
     --focus-halo: #080c14;   /* the keyboard's ring meets the sidebar's own dark: 9.1:1 */
 }
 
-[data-theme="dark"] .sidebar-header h1 { color: #e0e4ec; }
 [data-theme="dark"] .sidebar-edition { color: var(--qb-gold); }
 [data-theme="dark"] .nav-section { color: #7a8498; }
 [data-theme="dark"] .nav-link { color: #b0bcc8; }
+[data-theme="dark"] .recent-screens__toggle, [data-theme="dark"] .recent-screens__link, [data-theme="dark"] .recent-screens__clear { color: #b0bcc8; }
+[data-theme="dark"] .recent-screens__toggle:hover, [data-theme="dark"] .recent-screens__link:hover { color: #e0e4ec; background: rgba(255,255,255,0.05); }
+[data-theme="dark"] .recent-screens__link[aria-current="page"] { color: #ffffff; background: rgba(90,155,213,0.2); }
 [data-theme="dark"] .nav-link:hover { color: #e0e4ec; background: rgba(255,255,255,0.05); }
 [data-theme="dark"] .nav-link.active { color: #ffffff; background: rgba(90,155,213,0.2); }
 /* #505868 measured 2.53:1 against the sidebar — the footer carries the
@@ -170,6 +175,17 @@
 
 [data-theme="dark"] tbody tr:nth-child(even) { background: #181a22; }
 [data-theme="dark"] tbody tr:hover { background: #222838; }
+/* the hovered row's status text (W-227): the dark theme's own values back
+   (style.css darkens them for the light hover blue), and its light grey,
+   4.12:1 on #222838, a step lighter */
+[data-theme="dark"] tbody tr:hover {
+    --danger:     #e46969;   /* 4.57 */
+    --qb-red:     #e46969;
+    --qb-orange:  #e08050;   /* 5.16 */
+    --success:    #4caf7a;   /* 5.40 */
+    --warning:    #e0a840;   /* 6.89 */
+    --text-light: #8f98aa;   /* 5.07 */
+}
 /* the pay-run view's Employee column keeps its own ground (style.css) */
 [data-theme="dark"] .pay-run-table tbody tr:nth-child(even) td:first-child { background: #181a22; }
 [data-theme="dark"] .pay-run-table tbody tr:hover td:first-child { background: #222838; }
@@ -244,6 +260,14 @@
 [data-theme="dark"] .form-group :is(input:not([type="checkbox"], [type="radio"], [type="file"]), select, textarea),
 [data-theme="dark"] :where(#page-content, #modal) :where(input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"], [type="color"], [type="hidden"], [type="submit"], [type="button"], [type="reset"], [type="image"]), select, textarea) {
     color-scheme: dark;
+}
+/* A placeholder (smtp.gmail.com, books@example.com) read almost as bright
+   as typed text on the dark field (#813): the browser's own placeholder grey
+   follows the field's light text. The light text token is dimmer and still
+   clears AA on the field, at rest and in focus. */
+[data-theme="dark"] ::placeholder {
+    color: var(--text-light);
+    opacity: 1;
 }
 /* a checkbox or a radio keeps the keyboard's ring and its halo over the
    sunken shadow above (style.css) */
@@ -326,6 +350,28 @@
     color: #b0c4dc;
 }
 
+/* the groups' list (#720) */
+[data-theme="dark"] .settings-nav {
+    background: var(--panel-bg);
+    border-color: var(--panel-border);
+}
+
+[data-theme="dark"] .settings-tab { color: var(--text-primary); }
+
+[data-theme="dark"] .settings-tab:hover { background: #2a3040; }
+
+[data-theme="dark"] .settings-tab[aria-selected="true"] {
+    background: #2e4a6e;
+    color: #ffffff;
+}
+
+[data-theme="dark"] .settings-nav--finding .settings-tab[aria-selected="true"] {
+    background: transparent;
+    color: var(--text-primary);
+}
+
+[data-theme="dark"] .settings-tab-dot:not([hidden]) { background: #f0a050; }
+
 /* Search */
 [data-theme="dark"] .tb-search {
     background: #14161c;
@@ -386,6 +432,14 @@
     color: #e0e4ec;
 }
 [data-theme="dark"] .splash-whatsnew-title { color: #ffffff; }
+/* The artists' panel (#635): the same dark panel as the two above it. */
+[data-theme="dark"] .splash-artists {
+    background: #1e2632;
+    border-color: #3a4656;
+    color: #e0e4ec;
+}
+[data-theme="dark"] .splash-artists-title { color: #ffffff; }
+[data-theme="dark"] .splash-artists a { color: #8ab4f8; }
 
 /* Line items table */
 [data-theme="dark"] .line-items-table { border-color: var(--panel-border); }
@@ -537,6 +591,7 @@
 [data-theme="dark"] .toast-success { background: #257321; }   /* the leaf green, white on it 5.91 (2.23.1) */
 [data-theme="dark"] .toast-error   { background: #cc3333; }
 [data-theme="dark"] .toast-info    { background: #336699; }
+[data-theme="dark"] .toast-warning { background: #8a4b1d; }   /* white on it 6.8:1 */
 
 /* The tinted notes (style.css .note--*): a dark tint of each, under this
    theme's text. As inline pale boxes they took the light text on a pale
@@ -563,6 +618,8 @@
 }
 [data-theme="dark"] .cbx-opt[aria-selected="true"] { background: #2b4a78; color: #ffffff; }
 [data-theme="dark"] .cbx-opt[aria-selected="true"] .cbx-in { color: #c8d0dc; }
+[data-theme="dark"] .qmath { box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); }
+[data-theme="dark"] #qmath-input { background: #14161c; }
 
 /* The P&L by Class / by Job grid (R1): the frozen Account column keeps its
    own ground, as the pay-run view's does; the column gone to is a deeper
@@ -584,8 +641,30 @@
     color: #e8d9b0;
 }
 
+<<<<<<< HEAD
 /* bsq: the cheque form's header */
 [data-theme="dark"] .cheque-box { background: #1d2a1e; border-color: #3d5a3f; }
 [data-theme="dark"] .cheque-words-row { color: #e3eee1; border-bottom-color: #8fa88c; }
 [data-theme="dark"] .cheque-dollars { color: #b8c9b5; }
 [data-theme="dark"] .cheque-address { background: #141c15; border-color: #3d5a3f; color: #e3eee1; }
+=======
+/* The frozen first column of a months grid (Budgets, #702) keeps its row's
+   own ground, as the pay-run view's does. */
+[data-theme="dark"] .table--frozen tbody tr:nth-child(even) td:first-child { background: #181a22; }
+[data-theme="dark"] .table--frozen tbody tr:hover td:first-child { background: #222838; }
+[data-theme="dark"] .budget-variance__acct { color: var(--qb-navy); }
+
+/* Helper text behind the tortoise (#977) */
+[data-theme="dark"] .hint-icon:hover, [data-theme="dark"] .hint-icon[aria-expanded="true"] { background: #2a2f3a; border-color: #4a5160; }
+[data-theme="dark"] .hint-pop { background: #232833; color: #e6e8ee; border-color: #4a5160; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); }
+
+/* Find on this screen (find.js): the see-through boxes over the light
+   text on the dark ground, a match gold, the current one orange */
+[data-theme="dark"] {
+    --find-match-bg: rgba(255, 200, 0, 0.3);
+    --find-current-bg: rgba(255, 140, 30, 0.5);
+    --find-current-edge: #ffa94d;
+    --find-match-ring: #d4a72c;
+    --find-current-ring: #ffa94d;
+}
+>>>>>>> v2.32.3

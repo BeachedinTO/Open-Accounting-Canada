@@ -3,10 +3,12 @@
 # Feature 5: DR Income, DR Sales Tax, CR AR — reverses invoice entry
 # ============================================================================
 
+from app.routes._print import print_html
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, Response
+from sqlalchemy import Numeric, select, type_coerce
 from sqlalchemy.orm import Session, joinedload, selectinload
 from sqlalchemy.exc import IntegrityError
 
@@ -33,14 +35,20 @@ from app.services.accounting import (
     get_default_income_account_id,
     get_sales_tax_account_id,
     compute_line_totals,
+    refuse_total_past_column,
     _q,
 )
 from app.routes.invoices.helpers import confirm_zero_total, resolve_line_taxable
 from app.services.closing_date import check_closing_date
 from app.services.jobs_service import refuse_other_customers_jobs
+from app.services.sub_customers import refuse_unless_pays_for
 from app.services.numbering import next_credit_memo_number
-from app.services.settings_service import get_all_settings as get_settings
+from app.services.settings_service import (
+    default_sales_tax_rate,
+    get_all_settings as get_settings,
+)
 from app.services.request_utils import content_disposition
+from app.services.tax_exemption import note_certificate
 
 router = APIRouter(prefix="/api/credit-memos", tags=["credit_memos"])
 
@@ -117,13 +125,11 @@ def credit_memo_pdf(cm_id: int, db: Session = Depends(get_db)):
 @router.get("/{cm_id}/print-preview")
 def credit_memo_print_preview(cm_id: int, db: Session = Depends(get_db)):
     """The same page as the PDF, opened with the browser's print dialog."""
-    from app.services.pdf_service import _render
+    from app.services.pdf_service import render_credit_memo_html
 
     cm = _memo_or_404(db, cm_id)
-    html_str = _render("credit_memo_pdf.html", get_settings(db), cm=cm)
-    html_str = html_str.replace(
-        "</body>", "<script>window.onload=function(){window.print();}</script></body>"
-    )
+    html_str = render_credit_memo_html(cm, get_settings(db))
+    html_str = print_html(html_str)
     return HTMLResponse(content=html_str)
 
 
@@ -134,35 +140,49 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
     customer = db.query(Customer).filter(Customer.id == data.customer_id).first()
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found")
-    # The job is this customer's (NEW-36); a memo's lines carry no job.
-    refuse_other_customers_jobs(db, customer.id, data.job_id, (), "credit memo")
+    # The job, on the header or a line, is this customer's (NEW-36).
+    refuse_other_customers_jobs(db, customer.id, data.job_id, data.lines, "credit memo")
+    # a line's cost code and type are on the chart (#1055)
+    from app.services.job_costing import refuse_unknown_line_costs
+
+    refuse_unknown_line_costs(db, data.lines)
 
     # A memo that credits an invoice takes that invoice's tax rate unless
     # it states its own: the tax goes back the way it was charged. It
     # defaulted to 0%, so returned taxable goods were credited without
     # their tax unless the user remembered (2.17.3 exploratory W-L14, F14).
     tax_rate = data.tax_rate
+    # a credit on an exempt invoice gives back no tax: it charged none (#864)
+    exempt = False
     if data.original_invoice_id is not None:
         original = db.get(Invoice, data.original_invoice_id)
         if original is None:
             raise HTTPException(status_code=404, detail="Invoice not found")
-        if original.customer_id != data.customer_id:
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"Invoice {original.invoice_number} belongs to a different "
-                    "customer than this credit memo."
-                ),
-            )
+        # The customer's own invoice, or one of a sub-customer billed with
+        # it (#638): a credit is routed the way a payment is.
+        refuse_unless_pays_for(db, data.customer_id, original, "credit memo")
         if tax_rate is None:
-            tax_rate = original.tax_rate
+            # The invoice's rate as stored: the model reads an empty rate as
+            # 0 (#1366), but an empty one falls through to the Default Tax
+            # Rate below, as it always has, so the credit still gives back
+            # tax the invoice charged.
+            tax_rate = db.execute(
+                select(type_coerce(Invoice.tax_rate, Numeric(7, 6))).where(
+                    Invoice.id == original.id
+                )
+            ).scalar()
+        exempt = bool(original.tax_exempt)
     if tax_rate is None:
-        tax_rate = 0
+        # no invoice named and no rate sent: the company's Default Tax Rate,
+        # as the Credit Memo form starts (#1129); it was 0
+        tax_rate = default_sales_tax_rate(db)
 
     # Tax follows the lines the way an invoice's does: an item's own flag,
-    # and nothing at all for a non-taxable customer.
-    resolve_line_taxable(db, data.lines, customer)
+    # and nothing at all for a non-taxable customer or an exempt invoice.
+    resolve_line_taxable(db, data.lines, customer, exempt)
     subtotal, tax_amount, total = compute_line_totals(data.lines, tax_rate)
+    # lines that fit can still come past the column once tax is added
+    refuse_total_past_column(subtotal, tax_amount, total)
     confirm_zero_total(total, data.allow_zero_total, "credit memo")
 
     cm = None
@@ -219,7 +239,11 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
                 quantity=line_data.quantity,
                 rate=line_data.rate,
                 amount=amt,
-                line_order=line_data.line_order or i,
+                class_id=line_data.class_id,
+                job_id=line_data.job_id,
+                cost_code_id=line_data.cost_code_id,
+                cost_type=line_data.cost_type,
+                line_order=i,
             )
         )
         if amt > 0:
@@ -235,6 +259,15 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
                         "debit": amt,
                         "credit": Decimal("0"),
                         "description": line_data.description or "",
+                        # the line's own class and job (#640); None takes
+                        # the memo's in create_journal_entry, as the tax
+                        # and A/R lines below do
+                        "class_id": line_data.class_id,
+                        "job_id": line_data.job_id,
+                        # the cost code and type whose revenue it takes back
+                        # (#1055); the account is the item's
+                        "cost_code_id": line_data.cost_code_id,
+                        "cost_type": line_data.cost_type,
                     }
                 )
 
@@ -267,12 +300,14 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
             source_type="credit_memo",
             source_id=cm.id,
             class_id=cm.class_id,
+            job_id=cm.job_id,
         )
         cm.transaction_id = txn.id
 
-    # Phase 11 (audit fix): a credit memo for returned inventory goods must
-    # put the qty back on the shelf. This only adds quantity (no cost basis
-    # JE) since the income-side reversal already covered the P&L impact.
+    # A credit memo for returned stock puts the quantity back on the shelf
+    # and the cost of what came back on Inventory, off COGS (#641): one
+    # entry per memo, at the original sale's cost when the memo names the
+    # invoice, else the item's average cost.
     db.flush()
     db.refresh(cm)
     from app.services.inventory_hooks import post_return_for_credit_memo
@@ -283,6 +318,7 @@ def create_credit_memo(data: CreditMemoCreate, db: Session = Depends(get_db)):
     db.refresh(cm)
     resp = CreditMemoResponse.model_validate(cm)
     resp.customer_name = customer.name
+    note_certificate(db, resp, customer, cm.date, cm.job_id, exempt)
     return resp
 
 
@@ -309,16 +345,27 @@ def apply_credit(
     )
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
-    # A credit belongs to one customer: it pays down that customer's invoices
-    # only (the payment-side rule, #189).
-    if invoice.customer_id != cm.customer_id:
+    # A voided invoice owes nothing, so the balance check below refused it
+    # as "Amount exceeds invoice balance"; say what it is, as vendor
+    # credits do for a voided bill.
+    from app.services.donor_documents import an_invoice, invoice_name
+    from app.services.terminology import said, terms_from_db
+
+    # the document by its own name: a nonprofit's pledge is a Pledge
+    doc = invoice_name(invoice, terms_from_db(db))
+    if invoice.status == InvoiceStatus.VOID:
         raise HTTPException(
             status_code=400,
-            detail=(
-                f"Invoice {invoice.invoice_number} belongs to a different "
-                "customer than this credit memo."
+            detail=said(
+                "{} {} is voided, so no credit can be applied to it.",
+                doc,
+                invoice.invoice_number,
             ),
         )
+    # A credit belongs to one customer: it pays down that customer's invoices
+    # only (the payment-side rule, #189), and those of a sub-customer billed
+    # with it (#638), as a payment does.
+    refuse_unless_pays_for(db, cm.customer_id, invoice, "credit memo")
 
     # A credit memo is in the home currency (it has no currency of its
     # own), so it can pay a home-currency invoice only — the payment-side
@@ -331,11 +378,16 @@ def apply_credit(
     if document_currency(invoice, db) != home:
         raise HTTPException(
             status_code=400,
-            detail=(
-                f"Invoice {invoice.invoice_number} is in "
-                f"{document_currency(invoice, db)}, and credit memo "
-                f"{cm.memo_number} is in {home}. A credit pays an invoice in "
-                "its own currency only."
+            detail=said(
+                "{} {} is in {}, and credit memo {} is in {}. A credit pays {}"
+                " in its own currency only.",
+                doc,
+                invoice.invoice_number,
+                document_currency(invoice, db),
+                cm.memo_number,
+                home,
+                # "a pledge" on a nonprofit, never "an pledge"
+                an_invoice(terms_from_db(db)),
             ),
         )
     if Decimal(str(data.amount)) <= 0:
@@ -345,7 +397,11 @@ def apply_credit(
     if Decimal(str(data.amount)) > cm.balance_remaining:
         raise HTTPException(status_code=400, detail="Amount exceeds credit balance")
     if Decimal(str(data.amount)) > invoice.balance_due:
-        raise HTTPException(status_code=400, detail="Amount exceeds invoice balance")
+        # the invoice by its own name (said keeps it through the boundary's
+        # vocabulary swap): a nonprofit's program-fee invoice is no pledge
+        raise HTTPException(
+            status_code=400, detail=said("Amount exceeds {} balance", doc.lower())
+        )
 
     db.add(
         CreditApplication(
@@ -366,7 +422,9 @@ def apply_credit(
     invoice.amount_paid += amount
     invoice.balance_due -= amount
     if invoice.balance_due < 0:
-        raise HTTPException(status_code=400, detail="Amount exceeds invoice balance")
+        raise HTTPException(
+            status_code=400, detail=said("Amount exceeds {} balance", doc.lower())
+        )
     invoice.status = (
         InvoiceStatus.PAID if invoice.balance_due == 0 else InvoiceStatus.PARTIAL
     )
@@ -380,16 +438,36 @@ def void_credit_memo(cm_id: int, db: Session = Depends(get_db)):
     """Reverse a credit memo: put every application back on its invoice,
     post the mirror-image entry, return any inventory the memo took back,
     and mark it void. This is also how a mistaken write-off is undone."""
-    from app.models.items import MovementType
-    from app.services.accounting import reversing_lines
-    from app.services.inventory_service import _append_movement
 
     cm = db.query(CreditMemo).filter(CreditMemo.id == cm_id).with_for_update().first()
     if not cm:
         raise HTTPException(status_code=404, detail="Credit memo not found")
     if cm.status == CreditMemoStatus.VOID:
         raise HTTPException(status_code=400, detail="Credit memo is already void")
-    check_closing_date(db, cm.date)
+    # A discount taken in Receive Payments goes with its payment (#664).
+    if cm.discount_payment_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Credit memo {cm.memo_number} is the early-payment discount "
+                "taken with a payment; void that payment to undo it."
+            ),
+        )
+    void_credit_memo_unchecked(db, cm)
+    db.commit()
+    db.refresh(cm)
+    resp = CreditMemoResponse.model_validate(cm)
+    resp.customer_name = cm.customer.name if cm.customer else None
+    return resp
+
+
+def void_credit_memo_unchecked(db: Session, cm: CreditMemo) -> None:
+    """The void itself, flushed and not committed; a payment voiding the
+    discount it took calls this."""
+    from app.services.accounting import all_lines, reversing_lines
+    from app.services.inventory_hooks import reverse_return_for_credit_memo
+
+    check_closing_date(db, cm.date, document=f"Credit memo {cm.memo_number}")
 
     for app_row in list(cm.applications):
         invoice = (
@@ -415,34 +493,30 @@ def void_credit_memo(cm_id: int, db: Session = Depends(get_db)):
                 db,
                 cm.date,
                 f"VOID Credit Memo {cm.memo_number}",
-                reversing_lines(txn.lines),
+                # every line, an early-payment discount's cash ones too
+                reversing_lines(all_lines(db, txn.id)),
                 source_type="credit_memo_void",
                 source_id=cm.id,
                 class_id=cm.class_id,
                 job_id=cm.job_id,
             )
 
-    for line in cm.lines:
-        if not line.item_id:
-            continue
-        item = db.query(Item).filter(Item.id == line.item_id).first()
-        if item and item.track_inventory and line.quantity > 0:
-            _append_movement(
-                db,
-                item,
-                MovementType.VOID,
-                quantity=-Decimal(str(line.quantity)),
-                unit_cost=Decimal(str(item.avg_cost or 0)),
-                source_type="credit_memo_void",
-                source_id=cm.id,
-                memo=f"VOID Credit Memo {cm.memo_number}",
-            )
+    # The stock the memo took back goes out again and its cost entry is
+    # reversed, each return movement mirrored at its own cost (#641).
+    reverse_return_for_credit_memo(db, cm, txn_date=cm.date)
 
     cm.amount_applied = Decimal("0")
     cm.balance_remaining = Decimal("0")
     cm.status = CreditMemoStatus.VOID
-    db.commit()
-    db.refresh(cm)
-    resp = CreditMemoResponse.model_validate(cm)
-    resp.customer_name = cm.customer.name if cm.customer else None
-    return resp
+    db.flush()
+
+
+@router.post("/{cm_id}/replace", response_model=CreditMemoResponse)
+def replace_credit_memo(
+    cm_id: int, data: CreditMemoCreate, db: Session = Depends(get_db)
+):
+    """Change a credit memo (#689): void it and post `data` in its place, the
+    two linked, under the void's refusals."""
+    from app.services.replace_transaction import replace
+
+    return replace(db, "credit_memo", cm_id, data)

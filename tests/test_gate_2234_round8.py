@@ -193,7 +193,7 @@ def test_the_pay_run_form_never_counts_imported_time_and_the_run_says_why(
         json={
             "period_start": "2024-01-01",
             "period_end": "2024-01-31",
-            "pay_date": "2024-02-05",
+            "pay_date": "2026-02-05",
             "stubs": [{"employee_id": alvarez["id"], "use_time_entries": True}],
         },
     )
@@ -223,7 +223,7 @@ def test_the_pay_run_form_never_counts_imported_time_and_the_run_says_why(
         json={
             "period_start": "2024-01-01",
             "period_end": "2024-01-31",
-            "pay_date": "2024-02-05",
+            "pay_date": "2026-02-05",
             "stubs": [{"employee_id": alvarez["id"], "use_time_entries": True}],
         },
     ).json()
@@ -292,8 +292,12 @@ def test_a_statement_row_names_a_sub_account_by_its_path_and_number(
     assert "Automobile: Fuel" in csv_text and ",8250,Legal," in csv_text
     js = (ROOT / "app/static/js/reports.js").read_text(encoding="utf-8")
     assert (
-        js.count("i.account_label || i.account_name") == 4
-    )  # the P&L and the Balance Sheet rows, and their drill-down titles
+        js.count("i.account_label || i.account_name") == 2
+    )  # the two statements' drill-down titles
+    # the P&L's and the Balance Sheet's rows print through the sub-account
+    # tree (#416, #565), whose label is the same number and path at the top
+    # level
+    assert js.count("r.label || r.account_label || r.account_name") == 1
 
 
 def test_the_trial_balance_puts_unnumbered_accounts_last_and_grouped(

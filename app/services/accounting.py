@@ -4,12 +4,23 @@
 # service — sum(debits) == sum(credits), exact Decimal math.
 # ============================================================================
 
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal, ROUND_HALF_UP
 
+from fastapi import HTTPException
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.util import identity_key
 
-from app.models.transactions import Transaction, TransactionLine
+from app.models.transactions import (
+    BASES,
+    BASIS_ACCRUAL,
+    BASIS_CASH,
+    LEDGER_BASIS_OPTION,
+    READ_ALL,
+    Transaction,
+    TransactionLine,
+)
 from app.models.accounts import Account, AccountType
 from app.services import control_accounts
 from app.services.safe_errors import DataProblem
@@ -41,6 +52,25 @@ def _q(value) -> Decimal:
 quantize_cents = _q
 
 
+# Money columns are Numeric(15, 2); app.schemas.common.MAX_LINE_AMOUNT is the
+# same figure for a single line.
+MAX_DOCUMENT_AMOUNT = Decimal("9999999999999.99")
+
+
+def refuse_total_past_column(*figures) -> None:
+    """422 when a document's subtotal, tax or total (after markups and tax)
+    would not fit a money column, so it is a sentence, never a 500."""
+    if any(abs(Decimal(str(f))) > MAX_DOCUMENT_AMOUNT for f in figures):
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "This document comes to more than a document can be "
+                f"({MAX_DOCUMENT_AMOUNT:,.2f}) once markups and tax are added. "
+                "Split the work across documents."
+            ),
+        )
+
+
 def compute_line_totals(lines, tax_rate) -> tuple[Decimal, Decimal, Decimal]:
     """Return (subtotal, tax_amount, total), each quantized to 2 decimals.
 
@@ -64,7 +94,7 @@ def compute_line_totals(lines, tax_rate) -> tuple[Decimal, Decimal, Decimal]:
     return subtotal, tax_amount, total
 
 
-def taxed_copy_lines(lines, customer):
+def taxed_copy_lines(lines, customer, exempt=False):
     """Lines a NEW document is built from (an estimate converting, an invoice
     being duplicated, a recurring template running), with each line's tax
     flag as the customer stands TODAY: a customer marked non-taxable pays no
@@ -74,10 +104,11 @@ def taxed_copy_lines(lines, customer):
 
     Copying the source's tax instead charged a reseller tax on a new invoice
     converted from an estimate saved before the exemption applied (2.16.2
-    gate, skytech — booked to Sales Tax Payable)."""
+    gate, skytech — booked to Sales Tax Payable). ``exempt`` is the new
+    document's "Tax exempt" switch (#864), which unticks every line too."""
     from types import SimpleNamespace
 
-    exempt = customer is not None and customer.is_taxable is False
+    exempt = exempt or (customer is not None and customer.is_taxable is False)
     out = []
     for ln in lines:
         flag = False if exempt else (getattr(ln, "is_taxable", None) is not False)
@@ -100,19 +131,6 @@ def taxable_subtotal(lines) -> Decimal:
             Decimal("0"),
         )
     )
-
-
-def due_date_from_terms(
-    txn_date: date, terms: str | None, default_days: int = 30
-) -> date:
-    """Parse 'Net N' terms to a due date. Falls back to default_days on parse failure."""
-    if not terms:
-        return txn_date + timedelta(days=default_days)
-    try:
-        days = int(terms.lower().replace("net ", "").strip())
-    except ValueError:
-        days = default_days
-    return txn_date + timedelta(days=days)
 
 
 def _cost_type_of(db: Session, cost_code_id) -> str | None:
@@ -152,7 +170,9 @@ def reversing_lines(lines) -> list[dict]:
     description prefixed VOID:, and every dimension (job, class, cost code,
     cost type, function) carried over so the by-class, by-job and
     functional reports net to zero for the voided document instead of
-    leaving the tag on one side."""
+    leaving the tag on one side. The basis comes over too (#483): a cash
+    recognition line is undone by a cash line, an accrual one by an
+    accrual one, so each reading nets to zero."""
     return [
         {
             "account_id": ol.account_id,
@@ -164,9 +184,136 @@ def reversing_lines(lines) -> list[dict]:
             "cost_code_id": ol.cost_code_id,
             "cost_type": ol.cost_type,
             "function": ol.function,
+            "basis": getattr(ol, "basis", None),
         }
         for ol in lines
     ]
+
+
+def all_lines(db: Session, transaction_id: int) -> list[TransactionLine]:
+    """Every line of an entry, whatever its basis (#483). The session reads
+    the accrual lines by default; a void that copies the entry it reverses,
+    or a repair, must see the cash lines too."""
+    return (
+        db.query(TransactionLine)
+        .filter(TransactionLine.transaction_id == transaction_id)
+        .order_by(TransactionLine.id)
+        .execution_options(**{LEDGER_BASIS_OPTION: READ_ALL})
+        .all()
+    )
+
+
+def apply_balance_deltas(db: Session, deltas: dict) -> None:
+    """Apply per-account balance changes with an atomic SQL update.
+
+    `deltas` maps account_id -> signed Decimal already in the account's
+    natural direction (debit-normal accounts get debit-credit, the rest
+    credit-debit). A single `UPDATE accounts SET balance = balance + delta`
+    per account is what keeps the stored balance correct under concurrency:
+    the old read-modify-write in Python (`account.balance += delta`) lets two
+    sessions posting to the same account on Postgres both read the same
+    starting balance and one overwrite the other, silently dropping an update
+    — the journal lines stayed right, but Account.balance drifted. The
+    database does the add, so each posting's delta lands even when they race.
+
+    Deltas are aggregated per account by the caller and applied here in
+    ascending account-id order, so two transactions touching the same set of
+    accounts take the row locks in the same order and a single call cannot
+    deadlock with another. That holds per call, not per transaction: an
+    edit's reversal followed by its repost in one transaction can still
+    contend with a concurrent edit of the same accounts, which the database
+    resolves by failing one of them. COALESCE guards a NULL balance (the
+    column is nullable). Behaviour is identical on SQLite, which runs the
+    same expression serially.
+
+    A pending `account.balance = x` assignment is flushed first so the UPDATE
+    adds to it rather than the expire below discarding it. In-session Account
+    objects are then expired, looked up by key rather than by walking the
+    identity map (a migration committing mid-bundle can hold tens of
+    thousands of objects), so a read later in the same request/session (e.g.
+    an API response that returns Account.balance) reflects the new value
+    instead of a stale Python copy.
+    """
+    pending = {aid: d for aid, d in deltas.items() if d != 0}
+    if not pending:
+        return
+    db.flush()
+    for account_id in sorted(pending):
+        db.execute(
+            update(Account)
+            .where(Account.id == account_id)
+            .values(balance=func.coalesce(Account.balance, 0) + pending[account_id])
+            .execution_options(synchronize_session=False)
+        )
+    # synchronize_session=False leaves loaded objects untouched, so expire the
+    # ones we changed: their balance reloads from the row on next access.
+    for account_id in pending:
+        obj = db.identity_map.get(identity_key(Account, account_id))
+        if obj is not None:
+            db.expire(obj, ["balance"])
+
+
+def natural_delta(account: Account, debit, credit) -> Decimal:
+    """What a posted line adds to its account's stored balance, in the
+    account's natural direction: debit - credit on an asset, expense or
+    cost of goods account, credit - debit on the rest. The same rule the
+    posting path applies line by line; here for the code that moves or
+    recomputes lines after they are posted (#490)."""
+    debit = Decimal(str(debit or 0))
+    credit = Decimal(str(credit or 0))
+    if account.account_type.value in ("asset", "expense", "cogs"):
+        return debit - credit
+    return credit - debit
+
+
+def rebuild_stored_balances(db: Session) -> list[dict]:
+    """Recompute every account's stored balance from its ledger lines and
+    write back the ones that were off, committing when any were.
+
+    The lines are the record; `Account.balance` is a running total kept
+    beside them for the Chart of Accounts, the accounts export and the AI
+    tools. Before 2.29.0 a reclassify moved the line and left the total on
+    the old account (#490), so the books it touched carry totals that
+    disagree with the ledger. This puts them back: one grouped sum over
+    the lines, one UPDATE per account that differs. Nothing to do on books
+    that agree, so it runs at every start and can be asked for any time
+    (`POST /api/accounts/rebuild-balances`). Returns the corrections, each
+    naming the account, what was stored and what the ledger says.
+    """
+    totals = {
+        account_id: (Decimal(str(dr)), Decimal(str(cr)))
+        for account_id, dr, cr in db.query(
+            TransactionLine.account_id,
+            func.coalesce(func.sum(TransactionLine.debit), 0),
+            func.coalesce(func.sum(TransactionLine.credit), 0),
+        ).group_by(TransactionLine.account_id)
+    }
+    corrected = []
+    for acct in db.query(Account).order_by(Account.id).all():
+        dr, cr = totals.get(acct.id, (Decimal("0"), Decimal("0")))
+        ledger = _q(natural_delta(acct, dr, cr))
+        stored = _q(acct.balance or 0)
+        if ledger == stored:
+            continue
+        db.execute(
+            update(Account)
+            .where(Account.id == acct.id)
+            .values(balance=ledger)
+            .execution_options(synchronize_session=False)
+        )
+        db.expire(acct, ["balance"])
+        corrected.append(
+            {
+                "account_id": acct.id,
+                "account_number": acct.account_number,
+                "name": acct.name,
+                "was": str(stored),
+                "now": str(ledger),
+            }
+        )
+    if corrected:
+        db.commit()
+    return corrected
 
 
 def create_journal_entry(
@@ -182,6 +329,10 @@ def create_journal_entry(
     job_id: int = None,
     *,
     existing_transaction: Transaction = None,
+    is_adjusting: bool = False,
+    posted_by: str = None,
+    source_ref: str = None,
+    source_kind: str = None,
 ) -> Transaction:
     """Create a balanced journal entry.
 
@@ -235,11 +386,40 @@ def create_journal_entry(
             f"by ${abs(total_debit - total_credit):,.2f}"
         )
 
+    # Which basis each line counts on (#483): the line's own word, else the
+    # entry's kind (an invoice's lines are accrual, a payment's are both).
+    # The accrual lines and the cash lines of one entry each balance among
+    # themselves, so the accrual reading and the cash reading of the
+    # ledger balance as the whole does.
+    from app.services.cash_basis import default_basis_for
+
+    default_basis = default_basis_for(source_type)
+    for i, line in enumerate(lines):
+        basis = line.get("basis") or default_basis
+        if basis not in BASES:
+            raise DataProblem(f"Line {i+1}: basis must be one of {', '.join(BASES)}")
+        line["basis"] = basis
+    for basis in (BASIS_ACCRUAL, BASIS_CASH):
+        out = sum(
+            (
+                line["debit"] - line["credit"]
+                for line in lines
+                if line["basis"] == basis
+            ),
+            Decimal("0"),
+        )
+        if out != 0:
+            raise DataProblem(
+                f"The {basis}-basis lines of this entry are out of balance "
+                f"by ${abs(out):,.2f}"
+            )
+
     # Invoice edits retain their header identity after removing old splits.
     # Reject nonempty journals so this path cannot double-post their balances.
     if existing_transaction is not None and (
         db.query(TransactionLine)
         .filter(TransactionLine.transaction_id == existing_transaction.id)
+        .execution_options(**{LEDGER_BASIS_OPTION: READ_ALL})
         .first()
         is not None
     ):
@@ -253,10 +433,15 @@ def create_journal_entry(
         reference=reference,
         class_id=class_id,
         job_id=job_id,
+        # an accountant's adjustment, and who posted the entry (#340, #341)
+        is_adjusting=bool(is_adjusting),
+        posted_by=posted_by,
     )
     txn = existing_transaction
     if txn is None:
-        txn = Transaction(**header)
+        # an import's key for the row it came from (#663) and the row's own
+        # type there, set once
+        txn = Transaction(**header, source_ref=source_ref, source_kind=source_kind)
         db.add(txn)
     else:
         for key, value in header.items():
@@ -266,6 +451,9 @@ def create_journal_entry(
     from app.services.classes_service import default_function_of
 
     fn_cache: dict = {}
+    # Aggregate per account, then apply as one atomic SQL update each so a
+    # concurrent poster to the same account can't clobber our delta.
+    balance_deltas: dict = {}
     for line_data in lines:
         debit = Decimal(str(line_data.get("debit", 0)))
         credit = Decimal(str(line_data.get("credit", 0)))
@@ -288,22 +476,35 @@ def create_journal_entry(
             class_id=line_class_id,
             function=function,
             cost_code_id=line_data.get("cost_code_id"),
+            customer_id=line_data.get("customer_id"),
             cost_type=line_data.get("cost_type")
             or _cost_type_of(db, line_data.get("cost_code_id")),
             is_billable=bool(line_data.get("is_billable", False)),
+            basis=line_data["basis"],
+            recognizes_invoice_id=line_data.get("recognizes_invoice_id"),
+            recognizes_bill_id=line_data.get("recognizes_bill_id"),
         )
         db.add(txn_line)
 
-        # Update account balance
+        # The stored balance is the accrual reading (#483): a cash
+        # recognition line never moves it.
+        if line_data["basis"] == BASIS_CASH:
+            continue
+        # Accumulate the balance change in the account's natural direction;
+        # the atomic update is applied once per account after the loop.
         account = (
             db.query(Account).filter(Account.id == line_data["account_id"]).first()
         )
         if account:
             if account.account_type.value in ("asset", "expense", "cogs"):
-                account.balance += debit - credit
+                delta = debit - credit
             else:
-                account.balance += credit - debit
+                delta = credit - debit
+            balance_deltas[account.id] = (
+                balance_deltas.get(account.id, Decimal("0")) + delta
+            )
 
+    apply_balance_deltas(db, balance_deltas)
     return txn
 
 
@@ -355,17 +556,49 @@ def get_cc_account_id(db: Session) -> int:
 
 def get_opening_balance_equity_id(db: Session) -> int:
     """3900 Opening Balance Equity, created on demand: the offset for a bank
-    or card account's opening balance (issue #114)."""
+    or card account's opening balance (issue #114).
+
+    Matched by account number first, so a chart that already holds 3900 under
+    another name (a renamed account) is reused instead of growing a second
+    OBE account beside it. Only an equity 3900 counts: an imported chart may
+    use 3900 for something else. QuickBooks' "Opening Bal Equity" is matched
+    by name."""
+    existing = (
+        db.query(Account)
+        .filter(
+            Account.account_number == "3900",
+            Account.account_type == AccountType.EQUITY,
+        )
+        .first()
+    ) or (
+        db.query(Account)
+        .filter(
+            Account.name == "Opening Bal Equity",
+            Account.account_type == AccountType.EQUITY,
+        )
+        .first()
+    )
+    if existing:
+        return existing.id
     return ensure_account(db, "3900", "Opening Balance Equity", AccountType.EQUITY).id
 
 
 def ensure_account(
-    db: Session, number: str, name: str, account_type: AccountType
+    db: Session,
+    number: str,
+    name: str,
+    account_type: AccountType,
+    detail_type: str | None = None,
 ) -> Account:
     """Find-or-create a system account by name, keeping the suggested
     number only if the chart hasn't used it (account_number is unique and
     an imported chart may already own 3300 or 6960). Flushes; the caller
-    commits. Pattern shared with the job-costing offset accounts."""
+    commits. Pattern shared with the job-costing offset accounts.
+
+    ``detail_type`` pins the balance-sheet bucket for an account the number
+    and name rule would guess wrong (a retainage or deposit liability is
+    Other Current, not the type default); omitted, the insert hook settles
+    it from the number and name (``default_detail_type``)."""
     acct = db.query(Account).filter(Account.name == name).first()
     if acct:
         return acct
@@ -376,6 +609,7 @@ def ensure_account(
         account_number=None if taken else number,
         is_system=True,
         balance=Decimal("0"),
+        detail_type=detail_type,
     )
     db.add(acct)
     db.flush()
@@ -402,6 +636,14 @@ def ensure_nonprofit_accounts(db: Session) -> dict[str, Account]:
     }
 
 
+def find_nonprofit_account(db: Session, number: str) -> Account | None:
+    """The nonprofit account `number` suggests (3300, 3400, ...), found by
+    name as ensure_account finds it, or None while the chart has none. For
+    the reads: a read never adds one (#662)."""
+    name = next(n for num, n, _t in NONPROFIT_ACCOUNTS if num == number)
+    return db.query(Account).filter(Account.name == name).first()
+
+
 def get_net_assets_without_restriction_id(db: Session) -> int:
     return ensure_nonprofit_accounts(db)["3300"].id
 
@@ -416,3 +658,94 @@ def get_in_kind_income_account_id(db: Session) -> int:
 
 def get_bad_debt_account_id(db: Session) -> int:
     return ensure_nonprofit_accounts(db)["6960"].id
+
+
+# Construction accounts, created on demand (Settings -> Company Type, or the
+# /api/construction/setup route). Retainage and customer-deposit balances
+# and the use-tax a contractor self-assesses sit beside the seed chart's
+# own blocks; Construction in Progress holds costs on an unbilled job;
+# Contract Revenue is where a pay application's billing posts unless its
+# schedule-of-values line names another income account.
+# Each carries an explicit detail type: the number-and-name rule would call
+# a 1xxx asset or 2xxx liability Other Current anyway, but pinning it keeps
+# these on the right balance-sheet line whatever the rule does later, and a
+# yielded number (the chart already owns 1150) leaves the rule nothing to
+# read. The 1360 / 2060 / 2070 / 4060 / 5600 accounts take the WIP schedule's
+# posted adjusting entry (over and under billing, the loss provision).
+CONSTRUCTION_ACCOUNTS = (
+    ("1150", "Retainage Receivable", AccountType.ASSET, "other_current_asset"),
+    ("1350", "Construction in Progress", AccountType.ASSET, "other_current_asset"),
+    (
+        "1360",
+        "Costs and Estimated Earnings in Excess of Billings",
+        AccountType.ASSET,
+        "other_current_asset",
+    ),
+    ("2050", "Retainage Payable", AccountType.LIABILITY, "other_current_liability"),
+    (
+        "2060",
+        "Billings in Excess of Costs and Estimated Earnings",
+        AccountType.LIABILITY,
+        "other_current_liability",
+    ),
+    (
+        "2070",
+        "Provision for Loss on Uncompleted Contracts",
+        AccountType.LIABILITY,
+        "other_current_liability",
+    ),
+    ("2210", "Customer Deposits", AccountType.LIABILITY, "other_current_liability"),
+    ("2220", "Use Tax Payable", AccountType.LIABILITY, "other_current_liability"),
+    ("4050", "Contract Revenue", AccountType.INCOME, "income"),
+    ("4060", "Contract Revenue – WIP Adjustment", AccountType.INCOME, "income"),
+    ("5400", "Equipment Cost", AccountType.COGS, "cost_of_goods_sold"),
+    ("5500", "Other Job Costs", AccountType.COGS, "cost_of_goods_sold"),
+    (
+        "5600",
+        "Loss on Uncompleted Contracts",
+        AccountType.COGS,
+        "cost_of_goods_sold",
+    ),
+)
+
+
+# The construction account a job's deposits post to (#555) and a pay
+# application's deposit applied is taken from: 2210 Customer Deposits.
+JOB_DEPOSITS_NUMBER = "2210"
+
+
+def construction_number_of(acct) -> str | None:
+    """The suggested number of the construction account `acct` is to the
+    posting code, or None for any other account. The posting code finds a
+    construction account by its name (ensure_account), so this matches the
+    name exactly, whatever number the account carries. A read: nothing is
+    created."""
+    name = getattr(acct, "name", None)
+    for number, cname, _atype, _detail in CONSTRUCTION_ACCOUNTS:
+        if name == cname:
+            return number
+    return None
+
+
+def ensure_construction_accounts(db: Session) -> dict[str, Account]:
+    """Create every construction account that is missing; returns them keyed
+    by their suggested number. Idempotent."""
+    return {
+        number: ensure_account(db, number, name, atype, detail)
+        for number, name, atype, detail in CONSTRUCTION_ACCOUNTS
+    }
+
+
+def ensure_construction_account(db: Session, number: str) -> Account:
+    """One construction account by its suggested number, created if missing,
+    without creating the rest."""
+    for num, name, atype, detail in CONSTRUCTION_ACCOUNTS:
+        if num == number:
+            return ensure_account(db, num, name, atype, detail)
+    raise KeyError(number)
+
+
+def get_contract_revenue_account_id(db: Session) -> int:
+    """4050 Contract Revenue, created on demand: what a schedule-of-values
+    line with no revenue account of its own credits."""
+    return ensure_construction_accounts(db)["4050"].id

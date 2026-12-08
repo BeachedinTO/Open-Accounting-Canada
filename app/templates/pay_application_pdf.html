@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <title>Application for Payment</title>
+<style>
+{% include '_print_text.html' %}
+    @page { size: {{ 'A4' if paper_size == 'a4' else 'letter' }}; margin: 0.6in 0.75in; }
+    body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 10pt; color: #1a1a2e; line-height: 1.4; }
+    .header { display: flex; justify-content: space-between; margin-bottom: 20px; }
+    .company-info { font-size: 9pt; color: #4a4a6a; }
+    .company-name { font-size: 16pt; font-weight: 700; color: #003366; margin-bottom: 4px; }
+    .company-logo { display: block; max-height: 60px; max-width: 200px; margin-bottom: 6px; }
+    .doc-title { text-align: right; }
+    .doc-title h1 { font-size: 20pt; font-weight: 700; color: #003366; margin: 0; letter-spacing: 0.03em; }
+    .doc-number { font-size: 12pt; color: #666; margin-top: 4px; }
+    .meta-table { width: 100%; margin-bottom: 16px; }
+    .meta-table td { padding: 3px 8px; font-size: 9pt; vertical-align: top; }
+    .meta-label { font-weight: 700; color: #4a4a6a; width: 120px; white-space: nowrap; }
+    .meta-table td.nw { white-space: nowrap; }
+    .cert { float: right; margin-bottom: 16px; }
+    /* the table is 300px at the right, and wider, to the left, when a label and its figure need it: no label wraps (W-214, NEW-273) */
+    .cert table { width: 300px; margin-left: auto; }
+    .cert td { padding: 3px 8px; font-size: 9pt; }
+    /* nowrap: a negative amount breaks after its minus sign otherwise, leaving "-" alone on a line. */
+    .cert td.r { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .cert .label { font-weight: 700; color: #4a4a6a; white-space: nowrap; }
+    .cert .grand { font-size: 12pt; font-weight: 700; color: #003366; border-top: 2px solid #003366; padding-top: 4px; }
+    h2.sheet { clear: both; font-size: 11pt; color: #003366; margin: 22px 0 8px 0; text-transform: uppercase; letter-spacing: 0.03em; }
+    table.cont { width: 100%; border-collapse: collapse; }
+    table.cont > thead > tr > th { background: #003366; color: white; padding: 5px 6px; font-size: 7.5pt; text-transform: uppercase; text-align: left; letter-spacing: 0.02em; }
+    table.cont > thead > tr > th.r { text-align: right; }
+    table.cont > tbody > tr > td { padding: 4px 6px; font-size: 8.5pt; border-bottom: 1px solid #e0e0e0; }
+    table.cont > tbody > tr > td.r { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    /* The description has the rest of the table's width and wraps in it, so
+       the figures' columns are as wide as their figures and headings and
+       stay where they are whatever the text. */
+    table.cont > tbody > tr > td.desc { width: 100%; max-width: 0.5in; }
+    /* An item number is on one line in a column as wide as that line and
+       no wider than this, and a longer one wraps there
+       (_print_text.html has the rule). */
+    table.cont > tbody > tr > td.item { max-width: 0.75in; }
+    table.cont > tbody > tr.totals > td { font-weight: 700; border-top: 2px solid #003366; }
+    /* Ten columns of six- and seven-figure amounts, which never wrap, ran
+       the line detail past the right margin (W-226: 3 pt at six figures,
+       45 pt at seven). Its figures take less room as they grow, so the
+       table, and its Totals row, end at the margin whatever the amounts. */
+    table.cont.figures-6 > thead > tr > th, table.cont.figures-6 > tbody > tr > td { padding-left: 4px; padding-right: 4px; }
+    table.cont.figures-6 > tbody > tr > td { font-size: 8pt; }
+    table.cont.figures-7 > thead > tr > th, table.cont.figures-7 > tbody > tr > td { padding-left: 3px; padding-right: 3px; }
+    table.cont.figures-7 > thead > tr > th { font-size: 6.5pt; }
+    table.cont.figures-7 > tbody > tr > td { font-size: 7pt; }
+    table.cont > tbody > tr { page-break-inside: avoid; }
+    /* The last line, the Totals row, the note and the footer are one
+       unbreakable group of the line table (#1047, as #1039 for the invoice):
+       the Totals row never starts a page with no line above it, on
+       WeasyPrint's PDF and on Chromium's print alike. */
+    table.cont > tbody.doc-tail { break-inside: avoid; page-break-inside: avoid; }
+    table.cont > tbody.doc-tail > tr.doc-end > td { padding: 0; border-bottom: 0; font-size: 10pt; }
+    .note { font-size: 8pt; color: #4a4a6a; margin: 6px 0 0 0; }
+    .footer { clear: both; margin-top: 12px; break-before: avoid; page-break-before: avoid; break-inside: avoid; page-break-inside: avoid; text-align: center; font-size: 7pt; color: #999; padding: 8px 0; }
+</style>
+</head>
+<body>
+    <div class="header">
+        <div>
+            {% if company_logo_data_uri %}<img class="company-logo" src="{{ company_logo_data_uri }}" alt="">{% endif %}
+            <div class="company-name">{{ company.display_name or company.company_name }}</div>
+            <div class="company-info">
+                {% if company.company_address1 %}{{ company.company_address1 }}<br>{% endif %}
+                {% set company_city = city_line(company.company_city, company.company_state, company.company_zip) %}
+                {% if company_city %}{{ company_city }}<br>{% endif %}
+                {% if company.company_phone %}{{ company.company_phone }}<br>{% endif %}
+                {% if company.company_email %}{{ company.company_email }}{% endif %}
+            </div>
+        </div>
+        <div class="doc-title">
+            <h1>APPLICATION FOR PAYMENT</h1>
+            <div class="doc-number">{{ app.number }}</div>
+        </div>
+    </div>
+
+    <table class="meta-table"><tr>
+        <td class="meta-label">Owner:</td><td>{{ header.owner }}</td>
+        <td class="meta-label">Application no:</td><td class="nw">{{ app.application_no }}</td>
+    </tr><tr>
+        <td class="meta-label">Project:</td><td>{{ header.job_name }}</td>
+        <td class="meta-label">Period to:</td><td class="nw">{{ app.period_to | fdate }}</td>
+    </tr><tr>
+        <td class="meta-label">Date:</td><td class="nw">{{ app.date | fdate }}</td>
+        <td class="meta-label">Status:</td><td class="nw">{{ app.status | title }}</td>
+    </tr></table>
+
+    {# The summary of the payment application. #}
+    <div class="cert"><table>
+        <tr><td class="label">Original contract sum</td><td class="r">{{ header.contract_sum_original | currency }}</td></tr>
+        <tr><td class="label">Net change by change orders</td><td class="r">{{ header.net_change | currency }}</td></tr>
+        <tr><td class="label">Contract sum to date</td><td class="r">{{ header.contract_sum_to_date | currency }}</td></tr>
+        <tr><td class="label">Completed and stored to date</td><td class="r">{{ totals.completed_to_date | currency }}</td></tr>
+        {# Retainage foots on its own: previous + this period - released = to date. #}
+        <tr><td class="label">Retainage held, previous applications</td><td class="r">{{ totals.previous_retainage | currency }}</td></tr>
+        <tr><td class="label">Retainage this period</td><td class="r">{{ totals.retainage_this_period | currency }}</td></tr>
+        {% if totals.release_retainage %}<tr><td class="label">Less retainage released</td><td class="r">{{ totals.release_retainage | currency }}</td></tr>{% endif %}
+        <tr><td class="label">Retainage to date</td><td class="r">{{ totals.retainage_to_date | currency }}</td></tr>
+        {# Earned less retainage - previous + tax = current payment due. A release is inside the retainage figure above, never an extra row. #}
+        <tr><td class="label">Total earned less retainage</td><td class="r">{{ totals.total_earned_less_retainage | currency }}</td></tr>
+        <tr><td class="label">Less previous payment applications</td><td class="r">{{ totals.previous_applications | currency }}</td></tr>
+        {% if totals.tax_amount %}<tr><td class="label">Sales tax</td><td class="r">{{ totals.tax_amount | currency }}</td></tr>{% endif %}
+        <tr><td class="label grand">Current payment due</td><td class="r grand">{{ totals.current_due | currency }}</td></tr>
+        {% if totals.deposit_applied %}<tr><td class="label">Less deposit applied</td><td class="r">{{ totals.deposit_applied | currency }}</td></tr>
+        <tr><td class="label grand">Net due</td><td class="r grand">{{ totals.net_due | currency }}</td></tr>{% endif %}
+        <tr><td class="label">Balance to finish</td><td class="r">{{ totals.balance_to_finish_total | currency }}</td></tr>
+    </table></div>
+
+    <h2 class="sheet">Line detail</h2>
+    {# the largest figure the line detail prints decides how much room each gets (W-226) #}
+    {% set widest = [totals.scheduled_total, totals.previous_total, totals.this_period_total, totals.stored_total, totals.completed_to_date, totals.balance_to_finish_total] | map('float') | map('abs') | max %}
+    <table class="cont{% if widest >= 1000000 %} figures-7{% elif widest >= 10000 %} figures-6{% endif %}">
+        <thead><tr>
+            <th style="width:36px;">Item</th>
+            <th>Description</th>
+            <th class="r">Scheduled value</th>
+            <th class="r">Previous</th>
+            <th class="r">This period</th>
+            <th class="r">Stored</th>
+            <th class="r">Completed</th>
+            <th class="r">%</th>
+            <th class="r">Balance to finish</th>
+            <th class="r">Retainage</th>
+        </tr></thead>
+        <tbody>
+        {% for line in pa.lines %}
+            {% if loop.last %}</tbody><tbody class="doc-tail">{% endif %}
+            <tr>
+                <td class="item">{{ (line.item_no or '') | own_width }}</td>
+                <td class="desc">{{ line.description | desc }}</td>
+                <td class="r">{{ line.scheduled_value | currency }}</td>
+                <td class="r">{{ line.previous | currency }}</td>
+                <td class="r">{{ line.this_period | currency }}</td>
+                <td class="r">{{ line.stored | currency }}</td>
+                <td class="r">{{ line.completed_to_date | currency }}</td>
+                {# A deduct line with nothing billed rounds to -0.0: print 0.0. #}
+                {% set pct = '%.1f' | format(line.pct_complete) %}
+                <td class="r">{{ '0.0' if pct == '-0.0' else pct }}%</td>
+                <td class="r">{{ line.balance_to_finish | currency }}</td>
+                <td class="r">{{ line.retainage | currency }}</td>
+            </tr>
+        {% endfor %}
+        {% if not pa.lines %}</tbody><tbody class="doc-tail">{% endif %}
+            {# A body row, not a tfoot: a footer repeats on every printed page. #}
+            <tr class="totals">
+            <td></td><td>Totals</td>
+            <td class="r">{{ totals.scheduled_total | currency }}</td>
+            <td class="r">{{ totals.previous_total | currency }}</td>
+            <td class="r">{{ totals.this_period_total | currency }}</td>
+            <td class="r">{{ totals.stored_total | currency }}</td>
+            <td class="r">{{ totals.completed_to_date | currency }}</td>
+            <td class="r"></td>
+            <td class="r">{{ totals.balance_to_finish_total | currency }}</td>
+            {% set retainage_column = pa.lines | sum(attribute='retainage') %}
+            <td class="r">{{ retainage_column | currency }}</td>
+        </tr>
+        <tr class="doc-end"><td colspan="10">
+    {# The whole equation: column total, less released, equals retainage to date. #}
+    {% set released_to_date = totals.previous_released + totals.release_retainage %}
+    {% if released_to_date %}<p class="note">The retainage column is before releases: its total of {{ retainage_column | currency }}, less retainage released to date of {{ released_to_date | currency }}, equals retainage to date of {{ totals.retainage_to_date | currency }}.</p>{% endif %}
+
+    <div class="footer">{{ app.number }} · {{ header.job_name }}</div>
+        </td></tr>
+        </tbody>
+    </table>
+</body>
+</html>

@@ -1,10 +1,16 @@
-from fastapi import Depends, HTTPException, Query
+from decimal import Decimal
+
+from typing import Annotated
+
+from fastapi import Depends, HTTPException, Path, Query
 from fastapi.responses import Response, JSONResponse
+from pydantic import AfterValidator
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.routes.payroll._router import router
 from app.models.payroll import Employee
+from app.schemas.common import check_quarter
 from app.services.document_audit import (
     audit_footer_context,
     form_content_hash,
@@ -16,6 +22,8 @@ from app.services.tax_forms.form_940 import compute_940, generate_940_pdf
 from app.services.tax_forms.form_941 import compute_941, generate_941_pdf
 from app.services.tax_forms.w2_w3 import (
     compute_w2,
+    missing_work_state,
+    w2_state_lines,
     compute_w3,
     generate_w2_pdf,
     generate_w3_pdf,
@@ -23,11 +31,18 @@ from app.services.tax_forms.w2_w3 import (
 
 # --- Tier 3: Tax Form Generation -----------------------------------------------
 
+# A tax year the forms can be dated in, as /api/tax-forms bounds it (#762):
+# 99999 reached date() and answered a 500 here too (2.31.12 gate, W-137).
+TaxYearQuery = Annotated[int, Query(ge=1900, le=9999)]
+TaxYearPath = Annotated[int, Path(ge=1900, le=9999)]
+# A quarter, 1 to 4, refused as the year is: a 422 naming the four (#810).
+QuarterPath = Annotated[int, Path(), AfterValidator(check_quarter)]
+
 
 @router.post("/forms/w2/{emp_id}", response_class=Response)
 def generate_w2_form(
     emp_id: int,
-    year: int = Query(...),
+    year: TaxYearQuery,
     db: Session = Depends(get_db),
 ):
     """Generate W-2 form PDF for an employee for the given year.
@@ -62,13 +77,26 @@ def generate_w2_form(
         "employer_name": company["name"],
         "tax_year": str(year),
     }
+    # boxes 15-17 one line per state (box_16/box_17 above are the totals)
+    w2_data["states"] = [
+        {
+            "box_15": line["state"],
+            "box_16": str(line["box16_state_wages"]),
+            "box_17": str(line["box17_state_income_tax"]),
+        }
+        for line in w2_state_lines(db, year, emp_id)
+    ]
+    # paychecks figured with no work state are in no state's boxes (#818)
+    warnings = missing_work_state(db, year, employee_id=emp_id)
+    if warnings:
+        w2_data["warnings"] = warnings
 
     return JSONResponse(content=w2_data, status_code=200)
 
 
 @router.post("/forms/w3/{year}", response_class=Response)
 def generate_w3_form(
-    year: int,
+    year: TaxYearPath,
     db: Session = Depends(get_db),
 ):
     """Generate W-3 form (summary of all W-2s) for the given year.
@@ -101,13 +129,17 @@ def generate_w3_form(
 
 @router.post("/forms/940/{year}", response_class=Response)
 def generate_form_940(
-    year: int,
+    year: TaxYearPath,
     db: Session = Depends(get_db),
 ):
-    """Generate Form 940 (FUTA) for the given year.
+    """Form 940 (FUTA) for the given year, as JSON.
 
-    Returns a PDF file with federal unemployment tax information.
-    """
+    The figures are GET /api/tax-forms/940's, from the same computation and
+    the same Schedule A table: `credit_reduction` is line 11, the FUTA
+    taxable wages times the company's state's credit reduction rate for the
+    year, with `credit_reduction_state` and `credit_reduction_rate` beside
+    it (null, "0.00" and "0" when the state has none that year, #810), and
+    `total_futa_tax_after_adjustments` is line 12."""
     # Thin wrapper over compute_940 — the same service the /pdf endpoint uses.
     # It applies the $7,000 per-employee FUTA wage base across the year's pay
     # stubs in a single pass and reports the actual withheld FUTA tax.
@@ -118,6 +150,15 @@ def generate_form_940(
         "box_2": str(data["total_futa_tax"]),  # FUTA tax for the year
         "total_payments": str(data["total_payments"]),
         "exempt_payments": str(data["exempt_payments"]),
+        # Line 11 / 12, as GET /api/tax-forms/940 carries them for a
+        # credit-reduction state employer; always here, at zero otherwise
+        # (#810: it read "0" with no state or rate beside it).
+        "credit_reduction_state": data.get("credit_reduction_state"),
+        "credit_reduction_rate": str(data.get("credit_reduction_rate", Decimal("0"))),
+        "credit_reduction": str(data.get("credit_reduction", Decimal("0.00"))),
+        "total_futa_tax_after_adjustments": str(
+            data.get("total_futa_tax_after_adjustments", data["total_futa_tax"])
+        ),
         "employer_ein": company["ein"] or "XX-XXXXXXX",
         "employer_name": company["name"],
         "tax_year": str(year),
@@ -129,16 +170,14 @@ def generate_form_940(
 
 @router.post("/forms/941/{year}/{quarter}", response_class=Response)
 def generate_form_941(
-    year: int,
-    quarter: int,
+    year: TaxYearPath,
+    quarter: QuarterPath,
     db: Session = Depends(get_db),
 ):
     """Generate Form 941 (quarterly FICA) for the given year and quarter.
 
     Returns a PDF file with quarterly federal payroll tax information.
     """
-    if quarter not in (1, 2, 3, 4):
-        raise HTTPException(status_code=400, detail="quarter must be 1-4")
 
     # Thin wrapper over compute_941 — the same service the /pdf endpoint uses.
     # It aggregates the quarter's PROCESSED pay stubs (single pass) into wage,
@@ -212,7 +251,7 @@ def _hash_and_audit(
 @router.post("/forms/w2/{emp_id}/pdf", response_class=Response)
 def generate_w2_form_pdf(
     emp_id: int,
-    year: int = Query(...),
+    year: TaxYearQuery,
     db: Session = Depends(get_db),
 ):
     """W-2 PDF for one employee for the given calendar year."""
@@ -229,7 +268,7 @@ def generate_w2_form_pdf(
 
 @router.get("/forms/w3/{year}/pdf", response_class=Response)
 @router.post("/forms/w3/{year}/pdf", response_class=Response)
-def generate_w3_form_pdf(year: int, db: Session = Depends(get_db)):
+def generate_w3_form_pdf(year: TaxYearPath, db: Session = Depends(get_db)):
     """W-3 transmittal PDF — aggregate across every W-2 for the year."""
     company = _company_for_pdf(db)
     audit = _hash_and_audit(db, "w3", f"yr{year}", company, compute_w3(db, year))
@@ -239,7 +278,7 @@ def generate_w3_form_pdf(year: int, db: Session = Depends(get_db)):
 
 @router.get("/forms/940/{year}/pdf", response_class=Response)
 @router.post("/forms/940/{year}/pdf", response_class=Response)
-def generate_form_940_pdf(year: int, db: Session = Depends(get_db)):
+def generate_form_940_pdf(year: TaxYearPath, db: Session = Depends(get_db)):
     """Form 940 (FUTA) PDF for the given calendar year."""
     company = _company_for_pdf(db)
     audit = _hash_and_audit(db, "940", f"yr{year}", company, compute_940(db, year))
@@ -249,10 +288,10 @@ def generate_form_940_pdf(year: int, db: Session = Depends(get_db)):
 
 @router.get("/forms/941/{year}/{quarter}/pdf", response_class=Response)
 @router.post("/forms/941/{year}/{quarter}/pdf", response_class=Response)
-def generate_form_941_pdf(year: int, quarter: int, db: Session = Depends(get_db)):
+def generate_form_941_pdf(
+    year: TaxYearPath, quarter: QuarterPath, db: Session = Depends(get_db)
+):
     """Form 941 (quarterly FICA) PDF for year + quarter."""
-    if quarter not in (1, 2, 3, 4):
-        raise HTTPException(status_code=400, detail="quarter must be 1-4")
     company = _company_for_pdf(db)
     audit = _hash_and_audit(
         db,

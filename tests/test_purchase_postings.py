@@ -489,8 +489,10 @@ def test_a_po_has_a_pdf_and_a_print_page(client, db_session, seed_accounts):
 
 
 def _pay(client, vendor_id, allocations, amount=None, day="2026-09-27"):
+    # every payment here is check 1050: kept on purpose past the
+    # duplicate-number question (#481)
     r = client.post(
-        "/api/bill-payments",
+        "/api/bill-payments?allow_duplicate_check_number=true",
         json={
             "vendor_id": vendor_id,
             "date": day,
@@ -523,7 +525,9 @@ def test_a_bills_payments_are_listed_with_it_and_one_can_be_voided(
 
     listed = client.get(f"/api/bill-payments?bill_id={a_bill['id']}").json()
     assert [p["id"] for p in listed] == [paid["id"]]
-    assert listed[0]["allocations"] == [{"bill_id": a_bill["id"], "amount": "450.00"}]
+    assert listed[0]["allocations"] == [
+        {"bill_id": a_bill["id"], "amount": "450.00", "can_take_discount": False}
+    ]
     assert client.get(f"/api/bills/{a_bill['id']}").json()["status"] == "paid"
 
     r = client.post(f"/api/bill-payments/{paid['id']}/void")

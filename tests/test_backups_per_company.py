@@ -24,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.services import backup_service
+from tests.test_sign_in_per_company import FIXTURE_PW
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -34,9 +35,14 @@ def _make_books(path, company, value, revision=None):
         conn.execute("INSERT INTO settings VALUES ('company_name', ?)", (company,))
         conn.execute("CREATE TABLE t (v TEXT)")
         conn.execute("INSERT INTO t VALUES (?)", (value,))
-        if revision:
-            conn.execute("CREATE TABLE alembic_version (version_num TEXT)")
-            conn.execute("INSERT INTO alembic_version VALUES (?)", (revision,))
+        # the tables every company file has: a restore checks for them (#1312)
+        conn.execute("CREATE TABLE accounts (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, username TEXT)")
+        conn.execute("CREATE TABLE alembic_version (version_num TEXT)")
+        conn.execute(
+            "INSERT INTO alembic_version VALUES (?)",
+            (revision or backup_service._migration_script()[1].get_current_head(),),
+        )
         conn.commit()
 
 
@@ -167,6 +173,10 @@ def test_restore_takes_a_safety_backup_first(books, client):
     assert _value(books.live) == "original"
     # the books as they were are one restore away, and listed as such
     assert _value(books.backups / safety) == "changed since"
+    # a restore signs everyone out, the administrator who ran it too
+    assert client.get("/api/backups").status_code == 401
+    r = client.post("/api/auth/login", json={"password": FIXTURE_PW})
+    assert r.status_code == 200, r.text
     assert _listed(client)[safety]["backup_type"] == "pre-restore"
 
 
@@ -264,7 +274,7 @@ def test_settings_offers_restore_with_a_strong_confirmation():
     restore = js[js.index("async restoreBackup(e) {") :]
     # another company's backup asks a second time before it is sent again
     assert "err.detail.code === 'other_company'" in restore
-    assert restore.index("confirm(") < restore.index("result = await send(true)")
+    assert restore.index("confirm(") < restore.index("body.allow_other_company = true")
 
 
 def test_a_restore_that_fails_part_way_puts_the_books_back(books, client, monkeypatch):
@@ -273,12 +283,12 @@ def test_a_restore_that_fails_part_way_puts_the_books_back(books, client, monkey
     real = routes.restore_backup
     calls = []
 
-    def failing_once(db, filename):
+    def failing_once(db, filename, recovery_key=None):
         calls.append(filename)
         if len(calls) == 1:  # the restore itself: a half-written copy, then an error
             _change(books.live, "half-copied")
             return {"success": False, "error": "SQLite restore failed. Check logs."}
-        return real(db, filename)  # the safety copy going back
+        return real(db, filename, recovery_key)  # the safety copy going back
 
     monkeypatch.setattr(routes, "restore_backup", failing_once)
     name = _backup(client)
@@ -357,4 +367,8 @@ def test_a_rename_saved_in_settings_reaches_the_shell_at_once():
     assert saved["shell_copy"] == "Harbor Light Bakery & Cafe"
     assert saved["status"] == "Company: Harbor Light Bakery & Cafe"
     assert saved["topbar"] == "Harbor Light Bakery & Cafe"
+<<<<<<< HEAD
     assert saved["title"] == "Harbor Light Bakery & Cafe — Open Accounting Canada"  # bsq rename
+=======
+    assert saved["title"] == "Harbor Light Bakery & Cafe — SlowBooks Pro 2026"
+>>>>>>> v2.32.3

@@ -6,25 +6,25 @@ conform to WCAG 2.1 Level AA**. We do not claim compliance — no certifying
 body issues one — but we test against it, fix what we find, and treat a
 barrier as a bug.
 
-![The Company Snapshot split down the middle: the light theme on the left, the dark theme on the right, with the same figures and the same A/R aging colour key in both](../screenshots/a11y-split.png)
+![The Company Snapshot split down the middle: the light theme on the left, the dark theme on the right, with the same figures and the same A/R aging color key in both](../screenshots/a11y-split.png)
 
 *The same screen in both themes. Switch with the theme button in the toolbar,
 or Alt+D.*
 
-## What is in place (v2.19.0)
+## What is in place (v2.31)
 
 ### Contrast, in both themes
 
 - Text meets **WCAG AA contrast** (4.5:1, or 3:1 for large text: 24px, or
   18.66px bold) in the light and the dark theme everywhere it is drawn: every
-  page, 142 dialogs, the sign-in and setup screens, pop-up messages and the
+  page and dialog, the sign-in and setup screens, pop-up messages and the
   PDF window. Semi-transparent text is measured as it is painted. (v2.18.0)
-- Chart lines, bars and colour keys meet **3:1** (WCAG 1.4.11), so the A/R
-  aging colours can be told apart in both themes. (v2.18.0)
+- Chart lines, bars and color keys meet **3:1** (WCAG 1.4.11), so the A/R
+  aging colors can be told apart in both themes. (v2.18.0)
 - **How it's checked:** `tests/test_theme_contrast.py`,
   `tests/test_dialog_contrast.py` and `tests/test_css_hidden_and_contrast.py`
   open every page, notice and dialog in Chromium in both themes and measure
-  the colours actually painted. They run with the suite before each release
+  the colors actually painted. They run with the suite before each release
   (they skip where playwright's Chromium isn't installed), and the macOS
   release gate carries its own contrast rules.
 
@@ -68,16 +68,19 @@ or Alt+D.*
   followed through a report's rows as well as its buttons. The gold has a
   halo of the theme's own ground on both its sides (white in the light
   theme, the page's dark in the dark), so it stands 3:1 against what it
-  meets wherever it is — the toolbar's grey, a dialog's blue title bar, the
+  meets wherever it is — the toolbar's gray, a dialog's blue title bar, the
   lines and the table header around a link in running text — measured as
   the browser paints it (`tests/test_browser_keyboard.py`); on
   the toolbar the light theme's gold is a deeper one, which clears the
-  bar's grey by itself too.
+  bar's gray by itself too.
   A mouse click on a button or a link draws none.
   A field keeps its own focus style (the blue border and pale ground), and
   a dialog that takes focus itself is not outlined. The skip link, Tab's
   first stop, moves focus to the page's content and leaves the page where
-  it is.
+  it is. Since v2.31.8 it is a small arrow button at the start of the top
+  bar, named "Skip to main content" with a tooltip saying so, and it draws
+  the same ring as the bar's other buttons; it no longer shows as a large
+  box over the menu button, the wordmark and Back.
 - **Back, within the app** (v2.22.0): the toolbar's bordered gold
   **← Back** button goes back through the app's history, and is lit only
   while an app page is behind (muted and borderless otherwise, so the two
@@ -89,15 +92,58 @@ or Alt+D.*
   the card.
 
 - **Notifications** ("Invoice saved") announce through a polite live region.
+- **Sortable lists say how they are sorted** (v2.31.1): a column heading that
+  sorts a list (the Invoices list, among others) is a button, and the sort is
+  announced (`aria-sort`).
+- **Text size** (v2.31.8): Settings → Preferences → My Preferences → Text size
+  makes the
+  text 100%, 115%, 125% or 150% of its usual size, in a browser and in the
+  desktop app alike. It is kept on that computer, for every company and
+  sign-in, and is there from the first moment a page shows, the sign-in
+  screen included. At every size the sidebar scrolls inside itself, the
+  bottom bar stays in the window, a dialog keeps its title and its buttons
+  in view while the form scrolls between them, and wide tables scroll
+  sideways in their own box; printing and PDFs are never enlarged. The top
+  bar fits the window at every size, down to the desktop app's smallest
+  window (900 x 600) and a 700-pixel browser window: as room runs out it
+  puts away the clock, then the quick-entry buttons, then moves the
+  signed-in name, About, Contact support, Home and Reports into a More
+  button that lists them, so Sign Out is always in view and the page never
+  scrolls sideways. A long signed-in name ends in "…", and its whole self
+  is in its tooltip. Settings puts its list of groups above the form on a
+  narrow page, measured at the text size, so the list, the fields and Save
+  Settings share the window. In the
+  desktop app Ctrl and + or −, Ctrl+0 to go back to 100%, and Ctrl and the
+  mouse wheel (⌘ on a Mac) step through the same four sizes. A window zoom
+  set in an earlier version was carried over to the nearest size, and to
+  the larger of two when it sat exactly between them, so nobody's text got
+  smaller with the update.
+- **A sound when a transaction posts**, optional and per sign-in (v2.29.1):
+  Settings → Preferences → Sounds. Off by default.
+- **Enter moves between fields** on request (v2.29.1): Settings → Preferences → My
+  Preferences, for people used to the way desktop bookkeeping software has
+  always done it.
+- **The top bar names its shortcuts** (v2.31.1): Home (Alt+H) and the rest
+  read their keys to a screen reader and on hover.
+- **A long problem list is one Tab stop** (v2.31.2): the QuickBooks import's
+  list of problems to tick is walked with the arrow keys, and the keyboard's
+  ring follows, on Windows and on a Mac.
+- **Company Settings is a list of groups** (v2.31.8): the list down the left
+  is a tab list, one Tab stop. The arrow keys move along it, Enter or Space
+  opens a group and puts the focus on its first heading, and the panel is
+  named by the group showing. A group with unsaved changes says so after its
+  name. *Find a setting*, above the list, finds a setting by its heading or
+  its field's name in every group, since one group at a time leaves the
+  browser's own Find nothing to search.
 - **Every data table declares its column headers** (`scope="col"`).
 - **Icon-only buttons** (remove a line, delete an attachment, close a dialog)
   carry accessible names.
-- **State is never conveyed by colour alone:** an invoice reads Paid, Draft or
+- **State is never conveyed by color alone:** an invoice reads Paid, Draft or
   Sent; a reconciliation reads "Balanced" or "Out of balance".
 - **Landmarks and skip links where the forms are long** (v2.22.2): the
   invoice, bill and journal-entry forms are form landmarks named by the
-  dialog's title, and each opens with "Skip to the line items" as its
-  first stop — a screen reader hears it first, Shift+Tab from the first
+  dialog's title, and each opens with "Skip to the line items" ("Skip to
+  the lines" on the journal form) as its first stop — a screen reader hears it first, Shift+Tab from the first
   field reaches it, and it lands the keyboard on the first line's first
   box with the ring showing — so the lines are one press away, not forty
   tabs past the address block. The dialog still opens on its first
@@ -108,7 +154,7 @@ or Alt+D.*
   dashboard's and Analytics' charts the amount is written on or beside the
   mark — past a bar's end (inside it when the chart has no room), in a
   slice (one under 4% is too thin to hold it), above a line's point — so
-  the colour is not the only way from a mark to its amount. A label that
+  the color is not the only way from a mark to its amount. A label that
   would land on another is left off; the table under each chart has every
   figure. The dashboard's aging bar and monthly revenue bars say theirs too.
 
@@ -129,7 +175,10 @@ Tab.*
 | Alt+Q | Quick Entry |
 | Alt+H | Dashboard |
 | Alt+D | Toggle dark mode |
+| `[` outside a field | Hide or show the sidebar (v2.31.5) |
 | Ctrl+K (⌘K on a Mac), or `/` outside a field | Search |
+| Ctrl+F (⌘F on a Mac), in the desktop app (in a browser Ctrl+F stays the browser's find in page) | Find on this screen (#1092) |
+| Enter / Shift+Enter, Ctrl+G (⌘G) or F3 / Shift+F3, with Find open | Next / previous match |
 | Ctrl+S | Save the open form |
 | Ctrl+Enter | Submit Quick Entry |
 | Escape | Close the dialog (in a date field: leave the field first) |
@@ -147,16 +196,26 @@ box included. The toolbar button each one stands for carries the
 shortcut: the hover reads "Enter Bill (Alt+B)" — "(⌥B)" on a Mac — and
 a screen reader hears it (v2.22.2).
 
+Find on this screen (#1092) is a labelled search region. Its box names
+its key (`aria-keyshortcuts`), the "3 of 17" count is a polite status a
+screen reader reads as it changes, Tab stays among the bar's controls,
+and Escape closes the bar alone, focus going back where it was. A match
+is marked by a tinted box over its text and a field that matches by an
+outline, the current one stronger in both themes; the page's own text
+and colors are left as they are.
+
 ## What we know is still open
 
-- Keyboard-only drag ordering is not offered where a mouse drag exists
-  (the dashboard uses arrow buttons instead).
+- Keyboard ordering is offered everywhere a mouse drag exists: document
+  lines have **Move line up**, **Move line down** and **Insert line below**
+  beside the drag handle (v2.31.0), and the dashboard's cards use arrow
+  buttons.
 
 ## Tell us
 
 If something in SlowBooks Pro is hard or impossible for you to use, open
 an issue at https://github.com/VonHoltenCodes/SlowBooks-Pro-2026/issues or
-email trent@neonpulsetechshop.com and say which screen and which assistive
+email support@slowbookspro.com and say which screen and which assistive
 technology. Barriers are triaged as bugs.
 
 The same statement, with more screenshots, is on the website:

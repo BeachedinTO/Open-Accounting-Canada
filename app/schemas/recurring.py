@@ -1,13 +1,48 @@
 from datetime import date
-from typing import Optional
-from pydantic import BaseModel, field_validator, model_validator, field_serializer
+from typing import Annotated, Literal, Optional
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Field,
+    field_validator,
+    model_validator,
+    field_serializer,
+)
+
+from app.services.recurring_service import FREQUENCIES
 
 from app.schemas.common import (
+    CountOut,
     StrictModel,
+    NewTaxRateFloat,
     TaxRateFloat,
+    check_line_fits,
     validate_non_negative_line,
     quantity_text,
 )
+
+# The words the generator steps by (advance_date). Any other word was saved
+# and then stepped as monthly, or never as anything anyone chose (#779);
+# a recurring invoice has no interval, so QuickBooks' counted names
+# (biweekly, every two months) are not among them.
+FREQUENCY_SENTENCE = (
+    "Frequency must be daily, weekly, semimonthly (twice a month), monthly, "
+    "quarterly or yearly."
+)
+
+
+def _known_frequency(value):
+    if isinstance(value, str) and value in FREQUENCIES:
+        return value
+    raise ValueError(FREQUENCY_SENTENCE)
+
+
+# The Literal puts the allowed words in the OpenAPI schema as an enum; the
+# check before it answers in one sentence instead of Pydantic's list.
+Frequency = Annotated[
+    Literal["daily", "weekly", "semimonthly", "monthly", "quarterly", "yearly"],
+    BeforeValidator(_known_frequency),
+]
 
 
 class RecurringLineCreate(StrictModel):
@@ -20,7 +55,9 @@ class RecurringLineCreate(StrictModel):
 
     @model_validator(mode="after")
     def _check_non_negative(self):
+        # each figure to its own column first (#782), then the product (W-145)
         validate_non_negative_line(self.quantity, self.rate)
+        check_line_fits(self.quantity, self.rate)
         return self
 
 
@@ -41,11 +78,13 @@ class RecurringLineResponse(BaseModel):
 
 class RecurringCreate(StrictModel):
     customer_id: int
-    frequency: str  # weekly, monthly, quarterly, yearly
+    frequency: Frequency
     start_date: date
     end_date: Optional[date] = None
     terms: str = "Net 30"
-    tax_rate: TaxRateFloat = 0
+    # An explicit pick of a list entry (#664). 1..2**63-1.
+    payment_term_id: Optional[int] = Field(None, ge=1, le=9223372036854775807)
+    tax_rate: NewTaxRateFloat = None
     notes: Optional[str] = None
     class_id: Optional[int] = None
     job_id: Optional[int] = None
@@ -60,10 +99,12 @@ class RecurringCreate(StrictModel):
 
 
 class RecurringUpdate(StrictModel):
-    frequency: Optional[str] = None
+    frequency: Optional[Frequency] = None
     end_date: Optional[date] = None
     is_active: Optional[bool] = None
     terms: Optional[str] = None
+    # An explicit pick of a list entry (#664). 1..2**63-1.
+    payment_term_id: Optional[int] = Field(None, ge=1, le=9223372036854775807)
     tax_rate: Optional[TaxRateFloat] = None
     notes: Optional[str] = None
     class_id: Optional[int] = None
@@ -75,6 +116,12 @@ class RecurringResponse(BaseModel):
     id: int
     customer_id: int
     customer_name: Optional[str] = None
+    # On the answer to a create or an update only: the exemption certificate
+    # behind an exempt sale (the tax-exempt customer's, or the exempt job's)
+    # is missing, or expired as of its next invoice's date
+    # (services/tax_exemption.certificate_warning). The sale is exempt all
+    # the same; this is for the person to be told. Null otherwise.
+    tax_note: Optional[str] = None
     frequency: str
     start_date: date
     end_date: Optional[date] = None
@@ -85,6 +132,25 @@ class RecurringResponse(BaseModel):
     notes: Optional[str] = None
     class_id: Optional[int] = None
     job_id: Optional[int] = None
-    invoices_created: int = 0
+    invoices_created: CountOut = 0
     lines: list[RecurringLineResponse] = []
     model_config = {"from_attributes": True}
+
+
+class GenerateRequest(StrictModel):
+    """The optional body of `POST /api/recurring/{id}/generate`, as Enter
+    now's on a memorized schedule: the installment the page showed and the
+    date to give the invoice. Each may come in the query instead; sent both
+    ways, the two must be the same date (#810)."""
+
+    occurrence: Optional[date] = Field(
+        None,
+        description=(
+            "The installment to enter, its scheduled date (the schedule's "
+            "next due date when left out)."
+        ),
+    )
+    dated: Optional[date] = Field(
+        None,
+        description="The date the invoice carries (its scheduled date when left out).",
+    )

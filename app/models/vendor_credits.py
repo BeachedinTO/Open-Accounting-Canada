@@ -29,11 +29,14 @@ from sqlalchemy import (
     Text,
     Enum,
     ForeignKey,
+    Boolean,
+    false,
     func,
 )
 from sqlalchemy.orm import relationship
 
 from app.database import Base
+from app.models.column_types import DocumentTaxRate
 
 
 class VendorCreditStatus(str, enum.Enum):
@@ -58,7 +61,7 @@ class VendorCredit(Base):
 
     date = Column(Date, nullable=False)
     subtotal = Column(Numeric(15, 2), default=0)
-    tax_rate = Column(Numeric(7, 6), default=0)  # a fraction: 8.875% is 0.08875
+    tax_rate = Column(DocumentTaxRate, default=0)  # a fraction: 8.875% is 0.08875
     tax_amount = Column(Numeric(15, 2), default=0)
     total = Column(Numeric(15, 2), default=0)
     amount_applied = Column(Numeric(15, 2), default=0)
@@ -71,6 +74,21 @@ class VendorCredit(Base):
     class_id = Column(Integer, ForeignKey("classes.id"), nullable=True)
     # Job-costing dimension (QB "Customer:Job"); NULL = no job
     job_id = Column(Integer, ForeignKey("jobs.id"), nullable=True)
+    # An early-payment discount we took on the vendor's bill (#664): the bill
+    # payment it was taken with. Voiding that payment voids it.
+    discount_bill_payment_id = Column(
+        Integer, ForeignKey("bill_payments.id"), nullable=True
+    )
+    # Void-and-replace (#689): a posted vendor credit with no edit of its own is
+    # changed by voiding it and posting a new one; each names the other.
+    # Plain ids, no foreign key: both rows always stay (a void keeps the
+    # original). NULL on everything else.
+    replaces_id = Column(Integer, nullable=True)
+    replaced_by_id = Column(Integer, nullable=True)
+    # Taken against the terms with allow_discount_override (#664).
+    discount_override = Column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(
@@ -117,6 +135,8 @@ class VendorCreditLine(Base):
     job_id = Column(Integer, ForeignKey("jobs.id"), nullable=True)
     class_id = Column(Integer, ForeignKey("classes.id"), nullable=True)
     cost_code_id = Column(Integer, ForeignKey("cost_codes.id"), nullable=True)
+    # Per-line cost type; NULL falls back to the cost code's default.
+    cost_type = Column(String(20), nullable=True)
     line_order = Column(Integer, default=0)
 
     vendor_credit = relationship("VendorCredit", back_populates="lines")

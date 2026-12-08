@@ -2,9 +2,10 @@
  * SlowBooks Pro 2026 — UI Stylesheet
  * ============================================================================ */
 
-/* Skip-to-content link — first tab stop on every page, hidden until focused.
-   Lets keyboard / screen-reader users jump past the topbar + sidebar straight
-   into the main content area. */
+/* Skip links. The page's own, "Skip to main content", is a small icon
+   button at the start of the top bar (#topbar .skip-link--bar, below);
+   these first rules are the forms' and pages' own (.skip-link--inline),
+   which show where they sit when the keyboard reaches them. */
 .skip-link {
     position: absolute;
     top: -40px;
@@ -31,6 +32,45 @@
     outline-offset: 2px;
     box-shadow: 0 0 0 8px var(--focus-halo);
 }
+/* Skip to main content (2.31.8): the first Tab stop on every page, at the
+   start of the top bar, where it covers nothing. It showed, on focus, as a
+   large blue box at the window's corner, over the menu button, the
+   wordmark and Back. Always there and quiet, like the bar's other
+   controls: a glyph in the bar's text colour, named and titled "Skip to
+   main content". On the keyboard's focus it draws the ring the bar's
+   other controls draw, in the bar's own gold; a click moves focus on to
+   the content at once, so a mouse leaves no ring on it. */
+#topbar .skip-link--bar {
+    position: static;
+    z-index: auto;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 4px 5px;
+    margin-right: 2px;
+    color: var(--text-secondary);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    font-weight: 400;
+    line-height: 1;
+    text-decoration: none;
+}
+#topbar .skip-link--bar svg { display: block; width: 14px; height: 14px; }
+#topbar .skip-link--bar:hover {
+    background: rgba(255,255,255,0.6);
+    border-color: #b0b8c8;
+}
+#topbar .skip-link--bar:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 8px var(--focus-halo);
+    position: relative;
+    top: auto;   /* not the inline links' place (.skip-link:focus, above) */
+    left: auto;
+}
+
 /* A form's or page's own skip link (#266): out of the way until the
    keyboard reaches it, then shown where it sits, above what it skips. */
 .skip-link--inline {
@@ -215,6 +255,11 @@
     /* -- Functional -- */
     --success:        #339966;
     --warning:        #cc9933;
+    /* a starred report's star: the warning gold reads 2.6:1 on a white
+       card and the Reports page's cards sit on the panel grey (#eef1f5),
+       so the pressed star takes a dark gold that reads 6.3:1 on white and
+       5.5:1 on the grey */
+    --star-on:        #7a5c00;
     --danger:         #cc3333;
 
     /* -- Gray scale (used by JS components and dark theme overrides) -- */
@@ -237,6 +282,85 @@
     --font-mono: 'Consolas', 'Courier New', monospace;
 }
 
+/* ========================================================================
+ * TEXT SIZE (#717) — Settings → My Preferences, and the desktop app's
+ * Ctrl + / Ctrl − / Ctrl 0 and Ctrl + wheel: 100, 115, 125 or 150 percent,
+ * kept per computer. text_size.js puts the size on <html> from <head>,
+ * before the first paint; the size is the page's CSS zoom, on screen only,
+ * so printing is never enlarged. --ui-scale is the same number for the
+ * frame: under zoom a viewport unit grows with everything else (100vh at
+ * 150% is one and a half windows tall), so a height taken from the window
+ * is a percentage of it, or the viewport divided by --ui-scale, and the
+ * sidebar, the bottom bar and a dialog's buttons stay in the window.
+ * ======================================================================== */
+:root { --ui-scale: 1; }
+@media screen {
+    html[data-text-size="115"] { zoom: 1.15; --ui-scale: 1.15; }
+    html[data-text-size="125"] { zoom: 1.25; --ui-scale: 1.25; }
+    html[data-text-size="150"] { zoom: 1.5; --ui-scale: 1.5; }
+}
+/* The shell is the window's height at every size (#app, below, is 100% of
+   it): the sidebar and the page scroll inside it, the bars stay put. */
+html, body { height: 100%; }
+/* A dialog keeps its title bar and its buttons in view while a tall form
+   scrolls between them (the dialog is what scrolls). The buttons take the
+   dialog's ground so the fields scroll under them, not through them; the
+   margin and the padding below them keep the keyboard's ring and halo
+   inside. A row of buttons with more of the dialog after it holds to the
+   bottom only while that row is below the fold. */
+.modal > .modal-header {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+}
+#modal-body .form-actions {
+    position: sticky;
+    bottom: 0;
+    z-index: 4;
+    background: var(--form-bg);
+    padding-bottom: 8px;
+    margin-bottom: -8px;
+}
+/* A field the keyboard moves to comes into view clear of the two */
+.modal { scroll-padding-top: 40px; scroll-padding-bottom: 56px; }
+/* A width rule (@media max-width) reads the window, not the page: at
+   150% a 1366 window is a 911px page. The 900px rules that stack the
+   dashboard's cards and a bill's vendor summary are given again here at
+   each size, at the window width where the page is that narrow. The top
+   bar is not: it is measured and folds to fit at any size (topbar_fit.js,
+   style.css "TOP BAR — folding"), and so is Settings' list of groups
+   (settings.js SettingsPage._fitNav). */
+@media screen and (max-width: 1035px) {
+    html[data-text-size="115"] .dash-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    html[data-text-size="115"] .dash-card--full { grid-column: span 2; }
+    html[data-text-size="115"] .bill-with-summary { flex-direction: column; align-items: stretch; }
+    html[data-text-size="115"] .bill-vendor-summary { flex-basis: auto; width: 100%; border-left: 0; border-top: 1px solid var(--border, #ccc); padding: 8px 0 0; }
+}
+@media screen and (max-width: 644px) {
+    html[data-text-size="115"] .dash-grid { grid-template-columns: 1fr; }
+    html[data-text-size="115"] .dash-card--full { grid-column: span 1; }
+}
+@media screen and (max-width: 1125px) {
+    html[data-text-size="125"] .dash-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    html[data-text-size="125"] .dash-card--full { grid-column: span 2; }
+    html[data-text-size="125"] .bill-with-summary { flex-direction: column; align-items: stretch; }
+    html[data-text-size="125"] .bill-vendor-summary { flex-basis: auto; width: 100%; border-left: 0; border-top: 1px solid var(--border, #ccc); padding: 8px 0 0; }
+}
+@media screen and (max-width: 700px) {
+    html[data-text-size="125"] .dash-grid { grid-template-columns: 1fr; }
+    html[data-text-size="125"] .dash-card--full { grid-column: span 1; }
+}
+@media screen and (max-width: 1350px) {
+    html[data-text-size="150"] .dash-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    html[data-text-size="150"] .dash-card--full { grid-column: span 2; }
+    html[data-text-size="150"] .bill-with-summary { flex-direction: column; align-items: stretch; }
+    html[data-text-size="150"] .bill-vendor-summary { flex-basis: auto; width: 100%; border-left: 0; border-top: 1px solid var(--border, #ccc); padding: 8px 0 0; }
+}
+@media screen and (max-width: 840px) {
+    html[data-text-size="150"] .dash-grid { grid-template-columns: 1fr; }
+    html[data-text-size="150"] .dash-card--full { grid-column: span 1; }
+}
+
 * { margin: 0; padding: 0; box-sizing: border-box; }
 
 body {
@@ -251,7 +375,29 @@ body {
 #app {
     display: flex;
     flex-direction: column;
-    height: 100vh;
+    /* of the window, at any text size (TEXT SIZE, above): 100vh grew with
+       the zoom and put the bottom bar out of the window */
+    height: 100%;
+}
+/* The shell never scrolls; the sidebar and #content scroll inside it.
+   An absolutely placed element with no placed ancestor (a screen reader's
+   hidden text in a register row, say) is placed against the window, not
+   #content, so a long page gave the window itself room to scroll, and a
+   scrollIntoView() or focus() that #content could not satisfy moved the
+   whole window up and left a blank band under the status bar (#1293).
+   Placed (position: relative) and clipped, #app holds such elements in,
+   and overflow: clip, unlike hidden, is not a scroll box at all, so
+   nothing can scroll #app (nor #main-area, below). Screen only: print
+   lets the page flow out as before.
+   <body> is held the same way for an absolutely placed element added to
+   it outside #app: html's own overflow keeps body's from passing to the
+   window, so body, placed and clipped, is the window's height and the
+   window has nothing to scroll to. Fixed elements (dialogs, toasts, the
+   find bar) are placed against the window and are not clipped by it. */
+@media screen {
+    html { overflow: hidden; }
+    body { position: relative; overflow: clip; }
+    #app { position: relative; overflow: clip; }
 }
 
 /* ========================================================================
@@ -286,33 +432,65 @@ body {
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 260px;
+    /* The one item in the bar that could shrink: at 1280 wide, with Contact
+       support in the bar, it shrank to an "N" (2.30.0 gate, macbase1). It
+       keeps room for a word, the search box gives next, and below 1366 the
+       clock goes. */
+    min-width: 110px;
 }
 .topbar-company:empty { display: none; }
 .topbar-company:empty + .tb-sep { display: none; }
-
-.topbar-brand {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--qb-navy);
-    margin-right: 16px;
-    letter-spacing: -0.02em;
-    white-space: nowrap;
-    user-select: none;
+/* Several companies on one server (#358): the switch sits beside the name */
+.tb-company-switch {
+    font-size: 12px;
+    max-width: 200px;
+    margin-right: 6px;
 }
 
-/* The brand's year, the clock and the status bar sit on the toolbar and
-   status bar gradients, which are darker than the page: muted text there
-   read 2.57-2.66:1. They take the secondary text colour, as they already
-   do in dark theme (macOS gate's contrast sweep, 2.18.0). */
-.topbar-brand span {
-    font-weight: 400;
-    color: var(--text-secondary);
-    font-size: 10px;
-    margin-left: 4px;
+/* The top bar names nothing at its left end (#978): the brand is once in
+   the app, in the sidebar, and the room goes to the Fast Rack. */
+/* The company's own logo (2.32.0), where the product's mark sat before
+   #978, when the company turned "Show the company logo in SlowBooks Pro"
+   on (app.js App.showCompanyLogo adds it; with the setting off it is not
+   in the bar at all). A fixed box, so a logo of any shape fits it whole
+   and the bar measures the same before and after the image loads; on a
+   white plate with the bar's own line round it, because the bar is dark
+   in the dark theme and a dark-ink logo would vanish there. In px, as the
+   rest of the bar, so the Text size scales it with the bar. It folds away
+   before the theme switch when the bar is short of room (topbar_fit.js,
+   tb-fold-logo). */
+#topbar .topbar-logo {
+    flex: 0 0 auto;
+    box-sizing: border-box;
+    width: 120px;
+    height: 32px;
+    padding: 2px 6px;
+    margin: 0 8px 0 0;
+    object-fit: contain;
+    background: #ffffff;
+    border: 1px solid #b0b8c4;
+    border-radius: 3px;
+}
+#topbar .topbar-logo[hidden],
+#topbar.tb-fold-logo .topbar-logo { display: none; }
+/* and on its card in Company Files (companies.js), on the same white plate */
+.company-card-logo {
+    display: block;
+    box-sizing: border-box;
+    width: 160px;
+    height: 48px;
+    padding: 3px 6px;
+    margin-bottom: 6px;
+    object-fit: contain;
+    object-position: left center;
+    background: #ffffff;
+    border: 1px solid var(--panel-border);
+    border-radius: 3px;
 }
 
 .tb-sep {
     width: 1px;
+    flex-shrink: 0;
     height: 22px;
     background: #b0b8c4;
     margin: 0 4px;
@@ -425,6 +603,137 @@ body {
     font-family: var(--font-mono);
     color: var(--text-secondary);
 }
+/* Below 1366 the clock and the brand's year go, so Contact support, About
+   and the company name all keep their words (2.30.0 gate, macbase1) */
+/* The bar keeps its Fast Rack's buttons wherever they fit and gives them up
+   only as the window narrows, so nothing is ever past the edge (2.31.1 gate:
+   at 900 the bar ran 1265px wide and Sign Out sat out of view; then W-87,
+   hiding all five below 1280 caught Windows' own default window, a 1264px
+   page). Which of them fit is measured, not read off the window's width:
+   the rack is each sign-in's own (#912), so the bar folds them into More,
+   the last first (topbar_fit.js, "TOP BAR — folding" below). */
+/* Below 1410 the bar tightens (2.31.5 round 2, W-105: with the Hide
+   sidebar control the bar ran 38 px past a 1366 window and 8 px past
+   Windows' 1264 default under WebView2's wider fonts; the clock goes
+   first (and the brand's year did, before #978 took the brand out of the
+   bar), then the spacing) */
+@media (max-width: 1409px) {  /* round 3, W-107: at 1400-1403 the clock and year came back 1-4 px too soon; it fits from 1404 */
+    #topbar-clock { display: none; }
+    #topbar .tb-sep { margin: 0 2px; }
+    #topbar .tb-btn { padding-left: 6px; padding-right: 6px; }
+}
+
+/* ========================================================================
+ * TOP BAR — folding (W-126, 2.31.8). The rules above read the window; at a
+ * larger text size the page is narrower than the window, and a long
+ * sign-in name takes room no window width knows of. topbar_fit.js measures
+ * the bar and, while it is wider than the window, takes one step at a
+ * time: tb-fold-1, then the Fast Rack's buttons one by one (fr-folded, the
+ * last first), then tb-fold-who and tb-fold-theme. Each puts
+ * something away, and More (in the bar from the first button folded) lists
+ * all of it. Sign Out, Back and the search box
+ * never fold, so nothing is past the window's edge and the page never
+ * scrolls sideways, at any size.
+ * ======================================================================== */
+/* The name signed in: one line, ending in "…" when it is long, its whole
+   self in its title (app.js). It wrapped to three lines and pushed Sign
+   Out out of the window. */
+#topbar .topbar-user {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 16em;
+    min-width: 0;
+}
+#topbar.tb-fold-1 #topbar-clock { display: none; }
+#topbar.tb-fold-1 .tb-sep { margin: 0 2px; }
+#topbar.tb-fold-1 .tb-btn:not(.tb-sidebar-toggle) { padding-left: 6px; padding-right: 6px; }
+#topbar.tb-fold-1 .topbar-right { gap: 4px; }
+/* the Fast Rack's buttons, the last first; with all of them gone, the
+   rack and the line after it */
+#topbar .fast-rack > .tb-btn.fr-folded { display: none; }
+#topbar .fast-rack.fr-all-folded,
+#topbar .fast-rack.fr-all-folded + .tb-sep { display: none; }
+#topbar.tb-fold-who #user-chip,
+#topbar.tb-fold-who #about-btn,
+#topbar.tb-fold-who #support-btn { display: none; }
+#topbar.tb-fold-theme #theme-toggle { display: none; }
+#topbar .tb-more[hidden],
+#topbar .tb-more-menu[hidden] { display: none; }
+
+/* ========================================================================
+ * FAST RACK (#912) — the bar's buttons each sign-in chooses (fast_rack.js).
+ * Every one the same size: 80 x 32. The width is the longest word any of
+ * them carries on one line ("Interoperability", 72px at the bar's 11px)
+ * with 2px each side and the 1px border; a two-word name wraps onto two
+ * lines ("New / Customer"), a one-word name sits in the middle, and every
+ * name in the catalog fits two lines (tests/test_browser_fast_rack_912.py).
+ * In px, as the rest of the bar, so the Text size (a zoom) scales it whole:
+ * at 150% it is 120 x 48 on the screen, the words 16.5px. Seven of them
+ * (574px) are narrower than the shipped seven were at their own widths
+ * (584px at 1600), so all seven still fit a 1250px window.
+ * ======================================================================== */
+#topbar .fast-rack {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    flex-shrink: 0;
+    min-width: 0;
+}
+#topbar .fast-rack.fr-empty,
+#topbar .fast-rack.fr-empty + .tb-sep { display: none; }
+#topbar .fast-rack > .tb-btn.fr-btn {
+    flex: 0 0 auto;
+    width: 80px;
+    height: 32px;
+    padding: 0 2px;
+    font-size: 11px;
+    line-height: 13px;
+    text-align: center;
+    white-space: normal;
+    overflow: hidden;
+    overflow-wrap: break-word;
+}
+#topbar .fast-rack > .tb-btn.fr-btn > .fr-line { display: block; }
+/* More's list opens under it, at the bar's right edge, above the page */
+.topbar-right { position: relative; }
+.tb-more-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 250;
+    min-width: 200px;
+    max-width: calc(100vw / var(--ui-scale) - 16px);
+    display: flex;
+    flex-direction: column;
+    padding: 4px 0;
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    box-shadow: 0 4px 12px rgba(0,0,0,0.18);
+}
+.tb-more-who {
+    padding: 6px 12px 8px;
+    margin-bottom: 4px;
+    border-bottom: 1px solid var(--panel-border);
+    font-size: 11px;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+}
+.tb-more-item {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 6px 12px;
+    font: inherit;
+    font-size: 12px;
+    color: var(--text-primary);
+    background: transparent;
+    border: 0;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.tb-more-item:hover { background: var(--primary-light); }
+.tb-more-item:focus-visible { outline-offset: -4px; box-shadow: none; }
 
 /* ========================================================================
  * SIDEBAR / NAVIGATOR — left-docked panel with 32x32 icons
@@ -434,6 +743,11 @@ body {
     display: flex;
     flex: 1;
     overflow: hidden;
+    /* clipped as before, but not a scroll box (#1293, at #app above);
+       not being one, it would grow to its content's height as a flex
+       item, so its least height is said here (hidden implied it) */
+    overflow: clip;
+    min-height: 0;
 }
 
 #sidebar {
@@ -456,12 +770,18 @@ body {
     background: rgba(0,0,0,0.15);
 }
 
-.sidebar-header h1 {
-    font-size: 15px;
-    font-weight: 700;
-    color: #ffffff;
-    letter-spacing: -0.03em;
-    text-shadow: 0 1px 2px rgba(0,0,0,0.3);
+/* The brand, once in the app (#978): the lockup, 160 x 48 CSS px in the
+   sidebar's 172px of room. In px like the rest of the frame, so the Text
+   size (a zoom) scales it with the sidebar and it always fits. */
+.sidebar-brand {
+    margin: 0;
+    line-height: 0;
+}
+.sidebar-brand .sidebar-logo {
+    display: block;
+    width: 160px;
+    max-width: 100%;
+    height: 46px;
 }
 
 .sidebar-edition {
@@ -487,6 +807,48 @@ body {
     color: var(--qb-teal);
     font-weight: 700;
 }
+
+/* A heading that folds (#688): App.setupSidebarSections puts a button in
+   it with the heading's words; the li keeps no padding of its own then. The
+   caret is drawn, not text: it is not part of the button's name. */
+.nav-section.nav-section--folds { padding: 0; }
+.nav-section__toggle {
+    display: flex; align-items: center; gap: 4px; width: 100%;
+    padding: 10px 14px 3px; background: none; border: 0;
+    color: inherit; font: inherit; letter-spacing: inherit; text-transform: inherit;
+    text-align: left; cursor: pointer;
+}
+.nav-section__toggle::after {
+    content: "\25BE";
+    content: "\25BE" / "";
+    margin-left: auto; font-size: 9px;
+}
+.nav-section__toggle[aria-expanded="false"]::after {
+    content: "\25B8";
+    content: "\25B8" / "";
+}
+.nav-section__toggle:hover { color: #ffffff; }
+#sidebar .nav-section__toggle:focus-visible { outline: 2px solid var(--qb-gold); outline-offset: -3px; }
+.nav-links > li.nav-folded { display: none; }
+
+/* Hide sidebar (#688), at any window width. On a phone the 200px sidebar
+   is half the screen, so at 700px and under it starts hidden until someone
+   opens it (app.js setupSidebarToggle): the rule below holds from the first
+   paint, before the script has read the stored choice, so the sidebar is
+   never seen open and then closing. Once read, body carries sidebar-shown
+   or sidebar-hidden at every width. */
+body.sidebar-hidden #sidebar { display: none; }
+@media (max-width: 700px) {
+    body:not(.sidebar-shown) #sidebar { display: none; }
+}
+/* The toggle is a glyph, not a word: it takes the bar's button height and
+   no more width than the glyph needs, so the five quick-entry buttons keep
+   fitting a 1366 window (the bar's budget above). */
+/* With the brand out of the bar (#978), Back comes next: 10px between them
+   keeps each one's ring and halo (2px out, 2px of gold, the halo beyond)
+   off the other's border. */
+#topbar .tb-btn.tb-sidebar-toggle { padding-left: 4px; padding-right: 4px; margin: 0 10px 0 0; font-size: 13px; line-height: 1; }
+.tb-btn.tb-sidebar-toggle[aria-pressed="true"] { background: rgba(0,0,0,0.08); border-color: var(--text-secondary); }
 
 .nav-link {
     display: flex;
@@ -524,6 +886,45 @@ body {
     outline-offset: -6px;
     box-shadow: inset 0 0 0 8px var(--focus-halo);
     border-left-color: var(--focus-halo);
+}
+
+/* Recent screens (#336, #462): one line at the top of the menu, a
+   disclosure button naming the screen showing; it opens the last seven
+   screens, newest first, the one showing marked as the active page link
+   is, and Clear at the foot. Full colour, no opacity: the sidebar's text
+   colour meets AA on the navy. */
+.recent-screens { list-style: none; border-bottom: 1px solid rgba(255,255,255,0.08); }
+.recent-screens__toggle {
+    display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0;
+    padding: 6px 14px; background: none; border: 0; border-left: 3px solid transparent;
+    color: var(--text-on-navy); font: inherit; font-size: 11px; text-align: left; cursor: pointer;
+}
+.recent-screens__toggle:hover { background: rgba(255,255,255,0.08); color: #ffffff; }
+.recent-screens__toggle[aria-expanded="true"] { background: rgba(0,0,0,0.15); }
+.recent-screens__word { flex: 0 0 auto; font-weight: 700; }
+.recent-screens__here { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.recent-screens__caret { flex: 0 0 auto; margin-left: auto; font-size: 10px; }
+.recent-screens__list { list-style: none; margin: 0; padding: 2px 0 4px; background: rgba(0,0,0,0.15); }
+.recent-screens__list[hidden] { display: none; }
+.recent-screens__link {
+    display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    padding: 4px 14px 4px 24px; border-left: 3px solid transparent;
+    color: var(--text-on-navy); text-decoration: none; font-size: 11px;
+}
+.recent-screens__link:hover { background: rgba(255,255,255,0.08); color: #ffffff; }
+.recent-screens__link[aria-current="page"] {
+    background: rgba(255,255,255,0.12); color: #ffffff; font-weight: 700; border-left-color: var(--qb-gold);
+}
+.recent-screens__foot { padding: 2px 14px 0 24px; }
+.recent-screens__clear {
+    background: none; border: 0; padding: 2px 0; font: inherit; font-size: 10px;
+    color: var(--text-on-navy); text-decoration: underline; cursor: pointer;
+}
+.recent-screens__clear:hover { color: #ffffff; }
+#sidebar .recent-screens__toggle:focus-visible,
+#sidebar .recent-screens__link:focus-visible,
+#sidebar .recent-screens__clear:focus-visible {
+    outline: 2px solid var(--qb-gold); outline-offset: -3px;
 }
 
 .nav-icon {
@@ -640,7 +1041,7 @@ body {
     align-items: center;
     padding: 0 12px;
     font-size: 10px;
-    color: var(--text-secondary);   /* see .topbar-brand span */
+    color: var(--text-secondary);   /* on the bar gradient muted text read 2.57-2.66:1 (2.18.0) */
     flex-shrink: 0;
     gap: 16px;
 }
@@ -701,6 +1102,18 @@ body {
     background: linear-gradient(180deg, #ffffff 0%, #e8ecf0 100%);
     color: var(--text-primary);
 }
+
+/* The `hidden` attribute loses to `.btn { display: inline-flex }` and
+   `.form-group { display: flex }` (the author rule outranks the browser's
+   `[hidden]`), so a button drawn `hidden` showed: the opening-balances
+   import's Apply before Preview (2.29.0 gate, macbase1 NEW-175), and the
+   locked opening balance's reason field. Per component, as .cbx[hidden]. */
+.btn[hidden], .form-group[hidden] { display: none; }
+/* The item quick add's stock row: its layout is here, not inline, so the
+   [hidden] rule below can hide it on a service or labor item (an inline
+   display outranks any stylesheet rule). */
+.iqa-stock-row { display: flex; align-items: center; gap: 4px; font-size: 11px; margin-bottom: 4px; }
+.iqa-stock-row[hidden] { display: none; }
 
 .btn:hover:not(:disabled) {
     background: linear-gradient(180deg, #f0f4f8 0%, #d8dce4 100%);
@@ -790,6 +1203,31 @@ body {
     padding-bottom: 8px;
 }
 
+/* The sticky scrollbar stickyScrollbars() (utils.js) puts under a
+   .table-container--sticky wider than its box (the WIP Schedule): it stays
+   at the bottom of the scrolling dialog while
+   the table is in view and scrolls the table; the table's own bar is hidden
+   so there is one bar, not two. Tall enough for a classic 17px bar; an
+   overlay bar (macOS) draws inside it. */
+.table-container.has-sticky-scroll {
+    scrollbar-width: none;
+    padding-bottom: 0;
+}
+.table-container.has-sticky-scroll::-webkit-scrollbar { display: none; }
+.table-scroll-sticky {
+    position: sticky;
+    bottom: 0;
+    z-index: 2;
+    overflow-x: auto;
+    overflow-y: hidden;
+    height: 18px;
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    border-top: 0;
+    margin-bottom: 8px;
+}
+.table-scroll-sticky-spacer { height: 1px; }
+
 table {
     width: 100%;
     border-collapse: collapse;
@@ -823,6 +1261,31 @@ thead th.sort-active {
     font-weight: 800;
     background: linear-gradient(180deg, #d4dde6 0%, #b8c4d0 100%);
 }
+thead th .th-sort {
+    /* the heading's own look: a button only for the keyboard (#650). The
+       browser's own style sheet gives a button none of the heading's text
+       styles (no capitals, no letter spacing), so they are taken back; and
+       a table may squeeze a button at a percentage width below its text, so
+       it is never narrower than its words. */
+    background: none;
+    border: 0;
+    padding: 0;
+    margin: 0;
+    font: inherit;
+    color: inherit;
+    text-align: inherit;
+    text-transform: inherit;
+    letter-spacing: inherit;
+    word-spacing: inherit;
+    white-space: inherit;
+    cursor: pointer;
+    width: 100%;
+    min-width: max-content;
+}
+thead th .th-sort:focus-visible {
+    outline: 2px solid var(--qb-navy);
+    outline-offset: 2px;
+}
 thead th .sort-arrow {
     font-size: 9px;
     margin-left: 2px;
@@ -841,6 +1304,18 @@ tbody td:last-child { border-right: none; }
 
 tbody tr:nth-child(even) { background: #f7f9fb; }
 tbody tr:hover { background: #e8f0f8; }
+/* Status text on a row under the pointer (W-227): the reds were 4.46:1 on
+   the hover blue ("Failed" in Recent sends), the orange 4.19, and the
+   green and amber never read as text there. Darker values on that row
+   alone; each is 5:1 or better on #e8f0f8, and darker is only better
+   under the white text of a button or badge that uses them as ground. */
+tbody tr:hover {
+    --danger:     #b52b2b;   /* 5.46 */
+    --qb-red:     #b52b2b;
+    --qb-orange:  #9a4a22;   /* 5.41 */
+    --success:    #1f7a4d;   /* 4.62 */
+    --warning:    #7a5c00;   /* 5.43 */
+}
 tbody tr:last-child td { border-bottom: none; }
 
 td.actions {
@@ -909,6 +1384,18 @@ td.amount, th.amount {
 }
 .card-link:hover { text-decoration: none; }
 a.card-link:focus-visible { box-shadow: 0 0 0 8px var(--focus-halo); }
+/* The Report Center's pin (#395): a star on each card's corner, a button
+   beside the link in a slot (not in it), pressed while pinned. */
+.card-slot { position: relative; display: grid; }
+.card-slot .card-header { padding-right: 26px; }
+.card-pin {
+    position: absolute; top: 6px; right: 6px;
+    width: 24px; height: 24px; padding: 0; line-height: 22px;
+    border: 1px solid transparent; border-radius: 0; background: transparent;
+    color: var(--text-muted); font-size: 15px; cursor: pointer;
+}
+.card-pin:hover { border-color: var(--panel-border); }
+.card-pin[aria-pressed="true"] { color: var(--star-on); }
 
 /* ========================================================================
  * FORMS — Modal forms styled like QB2003 data entry windows
@@ -1082,6 +1569,17 @@ input:is([type="checkbox"], [type="radio"], [type="file"]):focus-visible {
     padding-top: 40px;
     z-index: 200;
 }
+/* A dialog with an address of its own (a report view, a document) is a
+   screen, not a form: the sidebar stays above its overlay, so the Open
+   group's links and × buttons, and the menu, work over it (W-22 /
+   NEW-159). A plain form's overlay still covers everything. */
+body.dialog-addressed #sidebar {
+    position: relative;
+    z-index: 201;
+}
+/* The class is set only while the dialog sits clear of the sidebar (App.syncBack
+   measures it): a wide grid that reaches over the sidebar keeps the overlay
+   whole, so the raised sidebar never covers the dialog's edge. */
 
 
 /* A bare <a> had no rule anywhere, so the user agent picked the colour and
@@ -1124,15 +1622,49 @@ a:hover { text-decoration: underline; }
     border-radius: 0;
     width: 90%;
     max-width: 700px;
-    max-height: calc(100vh - 80px);
+    /* the overlay's height less its 40px at the top and 40px at the
+       bottom; a percentage, so it holds at any text size (100vh did not) */
+    max-height: calc(100% - 40px);
     overflow-y: auto;
     box-shadow: 4px 4px 12px rgba(0,0,0,0.3);
 }
 
 /* A dialog for a form with a wide line-item table: as wide as the window
-   allows, up to 1280px. Opened with openModal(title, html, { wide: true }). */
+   allows, up to 1324px. Opened with openModal(title, html, { wide: true }).
+   The width too, not only the cap: the 90% of .modal left the bill's lines,
+   with 2.31.0's move column, scrolling at the 1264px window the gate's
+   agents use, the Amount column out of view at rest. 1324, not 1300:
+   #1189's Remove line is a fifth control in the bill's move column (NEW-278
+   gave it the purchase order and vendor credit), and the bill's column is
+   wider for it (.bill-lines-table .col-order below). */
 .modal.modal--wide {
-    max-width: min(1280px, 96vw);
+    width: calc(100% - 12px);
+    max-width: 1324px;
+}
+/* The register entry's split lines (NEW-204, 2.31.6 gate): six columns
+   share the dialog's width, the controls filling their cells, so the table
+   never scrolls sideways while the dialog is wide. */
+#entry-splits table { table-layout: fixed; width: 100%; }
+#entry-splits th:first-child { width: 26%; }
+#entry-splits th.amount { width: 12%; }
+#entry-splits th:last-child { width: 34px; }
+#entry-splits td input, #entry-splits td select { width: 100%; min-width: 0; box-sizing: border-box; }
+#entry-splits td { padding-left: 3px; padding-right: 3px; overflow: hidden; }
+
+/* ...and the room inside it for the table: a narrower margin at the sides.
+   A construction company's bill has eleven columns (cost code, cost type,
+   class and the billable mark beside the usual seven) and still scrolled at
+   the 1264px window and at the dialog's cap alike (2.31.1 gate, NEW-187):
+   with the move controls able to fold (.line-order-controls) and the line
+   cells' 2px sides, it fits at 1264px, the table scrolling only below. The
+   cap is 1324px, not 1280: a construction bill's twelve columns left the
+   move column 97px at 1280, and one font set's wider glyphs folded its
+   controls there (2.31.11 gate, L-1); the twenty to 1300 were the four
+   controls' slack, and #1189's Remove line is a fifth, so 24px more carry
+   it at the cap too, with the controls' own widths fixed. */
+.modal.modal--wide #modal-body {
+    padding-left: 8px;
+    padding-right: 8px;
 }
 
 /* A line-item table with more columns than the dialog is wide scrolls
@@ -1187,7 +1719,7 @@ a:hover { text-decoration: underline; }
    columns need. The corner cell sits above both. */
 .grid-scroll {
     overflow: auto;
-    max-height: min(68vh, 720px);
+    max-height: min(calc(68vh / var(--ui-scale)), 720px);
     overscroll-behavior: contain;
     /* a cell Tab moves to is scrolled out from under the frozen header row
        and Account column (their height and width, ReportsPage._gridFit),
@@ -1196,6 +1728,11 @@ a:hover { text-decoration: underline; }
     scroll-padding: var(--grid-head, 0px) 0 0 var(--grid-frozen, 0px);
     padding-bottom: 8px;
 }
+/* In a dialog the grid sits under the report's filters and toolbar, so
+   the dialog scrolls too: once the grid is at its last row, a wheel or a
+   swipe goes on to the dialog, or Net Income stays below the dialog's
+   edge on a short window. Sideways the grid still keeps its scroll. */
+.modal .grid-scroll { overscroll-behavior-y: auto; }
 /* the grid's own ring, not the keyboard's gold ring and halo; on its edge,
    not inside it, where the frozen header row and Account column painted
    over half of it */
@@ -1294,10 +1831,189 @@ a:hover { text-decoration: underline; }
 /* On a phone the wide dialog is the screen's width, the grid swipes
    sideways with the Account column frozen, and Prev / Next lead. */
 @media (max-width: 700px) {
-    .modal.modal--wide { width: 96vw; }
+    .modal.modal--wide { width: calc(96vw / var(--ui-scale)); }
     .pivot-grid th:first-child, .pivot-grid td:first-child { min-width: 120px; max-width: 150px; }
     .grid-toolbar label { flex-basis: 100%; }
     .grid-toolbar select, .grid-toolbar .cbx { flex: 1 1 100%; }
+}
+
+/* A grid of months wider than its box (Budgets and its Budget vs Actual,
+   #702): the months scroll under a frozen first column, so each row still
+   says which account it is, and the month row stays at the top while the
+   rows scroll under it; the corner cell sits above both. The box scrolls
+   both ways and has a height of its own, so the header row has a scroll
+   root to hold to. Collapsed borders stay where the table put them, so the
+   frozen cells draw their edges as inset shadows (as the pay-run view's
+   Employee column does), and each has the ground of its row, striped and
+   hovered, or the scrolled figures show through it. A month Tab moves to is
+   scrolled out from under the frozen column and header row (their width and
+   height, measured by App.revealInTable) with its own 8px of room. */
+.table-container.table-container--frozen {
+    overflow: auto;
+    max-height: max(240px, calc(100vh / var(--ui-scale) - 230px));
+    overscroll-behavior: contain;
+    scroll-padding: var(--frozen-head, 28px) 0 0 var(--frozen-col, 200px);
+}
+.table--frozen {
+    width: max-content;
+    min-width: 100%;
+}
+.table--frozen thead th {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    box-shadow: inset 0 -1px 0 var(--panel-border);
+}
+.table--frozen th:first-child,
+.table--frozen td:first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    white-space: nowrap;
+    box-shadow: inset -1px 0 0 var(--panel-border);
+}
+.table--frozen thead th:first-child {
+    z-index: 3;
+    box-shadow: inset -1px 0 0 var(--panel-border), inset 0 -1px 0 var(--panel-border);
+}
+.table--frozen tbody td:first-child { background: var(--panel-bg); }
+.table--frozen tbody tr:nth-child(even) td:first-child { background: #f7f9fb; }
+.table--frozen tbody tr:hover td:first-child { background: #e8f0f8; }
+.table--frozen tbody td input { scroll-margin: 8px; }
+/* the budget grid: the account's name at most 280px, all of it in its
+   tooltip; each month's box 80px */
+.budget-grid { font-size: 11px; }
+.budget-grid td.budget-acct {
+    font-weight: 600;
+    min-width: 180px;
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.budget-grid thead th:first-child { min-width: 180px; }
+.budget-grid thead th.amount { min-width: 80px; }
+/* Budget vs Actual: one table per account in one scrolling box; the sheet
+   is as wide as the widest table, so each account's heading can hold to
+   the box's left edge as the months scroll */
+.budget-variance { max-height: min(calc(62vh / var(--ui-scale)), 640px); }
+.budget-variance__sheet { width: max-content; min-width: 100%; }
+.budget-variance__acct {
+    position: sticky;
+    left: 0;
+    width: max-content;
+    margin: 12px 0 4px;
+    padding-left: 10px;
+    font-size: 12px;
+    color: var(--qb-navy);
+}
+.budget-variance__table { font-size: 10px; margin-bottom: 12px; }
+@media print {
+    .table-container.table-container--frozen { overflow: visible; max-height: none; }
+    .table--frozen thead th,
+    .table--frozen th:first-child,
+    .table--frozen td:first-child,
+    .budget-variance__acct { position: static; }
+}
+/* Printing the Budgets grid or Budget vs Actual (W-115, #702): the app's
+   shell is a screen's height that scrolls inside #content, and printed so
+   it gave one page, January to May and the first 36 accounts. While a
+   month grid is on the page the shell lets the page flow (no fixed
+   heights, nothing clipped, no 1100px cap), the sidebar, bars and buttons
+   are not printed, the sheet is landscape, the month row repeats on each
+   page, no row splits, and the twelve months (and Budget vs Actual's
+   Total) share the page's width in a smaller type. Budget vs Actual opens
+   in a dialog: while it is open the dialog is what prints, not the page
+   behind it. Other pages print as they did: every shell rule here is under a
+   class the page puts on <body> as printing starts (App.printClasses;
+   :has() would do it in CSS but is newer than the WebView2 floor). */
+@page sb-month-grid { size: letter landscape; margin: 0.4in; }
+@media print {
+    body.prints-month-grid {
+        overflow: visible;
+        height: auto;
+        background: white;
+    }
+    body.prints-month-grid #app,
+    body.prints-month-grid #main-area,
+    body.prints-month-grid #content {
+        display: block;
+        height: auto;
+        max-height: none;
+        overflow: visible;
+        padding: 0;
+        margin: 0;
+    }
+    body.prints-month-grid #page-content { max-width: none; }
+    body.prints-month-grid #app,
+    body.prints-month-grid #modal-overlay { page: sb-month-grid; }
+    body.prints-month-grid .budget-hint { display: none; }
+    body.prints-month-grid .page-header { margin-bottom: 6px; }
+    .table-container.table-container--frozen { border: 0; }
+    .table--frozen,
+    .budget-variance__sheet {
+        width: 100%;
+        min-width: 0;
+    }
+    .table--frozen { table-layout: fixed; font-size: 9px; }
+    .table--frozen thead { display: table-header-group; }
+    .table--frozen tr { break-inside: avoid; page-break-inside: avoid; }
+    .table--frozen th,
+    .table--frozen td {
+        padding: 2px 3px;
+        min-width: 0 !important;
+        overflow-wrap: anywhere;
+    }
+    .table--frozen th:first-child,
+    .table--frozen td:first-child {
+        width: 17%;
+        white-space: normal;
+        box-shadow: none;
+    }
+    .budget-grid td.budget-acct { max-width: none; overflow: visible; }
+    /* the entry boxes print as their figures */
+    .budget-grid .budget-cell {
+        width: 100% !important;
+        padding: 0 !important;
+        font-size: 9px !important;
+        border: 0;
+        background: none;
+        box-shadow: none;
+        appearance: textfield;
+        -moz-appearance: textfield;
+    }
+    .budget-variance__acct { margin: 8px 0 2px; padding-left: 0; break-after: avoid; page-break-after: avoid; }
+    .budget-variance__table { break-inside: avoid; page-break-inside: avoid; margin-bottom: 6px; font-size: 8px; }
+    /* Budget / Actual / Variance need little room; thirteen figures need it all */
+    .budget-variance__table th:first-child,
+    .budget-variance__table td:first-child { width: 7%; }
+    /* Budget vs Actual's dialog, printed in place of the page */
+    body.prints-month-grid-dialog #app { display: none !important; }
+    body.prints-month-grid-dialog #modal-overlay {
+        display: block !important;
+        position: static;
+        padding: 0;
+        background: none;
+    }
+    body.prints-month-grid-dialog #modal {
+        width: auto;
+        max-width: none;
+        max-height: none;
+        overflow: visible;
+        border: 0;
+        box-shadow: none;
+    }
+    body.prints-month-grid-dialog .modal-header {
+        background: none;
+        color: black;
+        padding: 0 0 4px;
+    }
+    body.prints-month-grid-dialog .modal-header h2 { text-shadow: none; font-size: 14px; }
+    body.prints-month-grid-dialog .modal-close,
+    body.prints-month-grid-dialog #modal-body .report-toolbar,
+    body.prints-month-grid-dialog #modal-body .form-actions { display: none; }
+    body.prints-month-grid-dialog #modal-body,
+    body.prints-month-grid-dialog .modal--wide #modal-body { padding: 0; }
+    body.prints-month-grid-dialog .budget-variance { max-height: none; }
 }
 
 .modal-header {
@@ -1335,6 +2051,47 @@ a:hover { text-decoration: underline; }
     padding: 14px 16px;
 }
 
+/* An employee's Opening YTD: each quarter's state table (State, six
+   amounts, Remove). Its inputs were a fixed 90px each, 852px of row in a
+   682px dialog, and Q2's Federal withholding through Net sat past the edge
+   behind a sideways scrollbar (2.29.0 gate, skytech W-36). The columns now
+   share the table's width and the inputs fill their cells; the wrapper
+   scrolls on its own should a wider row ever appear, so the dialog never
+   does. */
+.opening-states-wrap { overflow-x: auto; }
+.opening-states {
+    table-layout: fixed;
+    width: 100%;
+    font-size: 12px;
+}
+.opening-states col.opening-states__state { width: 52px; }
+.opening-states col.opening-states__remove { width: 78px; }
+.opening-states thead th {
+    white-space: normal;
+    padding: 4px 5px;
+    /* a long one-word heading (WITHHOLDING) breaks in its own cell
+       rather than running into the next (#813) */
+    overflow-wrap: anywhere;
+}
+.opening-states tbody td { padding: 3px 4px; }
+.opening-states input {
+    width: 100%;
+    min-width: 0;
+    box-sizing: border-box;
+    padding: 4px 3px;
+}
+/* The narrow cells have no room for a stepper: 1234567.89 lost its last
+   digit under it (2.29.0 gate, #813). The arrow keys still step. */
+.opening-states input[type="number"] {
+    appearance: textfield;
+    -moz-appearance: textfield;
+}
+.opening-states input[type="number"]::-webkit-inner-spin-button,
+.opening-states input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}
+
 /* ========================================================================
  * TOAST NOTIFICATIONS
  * ======================================================================== */
@@ -1347,7 +2104,14 @@ a:hover { text-decoration: underline; }
     display: flex;
     flex-direction: column;
     gap: 4px;
+    /* A toast is a notice, not a control: clicks go through it to what is
+       beneath. "Settings saved" sat on Save Settings for five seconds and a
+       second save in that time hit the toast and saved nothing (2.29.0 gate,
+       skytech W-35). A toast question's buttons take their own clicks. */
+    pointer-events: none;
 }
+
+.toast .btn { pointer-events: auto; }
 
 .toast {
     padding: 6px 14px;
@@ -1363,6 +2127,9 @@ a:hover { text-decoration: underline; }
 .toast-success { background: var(--sb-green); }
 .toast-error   { background: var(--qb-red); }
 .toast-info    { background: var(--qb-blue); }
+/* a caution that is not a failure (a sale past the stock, #642; a pay run's
+   notes): the orange, white on it 4.82:1 */
+.toast-warning { background: var(--qb-orange); }
 
 @keyframes toast-in {
     from { transform: translateY(20px); opacity: 0; }
@@ -1408,10 +2175,14 @@ a:hover { text-decoration: underline; }
 .line-items-table th:last-child { border-right: none; }
 
 .line-items-table td {
-    padding: 2px 4px;
+    padding: 2px;
     border-right: 1px solid #e8ecf0;
     border-bottom: 1px solid #e8ecf0;
 }
+/* the outer edges keep 4px, room for a box's focus ring inside the table's
+   scrolling container */
+.line-items-table td:first-child { padding-left: 4px; }
+.line-items-table td:last-child { padding-right: 4px; }
 
 .line-items-table td:last-child { border-right: none; }
 
@@ -1430,6 +2201,46 @@ a:hover { text-decoration: underline; }
 .line-items-table .col-rate   { width: 80px; }
 .line-items-table .col-amount { width: 80px; text-align: right; white-space: nowrap; }
 .line-items-table .col-actions{ width: 30px; text-align: center; }
+.line-items-table .col-order  { width: 120px; white-space: nowrap; text-align: center; }
+.line-order-cell { text-align: center; }
+/* The bill's move column carries five controls since #1189 (handle, up,
+   down, insert, Remove line): 106px of them, with the 16px to spare the
+   2.31.11 gate (L-1) asks for at the dialog's cap. The other grids keep
+   120px. */
+.bill-lines-table .col-order { width: 130px; }
+/* The move controls sit in a row where the table has the room and fold two
+   by two where it is tight: the column's least width is two controls, so a
+   crowded line table gives up this column's spare width before it scrolls
+   (2.31.1 gate, NEW-187). Each control keeps its size; 2px apart, their
+   centres stay 24px apart. The sizes are set here, not by the font: the
+   handle is a grip drawn in CSS (two by three dots) and each button is 22px
+   with its glyph centred (.btn is a flex box, so justify-content, not
+   text-align, centres it), so a row of them is 82px on every font set. With
+   glyph-sized controls, a font set whose handle ran 6px wider folded them at
+   the wide dialog's cap, where the twelve-column construction bill left the
+   column 91px (2.31.11 gate, L-1). */
+.line-order-controls {
+    display: inline-flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    align-items: center;
+    gap: 2px;
+    min-width: 46px;
+    vertical-align: middle;
+}
+.line-order-cell .btn { padding: 0; width: 22px; min-width: 22px; justify-content: center; }
+.line-order-handle {
+    display: inline-block;
+    width: 10px;
+    height: 15px;
+    padding: 0;
+    cursor: grab;
+    user-select: none;
+    background: radial-gradient(circle, var(--gray-600) 1px, transparent 1.6px) 0 0 / 5px 5px;
+}
+tr.line-order-dragging { opacity: 0.5; }
+tr.line-order-over-top > td { box-shadow: inset 0 2px 0 var(--qb-blue); }
+tr.line-order-over-bottom > td { box-shadow: inset 0 -2px 0 var(--qb-blue); }
 
 .invoice-logo-option {
     display: flex;
@@ -1573,6 +2384,13 @@ tr.clickable { cursor: pointer; }
     justify-content: center;
     z-index: 500;
     animation: splash-fade-in 0.3s ease;
+    /* A window shorter than the splash (the terms and What's New on a
+       700px window) scrolls it, so its button is always within reach: the
+       box's auto margins centre it when it fits and keep its top in view
+       when it does not, where align-items: center would push the top and
+       the button both off screen. */
+    overflow-y: auto;
+    padding: 16px;
 }
 
 .splash-overlay.hidden { display: none; }
@@ -1584,6 +2402,9 @@ tr.clickable { cursor: pointer; }
 
 .splash-box {
     width: 420px;
+    max-width: 100%;
+    margin: auto;
+    flex-shrink: 0;
     background: linear-gradient(180deg, var(--qb-navy) 0%, #001a33 100%);
     border: 3px solid var(--qb-gold);
     box-shadow: 0 0 40px rgba(0,0,0,0.5), inset 0 1px 0 rgba(255,255,255,0.1);
@@ -1654,6 +2475,26 @@ tr.clickable { cursor: pointer; }
 .splash-whatsnew ul { margin: 0; padding-left: 16px; }
 .splash-whatsnew li { margin: 2px 0; }
 
+/* The artists credited (#635): the same panel as the notes above it, the
+   link in the navy the terms' LICENSE link reads at (dark.css overrides). */
+.splash-artists {
+    text-align: left;
+    margin: 10px 0 4px;
+    padding: 8px 10px;
+    border: 1px solid var(--gray-300, #d1d5db);
+    background: rgba(255, 255, 255, 0.55);
+    font-size: 11px;
+    line-height: 1.35;
+    max-height: 170px;
+    overflow-y: auto;
+}
+.splash-artists-title { font-weight: 700; margin-bottom: 4px; }
+.splash-artists ul { margin: 0; padding-left: 16px; }
+.splash-artists li { margin: 2px 0; }
+.splash-artists p { margin: 0; }
+.splash-artists ul + p { margin-top: 6px; }
+.splash-artists a { color: #002244; font-weight: 600; }
+
 .splash-terms {
     text-align: left;
     margin: 12px 0 4px;
@@ -1684,6 +2525,9 @@ tr.clickable { cursor: pointer; }
     margin-bottom: 16px;
     padding: 0 16px;
 }
+/* the Contact support link inherits the page link navy, which is the splash
+   background; white reads at 12:1 on it in both themes */
+.splash-legal a { color: #fff; font-weight: 600; text-decoration: underline; }
 
 .splash-btn {
     padding: 6px 28px;
@@ -1730,6 +2574,8 @@ tr.clickable { cursor: pointer; }
 
 .tb-search {
     width: 180px;
+    min-width: 84px;
+    flex-shrink: 1;
     padding: 3px 8px;
     font-size: 11px;
     font-family: var(--font);
@@ -1743,6 +2589,17 @@ tr.clickable { cursor: pointer; }
     outline: none;   /* a field's own focus style, not the keyboard's ring */
     border-color: var(--input-focus);
     box-shadow: inset 0 1px 2px rgba(0,0,0,0.08), 0 0 0 2px rgba(51,102,204,0.2);
+}
+
+/* A phone's window (700px and under): the company's name keeps room for a
+   few letters (it is in the status bar too) and the search box a little
+   less, and the Hide sidebar button sits 4px from Back instead of 10, so
+   Back, the search, More and Sign Out, which never fold, fit a window 360px
+   wide. Above 700px the sizes are as they were. */
+@media (max-width: 700px) {
+    .topbar-company { min-width: 40px; }
+    .tb-search { min-width: 64px; }
+    #topbar .tb-btn.tb-sidebar-toggle { margin-right: 4px; }
 }
 
 .search-dropdown {
@@ -1808,6 +2665,188 @@ tr.clickable { cursor: pointer; }
     border-bottom: 1px solid var(--panel-border);
 }
 
+/* My Preferences -> Fast Rack (#912): the rack as a list, a row per
+   button with its moves; the words in the page's own colours */
+.fast-rack-editor { margin: 14px 0 4px; padding-top: 10px; border-top: 1px solid var(--panel-border); }
+.fast-rack-editor h4 { font-size: 12px; font-weight: 700; color: var(--text-primary); margin: 0 0 4px; }
+.fast-rack-editor .fr-hint { font-size: 11px; color: var(--text-muted); margin: 0 0 8px; }
+.fast-rack-editor .fr-list { list-style: decimal; margin: 0 0 6px 22px; padding: 0; max-width: 520px; }
+.fast-rack-editor .fr-row { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.fast-rack-editor .fr-row--none { display: list-item; color: var(--text-muted); }
+.fast-rack-editor .fr-name { flex: 1 1 auto; min-width: 0; }
+.fast-rack-editor .fr-count { font-size: 11px; color: var(--text-secondary); margin: 0 0 6px; }
+.fast-rack-editor .fr-add-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.fast-rack-editor .fr-add-row select { width: auto; max-width: 280px; }
+.fast-rack-editor .fr-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* The groups (#720): the list down the left, one group of sections shown
+   at a time in the panel beside it (SettingsPage._refreshGroups). The list
+   holds to the top of the window as the panel scrolls, and scrolls inside
+   itself when it is taller than the window (a large text size), so it
+   never pushes the form, or its Save Settings bar, out of view. */
+.settings-layout {
+    display: flex;
+    align-items: flex-start;
+    gap: 16px;
+}
+
+.settings-nav {
+    position: sticky;
+    top: 0;
+    flex: 0 0 180px;
+    width: 180px;
+    max-height: calc(100vh / var(--ui-scale) - var(--topbar-height) - var(--statusbar-height) - 48px);
+    overflow-y: auto;
+    background: var(--panel-bg);
+    border: 1px solid var(--panel-border);
+    padding: 8px;
+}
+
+/* a column, at least the window's height (SettingsPage._fitNav), whose
+   last item is the Save Settings bar: in a short group the bar still sits
+   at the bottom of the window, not halfway up beside the list */
+.settings-panel {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.settings-panel #settings-savebar { margin-top: auto; }
+
+/* The bar is pinned to the bottom of the content area's box, and that area
+   has 16px of padding under it where the page went on showing: a strip of
+   whatever was scrolling by, under the Save button. The bar now covers its
+   own strip. */
+.settings-panel #settings-savebar::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    height: 16px;
+    background: var(--content-bg);
+}
+
+/* The Save Settings bar (sticky to the bottom of the window) is the panel's
+   last child, after the form, so it stays in view whatever fills the window
+   above it; the form is an ordinary box (NEW-210). */
+
+.settings-section.settings-off { display: none !important; }
+
+.settings-find-label {
+    display: block;
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--text-secondary);
+    margin-bottom: 3px;
+}
+
+.settings-find {
+    width: 100%;
+    font-size: 11px;
+    padding: 3px 5px;
+}
+
+.settings-find-status {
+    font-size: 10px;
+    color: var(--text-muted);
+    margin: 3px 0 0;
+}
+
+.settings-find-status:empty { display: none; }
+
+.settings-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 8px;
+}
+
+.settings-tab {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    text-align: left;
+    font: inherit;
+    font-size: 12px;
+    color: var(--text-primary);
+    background: transparent;
+    border: 1px solid transparent;
+    padding: 5px 8px;
+    cursor: pointer;
+}
+
+.settings-tab[hidden] { display: none; }
+
+.settings-tab:hover { background: var(--primary-light); }
+
+.settings-tab[aria-selected="true"] {
+    background: var(--qb-navy);
+    color: #ffffff;
+    font-weight: 700;
+}
+
+/* while Find a setting shows matches from every group, no group is "open" */
+.settings-nav--finding .settings-tab[aria-selected="true"] {
+    background: transparent;
+    color: var(--text-primary);
+    border-color: var(--panel-border);
+}
+
+.settings-tab-label { flex: 1 1 auto; }
+
+/* a change in this group that Save Settings has not sent */
+.settings-tab-dot:not([hidden]) {
+    display: inline-block;
+    flex: 0 0 auto;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--qb-orange);
+    box-shadow: 0 0 0 1px var(--panel-bg);
+}
+
+.settings-dirty-groups {
+    font-size: 11px;
+    color: var(--text-muted);
+    margin-right: 8px;
+}
+
+.settings-dirty-groups:empty { display: none; }
+
+/* A narrow page: the list becomes a row of choices above the panel,
+   rather than squeezing the form beside it. "Narrow" is a page 900px wide
+   or less, measured (SettingsPage._fitNav): a width rule reads the window,
+   and at 150% a 900px window is a 600px page, where the list stayed beside
+   the form (W-126). Compact, so a group's fields and Save Settings share
+   the window with it at 900 x 600 and 150%: the search box beside its
+   label, the choices closer together, and the list scrolls away with the
+   page. */
+.settings-layout--narrow { display: block; }
+.settings-layout--narrow .settings-nav {
+    position: static;
+    width: auto;
+    max-height: none;
+    margin-bottom: 8px;
+    padding: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    column-gap: 8px;
+}
+.settings-layout--narrow .settings-find-label { margin-bottom: 0; }
+.settings-layout--narrow .settings-find { flex: 1 1 140px; width: auto; }
+.settings-layout--narrow .settings-find-status { flex: 1 0 100%; }
+.settings-layout--narrow .settings-groups {
+    flex: 1 0 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+    margin-top: 6px;
+}
+.settings-layout--narrow .settings-tab { width: auto; padding: 3px 7px; }
+
 /* ========================================================================
  * QUICK ENTRY — batch invoice entry
  * ======================================================================== */
@@ -1856,6 +2895,92 @@ tr.clickable { cursor: pointer; }
     padding-bottom: 6px;
     border-bottom: 1px solid var(--panel-border);
 }
+
+/* Helper text behind the tortoise (#977): hint() in hint.js. The button is
+   the whole tortoise with the "i" on its shell, after a field's label; its note opens
+   under it. 24px square, the smallest target the keyboard and touch sweeps
+   accept, with the mark centred in it. */
+.hint-wrap { position: relative; display: inline-block; vertical-align: middle; line-height: 1; }
+.hint-icon {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 24px; height: 24px; margin: -4px 0 -4px 2px; padding: 0;
+    background: none; border: 1px solid transparent; border-radius: 12px;
+    cursor: pointer;
+}
+.hint-icon img { display: block; }
+.hint-icon:hover, .hint-icon[aria-expanded="true"] { border-color: var(--panel-border); background: var(--panel-bg); }
+.hint-icon:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+/* The note is placed against the window (Hints.position): fixed, so no
+   dialog edge or table scroll box around it cuts it off, and never wider
+   than the window less 8px a side. It sets every text style it would
+   otherwise take from where it sits (a column head's mono capitals, a
+   label's small bold), so it reads the same everywhere. */
+.hint-pop {
+    position: fixed; top: 0; left: 0; z-index: 60;
+    display: flex; gap: 8px; align-items: flex-start;
+    width: max-content; max-width: min(340px, calc(100% - 16px));
+    box-sizing: border-box;
+    padding: 8px 10px;
+    background: var(--panel-bg); color: var(--text-primary);
+    border: 1px solid var(--panel-border); border-radius: 4px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
+    font-family: var(--font); font-size: 12px; font-weight: 400; font-style: normal;
+    font-variant: normal; line-height: 1.45; text-align: left; text-indent: 0;
+    white-space: normal; text-transform: none; letter-spacing: normal; word-spacing: normal;
+    text-shadow: none; cursor: auto;
+}
+.hint-pop[hidden] { display: none; }
+/* a field's note takes focus as it opens (NEW-263): the ring shows it from the keyboard */
+.hint-pop:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.hint-pop-mark { flex: 0 0 auto; }
+.hint-pop-title { display: block; margin-bottom: 2px; }
+
+/* One tortoise per section (#977, Settings): hintList() in hint.js. Its
+   note lists the section's fields, each name in bold over its description.
+   Wider than a field's note, and never taller than 24rem: a long list
+   scrolls inside the note (which takes focus, so the keyboard scrolls it). */
+.hint-pop--list {
+    width: 30rem; max-width: calc(100% - 16px); max-height: 24rem;
+    overflow-y: auto; overscroll-behavior: contain;
+}
+.hint-pop--list:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.hint-pop--list .hint-pop-body { min-width: 0; }
+.hint-pop--list .hint-pop-title { margin-bottom: 4px; font-size: 13px; }
+.hint-list-lead { margin: 0 0 8px; }
+.hint-list-lead[hidden], .hint-list-item[hidden] { display: none; }
+.hint-list { margin: 0; }
+.hint-list dt { font-weight: 700; margin: 0; }
+.hint-list dd { margin: 0 0 8px; }
+.hint-list-item:last-child dd { margin-bottom: 0; }
+.hint-list code { font-size: 11px; }
+/* a section heading and its tortoise on one line; the rule under the row */
+.settings-h-row {
+    display: flex; align-items: center; gap: 2px;
+    margin-bottom: 12px; padding-bottom: 6px;
+    border-bottom: 1px solid var(--panel-border);
+}
+.settings-section .settings-h-row > h3 { margin: 0; padding: 0; border: 0; }
+
+/* The hare mark (#979): on the From QuickBooks sections only, at the heading's
+   right end, never in the chrome. */
+.hare-mark {
+    float: right;
+    height: 24px;
+    width: auto;
+    margin: -4px 0 0 8px;
+}
+
+/* An Interoperability heading and its tortoise on one line (#977), the
+   rule under the row; the hare stays at the heading's right end */
+.iif-h-row {
+    display: flex; align-items: center; gap: 2px;
+    margin-bottom: 12px; padding-bottom: 6px;
+    border-bottom: 1px solid var(--panel-border);
+}
+.iif-section .iif-h-row > h3 { flex: 1 1 auto; margin: 0; padding: 0; border: 0; }
+/* the import review's heading: no rule, its own spacing */
+.iif-h-row--plain { margin-bottom: 8px; padding-bottom: 0; border-bottom: 0; }
+.iif-results .iif-h-row--plain > h4 { margin: 0; }
 
 .iif-export-grid {
     display: grid;
@@ -1941,9 +3066,38 @@ td > select[class$="-fund"] { min-width: 124px; }
 .bill-lines-table .cbx--line-item { min-width: 110px; }
 .bill-lines-table .cbx--line-account { min-width: 200px; }
 .bill-lines-table .cbx--line-cost-code { min-width: 110px; }
+/* The per-line cost type (#550) is a plain select; keep it narrow so the
+   ninth/tenth column doesn't push the line table into a scrollbar at the
+   agent's window width. It truncates a long type name rather than widen. */
+.line-items-table .line-cost-type { width: 84px; min-width: 84px; max-width: 84px; }
+/* The per-line Use tax box (#731) is a construction company's twelfth column
+   and put its bill's line table 11px past the 1264px window: a header that
+   stays on one line made the column 53px wide for a 13px checkbox. Its
+   header may fold at its space, "Use" over "tax", so the column's least
+   width is its longer word, every word still shown and read. Its sides are
+   3px, not 6, so the column takes its checkbox's room and no more; the move
+   column's room at the dialog's cap is .line-order-controls' business. */
+.line-items-table th.col-usetax { white-space: normal; text-align: center; padding-left: 3px; padding-right: 3px; }
 .bill-lines-table .line-desc { min-width: 140px; }
 .bill-lines-table .line-qty { min-width: 64px; }
 .bill-lines-table .line-rate { min-width: 84px; }
+.bill-lines-table .line-amt { min-width: 84px; text-align: right; }
+
+/* A picker with an Add button beside it, and the new-account panel the
+   button opens (#485, the register's #386 panel shared): in a line's cell
+   the panel stacks its fields; in a form it is the form's own grid. The
+   colours are the theme's tokens, so both themes keep their contrast. */
+.aqa-wrap { display: flex; gap: 4px; align-items: center; min-width: 0; }
+.aqa-wrap > .cbx { flex: 1 1 auto; }
+.aqa-wrap > select { flex: 1 1 auto; min-width: 0; }
+.aqa-wrap > .aqa-add { flex: 0 0 auto; }
+.aqa-panel { margin-top: 4px; padding: 8px; border: 1px solid var(--gray-300); border-radius: 4px; }
+.aqa-panel--compact { background: var(--primary-light); min-width: 200px; }
+.aqa-title { font-weight: 700; font-size: 11px; margin-bottom: 6px; }
+.aqa-stack { display: flex; flex-direction: column; gap: 4px; }
+.aqa-stack .aqa-field label { font-size: 11px; }
+.aqa-panel .aqa-optional { font-weight: normal; color: var(--text-muted); }
+.aqa-actions { display: flex; gap: 6px; margin-top: 6px; }
 
 .iif-file-info {
     display: flex;
@@ -2075,6 +3229,41 @@ td > select[class$="-fund"] { min-width: 124px; }
     margin: 0;
     color: var(--text-secondary);
 }
+
+/* A ledger file's problems, before anything is imported (#663): a group per
+   kind, each list scrolling in its own box with its header in view, so a
+   file with thousands stays one page. The theme's tokens throughout. */
+.qbr-lead { margin: 0 0 8px; font-size: 12px; color: var(--text-primary); }
+.qbr-save { margin-bottom: 4px; }
+.qbr-group { margin-top: 12px; padding-top: 8px; border-top: 1px solid var(--panel-border); }
+.qbr-group h5 { margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--text-primary); }
+.qbr-note { margin: 0 0 6px; color: var(--text-secondary); }
+.qbr-details { margin: 0 0 6px 18px; font-family: var(--font-mono); font-size: 10px; color: var(--text-secondary); }
+.qbr-tick { display: inline-flex; align-items: center; gap: 6px; font-weight: 700; color: var(--text-primary); }
+.qbr-bulk { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 6px; }
+.qbr-count { color: var(--text-secondary); }
+.qbr-scroll { max-height: 280px; overflow: auto; scroll-padding-top: 28px; border: 1px solid var(--panel-border); background: var(--panel-bg); }
+.qbr-scroll thead th { position: sticky; top: 0; z-index: 1; }
+.qbr-scroll td.qbr-pick-cell { width: 28px; }
+/* The focus ring's rule positions what it outlines (position: relative, so
+   the halo paints over the next row). A box that went from static to
+   relative as it took focus relaid the whole table out: 130 ms a key in a
+   list of 15,000. These boxes are positioned all along, so focus changes
+   nothing about their layout; z-index stays auto, under the sticky header. */
+.qbr-scroll input.qbr-pick { position: relative; }
+/* A box the list's arrow keys moved to draws the keyboard's ring whether or
+   not the browser calls it :focus-visible: after a click into the list,
+   WebKit didn't (2.31.2 gate, NEW-190). The same ring as the rule above. */
+.qbr-roving[data-keys] input.qbr-pick:focus {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 8px var(--focus-halo);
+}
+.qbr-scroll td.qbr-nowrap { white-space: nowrap; }
+.iif-section--wide { grid-column: 1 / -1; }
+.qbr-scroll select { max-width: 220px; }
+.qbr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
+.qbr-hint { color: var(--text-secondary); }
 
 /* ===========================================================================
    Phase 9: Analytics page (#/analytics)
@@ -2876,6 +4065,63 @@ tbody tr.row--dim > td.amount { color: var(--text-muted); }
     .cbx-opt[aria-selected="true"] { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 
+/* The calculator tape under an amount box (QuickMath, #696): fixed to the
+   window, as the type-ahead's list, so no table or dialog clips it; its
+   width never wider than the window less a margin (320 px phones). */
+.qmath {
+    position: fixed;
+    z-index: 450;
+    box-sizing: border-box;
+    max-width: calc(100vw / var(--ui-scale) - 8px);
+    padding: 4px;
+    background: var(--panel-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--qb-navy);
+    box-shadow: 0 4px 14px rgba(0, 20, 50, 0.22);
+    font-family: var(--font);
+    font-size: 11px;
+    text-align: left;
+}
+#qmath-input {
+    display: block;
+    box-sizing: border-box;
+    width: 100%;
+    margin: 0;
+    padding: 3px 5px;
+    font-family: var(--font-mono, monospace);
+    font-size: 12px;
+    text-align: right;
+    color: var(--text-primary);
+    background: var(--panel-bg);
+    border: 1px solid var(--input-border);
+}
+.qmath-status {
+    min-height: 1.3em;
+    margin-top: 3px;
+    text-align: right;
+    font-weight: 700;
+    overflow-wrap: anywhere;
+}
+.qmath--error .qmath-status { color: var(--danger); font-weight: 400; text-align: left; }
+.qmath--error #qmath-input { border-color: var(--danger); }
+.qmath-hint { color: var(--text-secondary); font-size: 10px; }
+
+/* The calculator tape's input (#696) draws the keyboard's ring, the
+   gold with its halo as every control at the top of the sheet: its own
+   look (#qmath-input, an id) beat the field's focus rule above, so with
+   the outline gone a focused tape showed nothing at all (2.31.6, W-111).
+   An id with :focus-visible wins on specificity, so it sits ahead of the
+   field's focus block, which stays last in the sheet. */
+#qmath-input:focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    box-shadow: 0 0 0 8px var(--focus-halo);
+    position: relative;
+}
+@media (forced-colors: active) {
+    #qmath-input:focus-visible { outline: 2px solid Highlight; }
+}
+
 /* ============================================================================
  * A FIELD'S FOCUS, everywhere on a page and in a dialog
  * The blue border and the pale ground, never the browser's ring or the
@@ -2903,6 +4149,7 @@ tbody tr.row--dim > td.amount { color: var(--text-muted); }
     }
 }
 
+<<<<<<< HEAD
 /* bsq: Open Accounting Canada logo — banner on the splash/About box, the
    round emblem beside the name in the top bar. The box can be taller than
    the window now: scroll it, and keep its top (the logo) on screen. */
@@ -2983,3 +4230,156 @@ tbody tr.row--dim > td.amount { color: var(--text-muted); }
 a.home-item { text-decoration: none; }
 .home-item:hover { border-color: var(--panel-border); background: var(--content-bg); }
 .home-item__icon { font-size: 28px; line-height: 1; }
+=======
+/* Enter Bill: the vendor's summary beside the form (#601); below the form
+   on a narrow window. */
+.bill-with-summary { display: flex; gap: 16px; align-items: flex-start; }
+.bill-with-summary__form { flex: 1 1 auto; min-width: 0; }
+.bill-vendor-summary { flex: 0 0 260px; font-size: 12px; border-left: 1px solid var(--border, #ccc); padding-left: 12px; }
+.bill-vendor-summary[hidden] { display: none; }
+.bill-vendor-summary h3 { margin: 0 0 6px; font-size: 14px; }
+.bill-vendor-summary h4 { margin: 10px 0 4px; font-size: 12px; }
+.bill-vendor-summary__table { width: 100%; border-collapse: collapse; }
+.bill-vendor-summary__table td { padding: 2px 4px 2px 0; }
+.bill-vendor-summary__none { margin: 0; color: var(--text-muted); }
+.bill-vendor-summary__notes { white-space: pre-wrap; margin: 0; }
+@media (max-width: 900px) {
+    /* stacked, the form takes the dialog's width (stretch), not its lines'
+       table's: at flex-start it grew to the table and the whole dialog
+       scrolled sideways, where the table alone should */
+    .bill-with-summary { flex-direction: column; align-items: stretch; }
+    .bill-vendor-summary { flex-basis: auto; width: 100%; border-left: 0; border-top: 1px solid var(--border, #ccc); padding: 8px 0 0; }
+}
+
+/* The show-password eye (#970): a button at the field's right end that
+   shows what was typed while pressed. The wrap keeps the field's own width;
+   the input gets room for the button. */
+.pw-eye-wrap { position: relative; display: inline-block; width: 100%; }
+.pw-eye-wrap > input { width: 100%; padding-right: 32px; box-sizing: border-box; }
+.pw-eye {
+    position: absolute; top: 50%; right: 4px; transform: translateY(-50%);
+    width: 26px; height: 26px; padding: 0; border: 0; border-radius: 4px;
+    background: transparent; color: var(--text-secondary); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center;
+}
+.pw-eye:hover, .pw-eye[aria-pressed="true"] { color: var(--qb-navy); }
+.pw-eye:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }  /* the theme's ring, 3:1+ (#990) */
+[data-theme="dark"] .pw-eye:hover, [data-theme="dark"] .pw-eye[aria-pressed="true"] { color: #e0e4ec; }
+
+/* Find on this screen (find.js): the desktop window's find bar, opened by
+   Ctrl+F (⌘F). Over a dialog (200) and a toast (300), under a type-ahead's
+   list (450) and the splash. Every match gets a see-through tinted box
+   laid over its text (#find-marks) and the page itself is untouched. The
+   tint is see-through by its own alpha, not by mix-blend-mode: the macOS
+   window's WKWebView drew a blended box solid, over the word. A field
+   that matches, whose value no box over text can mark, is outlined. */
+:root {
+    --find-match-bg: rgba(255, 204, 0, 0.42);
+    --find-current-bg: rgba(255, 122, 0, 0.5);
+    --find-current-edge: #c75400;
+    /* a field's outline: 3:1 and more on the page and on white */
+    --find-match-ring: #9a6f00;
+    --find-current-ring: #c75400;
+}
+.find-bar {
+    position: fixed;
+    top: calc(var(--topbar-height) + 6px);
+    right: 16px;
+    z-index: 440;
+    width: min(420px, calc(100% - 32px));
+    box-sizing: border-box;
+    padding: 6px 8px;
+    background: var(--panel-bg);
+    color: var(--text-primary);
+    border: 1px solid var(--panel-border);
+    border-radius: 6px;
+    box-shadow: 0 4px 14px rgba(0, 20, 50, 0.22);
+    font-size: 12px;
+}
+.find-bar[hidden] { display: none; }
+.find-row { display: flex; align-items: center; gap: 4px; }
+.find-input {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 4px 6px;
+    border: 1px solid var(--input-border);
+    border-radius: 3px;
+    font: inherit;
+    color: inherit;
+    background: var(--panel-bg);
+}
+.find-bar--none .find-input { border-color: var(--danger); }
+.find-count { flex: 0 0 auto; min-width: 64px; text-align: right; color: var(--text-secondary); white-space: nowrap; }
+.find-btn {
+    flex: 0 0 auto;
+    min-width: 26px;
+    height: 26px;
+    padding: 0 5px;
+    border: 1px solid transparent;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--text-secondary);
+    font: inherit;
+    cursor: pointer;
+}
+.find-btn:hover:not(:disabled) { border-color: var(--panel-border); color: var(--text-primary); }
+.find-btn:disabled { opacity: 0.45; cursor: default; }
+.find-btn:focus-visible, .find-records:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; }
+.find-empty { margin-top: 6px; color: var(--text-secondary); }
+.find-empty[hidden] { display: none; }
+.find-records {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--text-link);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
+}
+.find-records[hidden] { display: none; }
+/* Over the top bar and its menu (250) and a dialog (200), under a toast
+   (300), the find bar and a list */
+.find-marks { position: fixed; top: 0; left: 0; right: 0; bottom: 0; z-index: 260; pointer-events: none; overflow: hidden; }
+.find-mark { position: absolute; border-radius: 2px; background: var(--find-match-bg); }
+.find-mark--current { background: var(--find-current-bg); box-shadow: 0 0 0 1px var(--find-current-edge); }
+[data-find-hit="match"] { outline: 2px dashed var(--find-match-ring); outline-offset: 1px; }
+[data-find-hit="current"] { outline: 3px solid var(--find-current-ring); outline-offset: 1px; }
+@media print { .find-bar, .find-marks { display: none !important; } }
+
+/* how a bank rule's pattern with a star reads, in words (NEW-259): under
+   the pattern on the Bank Rules list and the rule form */
+.rule-pattern-reads { font-size: 11px; color: var(--gray-500); margin-top: 2px; }
+/* a To review memo's count near its limit (W-191); empty, it takes no room */
+.review-memo-count { font-size: 11px; color: var(--gray-500); }
+.review-memo-count:empty { display: none; }
+
+/* What can be selected (W-209). The desktop window once inherited
+   pywebview's body { user-select: none }, so nothing on a page could be
+   selected or copied. Text a person copies (figures, names, document
+   numbers, report cells, notes, sentences, the sign-in code, the relay
+   address) selects as in any page; the chrome a click or a drag works
+   (the sidebar, the top bar, the status line, buttons, tabs and the
+   column headings) does not, so a quick double-click there never
+   highlights words. */
+#sidebar,
+#topbar,
+#statusbar,
+button,
+.btn,
+[role="button"],
+[role="tab"],
+thead th,
+canvas {
+    -webkit-user-select: none;
+    user-select: none;
+}
+/* a field's text always selects, wherever the field sits */
+#sidebar input,
+#topbar input,
+textarea,
+input,
+select {
+    -webkit-user-select: text;
+    user-select: text;
+}
+>>>>>>> v2.32.3

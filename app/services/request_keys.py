@@ -30,11 +30,12 @@ from fastapi.responses import JSONResponse
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.services.terminology import said
 from app.models.request_keys import RequestKey
 
 HEADER = "Idempotency-Key"
 RETENTION_DAYS = 7
-_KEY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
+_KEY_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 
 
 def _canonical(value):
@@ -91,7 +92,7 @@ def reserve(db: Session, request: Request, route: str, payload, actor: str | Non
     if not key:
         return None
     key = key.strip()
-    if not _KEY_RE.match(key):
+    if not _KEY_RE.fullmatch(key):
         raise HTTPException(
             status_code=400,
             detail=f"{HEADER} must be 1–128 characters of letters, digits, '-', '_', '.' or ':'.",
@@ -117,8 +118,9 @@ def reserve(db: Session, request: Request, route: str, payload, actor: str | Non
         raise HTTPException(
             status_code=409,
             detail=(
-                f"{HEADER} {key!r} was already used for a different request on this "
-                "route. Use a new key for a new payment."
+                said("{} {!r}", HEADER, key)
+                + " was already used for a different request on this route. Use "
+                "a new key for a new payment."
             ),
         )
     if existing.response_json is None:

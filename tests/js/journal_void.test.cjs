@@ -20,6 +20,7 @@ function page(entry) {
         formatDate: value => value, formatCurrency: value => `$${value}`,
         sourceWord: value => String(value || ''),
         CostCodes: { headHtml: () => '' },
+        CostTypes: { headHtml: () => '', cellHtml: () => '', load: async () => {}, fromRow: () => null },
         openModal: (title, html) => dialogs.push({ title, html }),
     };
     vm.createContext(context);
@@ -55,13 +56,14 @@ for (const kind of ['manual_void', 'qbo_ledger_void', 'bill_payment', 'deposit']
 function listPage(entries) {
     const context = {
         $: () => null,
-        API: { get: async url => (url === '/journal' ? entries : entries[0]) },
+        API: { get: async url => (url === '/journal' ? { entries, total: entries.length, skip: 0, limit: 100, default_range: true } : entries[0]) },
         escapeHtml: value => String(value ?? '').replace(/[&<>"']/g, character => ({
             '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
         })[character]),
         formatDate: value => value, formatCurrency: value => `$${value}`,
         sourceWord: value => String(value || ''),
         CostCodes: { headHtml: () => '' },
+        CostTypes: { headHtml: () => '', cellHtml: () => '', load: async () => {}, fromRow: () => null },
         openModal: (title, html) => { context.shown = html; },
     };
     vm.createContext(context);

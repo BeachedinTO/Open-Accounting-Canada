@@ -1,9 +1,10 @@
+import re
 from datetime import date
 from datetime import date as dt_date
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Query, Request
 from app.schemas.common import StrictModel
 from sqlalchemy.orm import Session
 from sqlalchemy import func as sqlfunc
@@ -14,7 +15,15 @@ from app.models.accounts import Account
 from app.models.invoices import Invoice, InvoiceStatus
 from app.models.contacts import Vendor
 from app.routes.reports._router import router
-from app.routes.invoices.helpers import _due_date_from_terms
+from app.services.payment_terms import document_due_date
+from app.services import cash_basis
+from app.routes._helpers import refuse_unknown_filters
+
+# accrual, cash, or the company default (#483), as the statements take it
+_BASIS_QUERY = Query(
+    default=None,
+    description="accrual or cash; omitted, the company's default report basis",
+)
 
 
 class SalesTaxPaymentRequest(StrictModel):
@@ -32,6 +41,7 @@ class SalesTaxPaymentRequest(StrictModel):
 def sales_tax_report(
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
+    basis: str = _BASIS_QUERY,
     db: Session = Depends(get_db),
 ):
     """Sales Tax report: the tax charged on sales less the tax given back on
@@ -46,6 +56,9 @@ def sales_tax_report(
         start_date = date(date.today().year, 1, 1)
     if not end_date:
         end_date = date.today()
+    basis = cash_basis.resolve_basis(db, basis if isinstance(basis, str) else None)
+    if basis == "cash":
+        return _sales_tax_cash(db, start_date, end_date)
 
     # Eager loads avoid an N+1 on .customer / .lines in the loops below.
     from sqlalchemy.orm import joinedload, selectinload
@@ -68,6 +81,8 @@ def sales_tax_report(
         .filter(CreditMemo.date >= start_date, CreditMemo.date <= end_date)
         .filter(CreditMemo.status != CreditMemoStatus.VOID)
         .filter(CreditMemo.is_write_off.isnot(True))
+        # nor is an early-payment discount (#664)
+        .filter(CreditMemo.discount_payment_id.is_(None))
         .all()
     )
 
@@ -90,6 +105,7 @@ def sales_tax_report(
     rows.sort(key=lambda r: (r[1].date, r[0] != "invoice", str(r[2])))
 
     items = []
+    exempt = _ExemptSales(db)
     for kind, doc, number, subtotal, taxable, tax in rows:
         items.append(
             {
@@ -103,6 +119,7 @@ def sales_tax_report(
                 "taxable": float(taxable),
                 "tax_rate": float(doc.tax_rate or 0) if taxable else None,
                 "tax_amount": float(tax),
+                "exempt_reason": exempt.add(doc, subtotal - taxable),
             }
         )
 
@@ -122,11 +139,227 @@ def sales_tax_report(
         "tax_on_sales": float(tax_on_sales),
         "tax_credited": float(tax_credited),
         "total_tax": float(total_tax),
+        "exempt_sales": exempt.rows(),
         "ledger": _sales_tax_ledger(db, start_date, end_date, total_tax),
+        "use_tax": _use_tax_section(db, start_date, end_date),
+        "basis": "accrual",
+        "basis_note": None,
     }
 
 
-def _sales_tax_ledger(db: Session, start_date, end_date, total_tax: Decimal):
+def _sales_tax_cash(db: Session, start_date, end_date):
+    """The report on the cash basis (#483): the tax collected on money
+    received in the dates, each payment's allocation to an invoice taking
+    that invoice's sales, taxable amount and tax by the running-total rule
+    its own 2200 cash lines were written by (#804): the rounded share of
+    all that has been settled less what the earlier settlements took, so a
+    fully paid invoice reads its whole tax, as 2200 does. Credit
+    memos are accrual documents and never counted: no cash came for them.
+    An early-payment discount is the exception (#664): it settles its share
+    as a payment does, and its cash lines take that share of the tax."""
+    from sqlalchemy.orm import joinedload, selectinload
+
+    from app.models.payments import Payment, PaymentAllocation
+    from app.services.currency import to_home
+
+    payments = (
+        db.query(Payment)
+        .options(
+            selectinload(Payment.allocations)
+            .joinedload(PaymentAllocation.invoice)
+            .options(joinedload(Invoice.customer), selectinload(Invoice.lines))
+        )
+        .filter(Payment.date >= start_date, Payment.date <= end_date)
+        .filter(Payment.is_voided.isnot(True))
+        .all()
+    )
+    # An early-payment discount settles its share of an invoice with no
+    # cash, and the cash basis recognizes it as it does a payment (#664),
+    # so the discount takes its share of the sales and the tax here too.
+    from app.models.credit_memos import CreditMemo, CreditMemoStatus
+
+    discounts = (
+        db.query(CreditMemo)
+        .options(
+            joinedload(CreditMemo.original_invoice).options(
+                joinedload(Invoice.customer), selectinload(Invoice.lines)
+            )
+        )
+        .filter(CreditMemo.discount_payment_id.isnot(None))
+        .filter(CreditMemo.status != CreditMemoStatus.VOID)
+        .filter(CreditMemo.date >= start_date, CreditMemo.date <= end_date)
+        .all()
+    )
+    settled = [
+        (pay, alloc.invoice, alloc.amount)
+        for pay in payments
+        for alloc in pay.allocations
+    ] + [(cm, cm.original_invoice, cm.total) for cm in discounts]
+    in_dates = {(type(pay).__name__, pay.id) for pay, _inv, _amount in settled}
+    invoices = {
+        inv.id: inv
+        for _pay, inv, _amount in settled
+        if inv is not None and inv.status != InvoiceStatus.VOID
+    }
+    settlements = _settlements_of(db, list(invoices))
+    rows = []
+    for inv in invoices.values():
+        fx = Decimal(str(inv.exchange_rate or 1))
+        # The base the payment's own cash lines were prorated on: the
+        # invoice's amount due when it was issued, net of the retainage
+        # it holds back and with any it releases (a pay application's,
+        # #555). Dividing by the invoice total read less tax than 2200's
+        # cash lines took on a retainage invoice (2.30.0 gate NEW-184).
+        due = to_home(
+            Decimal(str(inv.total or 0))
+            - Decimal(str(inv.retainage_held or 0))
+            + Decimal(str(inv.retainage_released or 0)),
+            fx,
+        )
+        if due == 0:
+            continue
+        tax_full = to_home(inv.tax_amount or 0, fx)
+        taxable_full = (
+            to_home(taxable_subtotal(inv.lines), fx) if tax_full > 0 else _q(0)
+        )
+        subtotal_full = to_home(inv.subtotal or 0, fx)
+        # Each settlement takes the rounded running total less what the
+        # ones before it took (#804), as its cash lines do, so a fully
+        # settled invoice reads its whole tax here and on 2200. The ones
+        # before the dates count toward the running total, unlisted.
+        prior = Decimal("0")
+        for pay, applied in settlements[inv.id]:
+            applied = to_home(applied, fx)
+            if applied == 0:
+                continue
+            if (type(pay).__name__, pay.id) in in_dates:
+                rows.append(
+                    (
+                        pay,
+                        inv,
+                        cash_basis.running_share(subtotal_full, prior, applied, due),
+                        cash_basis.running_share(taxable_full, prior, applied, due),
+                        cash_basis.running_share(tax_full, prior, applied, due),
+                    )
+                )
+            prior += applied
+    rows.sort(key=lambda r: (r[0].date, r[0].id, str(r[1].invoice_number)))
+
+    exempt = _ExemptSales(db)
+    items = [
+        {
+            "type": "invoice",
+            "date": pay.date.isoformat(),
+            "number": inv.invoice_number,
+            "invoice_number": inv.invoice_number,
+            "memo_number": None,
+            "customer_name": inv.customer.name if inv.customer else "",
+            "subtotal": float(subtotal),
+            "taxable": float(taxable),
+            "tax_rate": float(inv.tax_rate or 0) if taxable else None,
+            "tax_amount": float(tax),
+            "exempt_reason": exempt.add(inv, subtotal - taxable),
+        }
+        for pay, inv, subtotal, taxable, tax in rows
+    ]
+    total_sales = sum((r[2] for r in rows), Decimal(0))
+    total_taxable = sum((r[3] for r in rows), Decimal(0))
+    total_tax = sum((r[4] for r in rows), Decimal(0))
+    return {
+        "start_date": start_date.isoformat(),
+        "end_date": end_date.isoformat(),
+        "items": items,
+        "total_sales": float(total_sales),
+        "total_taxable": float(total_taxable),
+        "total_non_taxable": float(total_sales - total_taxable),
+        "tax_on_sales": float(total_tax),
+        "tax_credited": 0.0,
+        "total_tax": float(total_tax),
+        "exempt_sales": exempt.rows(),
+        "ledger": _sales_tax_ledger(db, start_date, end_date, total_tax, "cash"),
+        "use_tax": _use_tax_section(db, start_date, end_date, "cash"),
+        "basis": "cash",
+        "basis_note": cash_basis.receivable_note(db, end_date, "cash"),
+    }
+
+
+class _ExemptSales:
+    """The report's Exempt sales section (#864): each sale's untaxed amount
+    (its sales less its taxable amount, so the section adds up to the
+    Non-taxable sales line) under the reason it is untaxed: the kind on the
+    document's own copy of its job's certificate when the sale is exempt as
+    a whole, no certificate on file when it has no copy, or lines left
+    untaxed one by one on a taxed sale (services/tax_exemption.exempt_reason).
+    The copy is the document's, so an edit of the job never moves a sale
+    already made to another reason."""
+
+    def __init__(self, db: Session):
+        self.db = db
+        self.amounts: dict[str, Decimal] = {}
+
+    def add(self, doc, untaxed) -> Optional[str]:
+        from app.services.tax_exemption import exempt_reason
+
+        untaxed = _q(untaxed)
+        if untaxed == 0:
+            return None
+        reason = exempt_reason(doc)
+        self.amounts[reason] = self.amounts.get(reason, Decimal(0)) + untaxed
+        return reason
+
+    def rows(self) -> list[dict]:
+        from app.services.tax_exemption import EXEMPT_REASON_LABELS, EXEMPT_REASONS
+
+        return [
+            {
+                "reason": reason,
+                "label": EXEMPT_REASON_LABELS[reason],
+                "amount": float(self.amounts[reason]),
+            }
+            for reason in EXEMPT_REASONS
+            if self.amounts.get(reason, Decimal(0)) != 0
+        ]
+
+
+def _settlements_of(db: Session, invoice_ids) -> dict:
+    """{invoice id: [(payment or discount credit memo, amount)]}: what
+    settles part of each invoice and stands, in the order it was entered
+    (date, then entry), which is the order its cash lines are settled in
+    (#804)."""
+    from app.models.credit_memos import CreditMemo, CreditMemoStatus
+    from app.models.payments import Payment, PaymentAllocation
+
+    out: dict = {i: [] for i in invoice_ids}
+    if not out:
+        return out
+    for alloc, pay in (
+        db.query(PaymentAllocation, Payment)
+        .join(Payment, Payment.id == PaymentAllocation.payment_id)
+        .filter(
+            PaymentAllocation.invoice_id.in_(out),
+            Payment.is_voided.isnot(True),
+        )
+        .order_by(PaymentAllocation.id)
+    ):
+        out[alloc.invoice_id].append((pay, Decimal(str(alloc.amount or 0))))
+    for cm in (
+        db.query(CreditMemo)
+        .filter(
+            CreditMemo.original_invoice_id.in_(out),
+            CreditMemo.discount_payment_id.isnot(None),
+            CreditMemo.status != CreditMemoStatus.VOID,
+        )
+        .order_by(CreditMemo.id)
+    ):
+        out[cm.original_invoice_id].append((cm, Decimal(str(cm.total or 0))))
+    for settlements in out.values():
+        settlements.sort(key=lambda s: (s[0].date, s[0].transaction_id or 0))
+    return out
+
+
+def _sales_tax_ledger(
+    db: Session, start_date, end_date, total_tax: Decimal, basis: str = "accrual"
+):
     """What Sales Tax Payable (2200) says for the same period: the tax posted
     to it (sales and credit memos, and anything else that touched it), the
     payments made, the balance owed at the end date, and how far the posted
@@ -150,6 +383,7 @@ def _sales_tax_ledger(db: Session, start_date, end_date, total_tax: Decimal):
             )
             .join(Transaction, TransactionLine.transaction_id == Transaction.id)
             .filter(TransactionLine.account_id == tax_id, *conds)
+            .execution_options(**cash_basis.reading(basis))
             .one()
         )
         return _q(Decimal(str(cr)) - Decimal(str(dr)))
@@ -173,6 +407,370 @@ def _sales_tax_ledger(db: Session, start_date, end_date, total_tax: Decimal):
         "purchase_tax": float(-owed(*in_period, purchase)),
         "purchase_tax_to_date": float(-owed(Transaction.date <= end_date, purchase)),
     }
+
+
+# The entries that accrue use tax on 2220 Use Tax Payable: the bills that
+# post it, their voids and edits, and (on the cash basis) the bill payments
+# that recognize it. Any other debit to 2220 is the tax paid to the agency.
+_USE_TAX_ACCRUING = (
+    "bill",
+    "bill_void",
+    "bill_edit",
+    "bill_payment",
+    "bill_payment_void",
+)
+
+
+def _use_tax_section(db: Session, start_date, end_date, basis: str = "accrual"):
+    """The Use tax section (construction): the use tax material bills accrued
+    on 2220 Use Tax Payable in the dates, line by line, what was paid, and
+    the balance owed at the end date. None for a company that is not
+    construction and whose 2220 never moved (a report read creates nothing)."""
+    from sqlalchemy import and_, or_
+
+    from app.models.bills import Bill
+    from app.models.jobs import Job
+    from app.models.transactions import Transaction, TransactionLine
+    from app.services.purchase_posting import use_tax_rate
+    from app.services.terminology import terms_from_db
+
+    account = db.query(Account).filter(Account.name == "Use Tax Payable").first()
+    construction = terms_from_db(db).is_construction
+    if account is None:
+        return None if not construction else _empty_use_tax(db, use_tax_rate)
+
+    def lines(*conds):
+        return (
+            db.query(TransactionLine, Transaction)
+            .join(Transaction, TransactionLine.transaction_id == Transaction.id)
+            .filter(TransactionLine.account_id == account.id, *conds)
+            .execution_options(**cash_basis.reading(basis))
+        )
+
+    accruing = Transaction.source_type.in_(_USE_TAX_ACCRUING)
+    paying = or_(Transaction.source_type.is_(None), ~accruing)
+    in_period = and_(Transaction.date >= start_date, Transaction.date <= end_date)
+
+    def net(query) -> Decimal:
+        return _q(
+            sum(
+                (
+                    Decimal(str(tl.credit or 0)) - Decimal(str(tl.debit or 0))
+                    for tl, _t in query
+                ),
+                Decimal("0"),
+            )
+        )
+
+    if not construction and not lines().first():
+        return None
+    items = []
+    for tl, txn in lines(in_period, accruing).order_by(
+        Transaction.date, TransactionLine.id
+    ):
+        # a bill's own entries carry its id; a payment's carry the payment's
+        on_bill = txn.source_type in ("bill", "bill_void", "bill_edit")
+        bill = db.get(Bill, txn.source_id) if on_bill and txn.source_id else None
+        job = db.get(Job, tl.job_id) if tl.job_id else None
+        items.append(
+            {
+                "date": txn.date.isoformat(),
+                "type": txn.source_type,
+                "bill_id": bill.id if bill else None,
+                "bill_number": bill.bill_number if bill else None,
+                "vendor_name": bill.vendor.name if bill and bill.vendor else "",
+                "job_name": job.name if job else "",
+                "description": re.sub(r" \([\d.]+%\)$", "", tl.description or ""),
+                "rate": _booked_use_tax_rate(tl.description),
+                "amount": float(
+                    _q(Decimal(str(tl.credit or 0)) - Decimal(str(tl.debit or 0)))
+                ),
+            }
+        )
+    return {
+        "account_id": account.id,
+        "account_number": account.account_number,
+        "account_name": account.name,
+        "rate": float(use_tax_rate(db)),
+        "items": items,
+        "accrued": float(net(lines(in_period, accruing))),
+        "paid": float(-net(lines(in_period, paying))),
+        "balance": float(net(lines(Transaction.date <= end_date))),
+    }
+
+
+def _booked_use_tax_rate(memo: Optional[str]):
+    """The rate (a fraction) an accrual was booked at, read from the "(6.5%)"
+    its memo ends with; None for an entry that does not carry one."""
+    match = re.search(r"\(([\d.]+)%\)$", memo or "")
+    if match is None:
+        return None
+    return float(Decimal(match.group(1)) / Decimal("100"))
+
+
+def _empty_use_tax(db: Session, use_tax_rate):
+    """A construction company whose 2220 does not exist yet: nothing accrued."""
+    return {
+        "account_id": None,
+        "account_number": None,
+        "account_name": "Use Tax Payable",
+        "rate": float(use_tax_rate(db)),
+        "items": [],
+        "accrued": 0.0,
+        "paid": 0.0,
+        "balance": 0.0,
+    }
+
+
+# ── Sales Tax: Print, Save PDF and Save CSV (#806) ───────────────────────
+
+
+def _sales_tax_period(data: dict) -> str:
+    period = f"{data['start_date']} — {data['end_date']}"
+    if data.get("basis") == "cash":
+        period += " (cash basis)"
+    return period
+
+
+def _sales_tax_sections(data: dict, t) -> list[dict]:
+    """The Sales Tax report on the report PDF theme: the screen's rows (an
+    invoice or credit memo each, a credit memo's figures negative), its
+    totals and the check against Sales Tax Payable; then the Use tax
+    section when the screen shows one."""
+    from app.routes.reports.financial import _money
+    from app.services.pdf_service import _format_tax_percent
+
+    rows = []
+    for i in data["items"]:
+        number = i["number"] or ""
+        if i["type"] == "credit_memo":
+            number = f"{number} (credit memo)"
+        rows.append(
+            {
+                "cells": [
+                    i["date"],
+                    number,
+                    i["customer_name"],
+                    _money(i["subtotal"]),
+                    _money(i["taxable"]),
+                    (
+                        ""
+                        if i["tax_rate"] is None
+                        else f"{_format_tax_percent(i['tax_rate'])}%"
+                    ),
+                    _money(i["tax_amount"]),
+                ]
+            }
+        )
+    rows.append(
+        {
+            "cells": [
+                "Total",
+                "",
+                "",
+                _money(data["total_sales"]),
+                _money(data["total_taxable"]),
+                "",
+                _money(data["total_tax"]),
+            ],
+            "style": "grand-total",
+        }
+    )
+    blank = ["", "", "", "", "", ""]
+    rows.append(
+        {
+            "cells": [
+                "Non-taxable sales",
+                "",
+                "",
+                _money(data["total_non_taxable"]),
+                "",
+                "",
+                "",
+            ]
+        }
+    )
+    rows.append({"cells": ["Tax on sales", *blank[:5], _money(data["tax_on_sales"])]})
+    rows.append(
+        {
+            "cells": [
+                "Less tax on credit memos",
+                *blank[:5],
+                _money(data["tax_credited"]),
+            ]
+        }
+    )
+    rows.append(
+        {
+            "cells": ["Tax collected", *blank[:5], _money(data["total_tax"])],
+            "style": "subtotal",
+        }
+    )
+    ledger = data.get("ledger")
+    exempt_rows = [
+        {"cells": [e["label"], _money(e["amount"])]}
+        for e in data.get("exempt_sales") or []
+    ]
+    notes = [data.get("basis_note")] if data.get("basis_note") else []
+    if ledger:
+        name = " ".join(
+            p for p in (ledger["account_number"], ledger["account_name"]) if p
+        )
+        rows.append(
+            {"cells": [f"{name}: tax posted", *blank[:5], _money(ledger["tax_posted"])]}
+        )
+        rows.append(
+            {
+                "cells": [
+                    "Difference from this report",
+                    *blank[:5],
+                    _money(ledger["difference"]),
+                ]
+            }
+        )
+        rows.append(
+            {"cells": ["Paid this period", *blank[:5], _money(ledger["payments"])]}
+        )
+        rows.append(
+            {
+                "cells": [
+                    f"Owed at {data['end_date']}",
+                    *blank[:5],
+                    _money(ledger["balance"]),
+                ],
+                "style": "subtotal",
+            }
+        )
+        if abs(Decimal(str(ledger["difference"]))) >= Decimal("0.005"):
+            notes.append(
+                f"{name} differs from this report by {_money(ledger['difference'])}. "
+                "Something other than a sale or credit memo posted to the account "
+                "in these dates (tax on a bill, a journal entry, a void of an "
+                "earlier sale)."
+            )
+    sections = [
+        {
+            "title": "Sales Tax Report",
+            "period": _sales_tax_period(data),
+            "columns": [
+                "Date",
+                f"{t('Invoice')} / Credit Memo",
+                t("Customer"),
+                "Sales",
+                "Taxable",
+                "Rate",
+                "Tax",
+            ],
+            "text_columns": 3,
+            "rows": rows,
+            "note": " ".join(notes) or None,
+        }
+    ]
+    if exempt_rows:
+        # by reason, as the state returns ask for them (#864)
+        exempt_rows.append(
+            {
+                "cells": ["Total exempt sales", _money(data["total_non_taxable"])],
+                "style": "grand-total",
+            }
+        )
+        sections.append(
+            {
+                "title": "Exempt Sales",
+                "period": _sales_tax_period(data),
+                "columns": ["Reason", "Sales"],
+                "text_columns": 1,
+                "rows": exempt_rows,
+            }
+        )
+    use = data.get("use_tax")
+    if use:
+        use_rows = [
+            {
+                "cells": [
+                    i["date"],
+                    (i["bill_number"] or "")
+                    + (" (void)" if i["type"] == "bill_void" else ""),
+                    i["vendor_name"],
+                    i["job_name"],
+                    i["description"],
+                    "" if i["rate"] is None else f"{_format_tax_percent(i['rate'])}%",
+                    _money(i["amount"]),
+                ]
+            }
+            for i in use["items"]
+        ]
+        use_rows.append({"cells": ["Accrued", *blank[:5], _money(use["accrued"])]})
+        use_rows.append({"cells": ["Paid", *blank[:5], _money(use["paid"])]})
+        use_rows.append(
+            {
+                "cells": [
+                    f"Owed at {data['end_date']}",
+                    *blank[:5],
+                    _money(use["balance"]),
+                ],
+                "style": "grand-total",
+            }
+        )
+        sections.append(
+            {
+                "title": "Use Tax",
+                "period": _sales_tax_period(data),
+                "columns": [
+                    "Date",
+                    "Bill",
+                    "Vendor",
+                    t("Job"),
+                    "Line",
+                    "Rate",
+                    "Use tax",
+                ],
+                "text_columns": 5,
+                "rows": use_rows,
+            }
+        )
+    return sections
+
+
+@router.get("/sales-tax/pdf")
+def sales_tax_pdf(
+    start_date: date = Query(default=None),
+    end_date: date = Query(default=None),
+    basis: str = _BASIS_QUERY,
+    db: Session = Depends(get_db),
+):
+    """The Sales Tax report as a PDF (#806): the period, the basis, the
+    screen's rows and totals, and the check against Sales Tax Payable."""
+    from app.routes.reports.financial import _pdf_response
+    from app.services.terminology import terms_from_db
+
+    data = sales_tax_report(start_date, end_date, basis, db)
+    return _pdf_response(
+        _sales_tax_sections(data, terms_from_db(db)),
+        db,
+        f"sales-tax_{data['start_date']}_{data['end_date']}.pdf",
+    )
+
+
+@router.get("/sales-tax/csv")
+def sales_tax_csv_route(
+    request: Request,
+    start_date: date = Query(default=None),
+    end_date: date = Query(default=None),
+    basis: str = _BASIS_QUERY,
+    db: Session = Depends(get_db),
+):
+    """The Sales Tax report as a spreadsheet (#806): one row per invoice or
+    credit memo, then the totals and the check against Sales Tax Payable."""
+    from app.routes.reports.financial import _company_name, _csv_download
+    from app.services.ledger_exports import sales_tax_csv
+
+    data = sales_tax_report(start_date, end_date, basis, db)
+    return _csv_download(
+        sales_tax_csv(data, _company_name(db)),
+        f"sales-tax_{data['start_date']}_{data['end_date']}.csv",
+        request,
+    )
 
 
 @router.post("/sales-tax/pay")
@@ -248,14 +846,12 @@ def ap_aging_report(db: Session, as_of_date: date) -> dict:
     assistant read these too, so no two views of payables disagree (found
     integrating the 2.17.3 exploratory fixes: the A/R side had been made to
     tie; this side still summed raw document-currency balances)."""
-    from app.models.bills import (
-        Bill,
-        BillPayment,
-        BillPaymentAllocation,
-        BillStatus,
-    )
-    from app.models.vendor_credits import VendorCredit, VendorCreditStatus
     from app.services.contact_balances import home_amount
+    from app.services.open_balances import (
+        open_bills_as_of,
+        unapplied_bill_payments_as_of,
+        unapplied_vendor_credits_as_of,
+    )
 
     vendor_names = {v.id: v.name for v in db.query(Vendor.id, Vendor.name).all()}
     aging: dict = {}
@@ -274,24 +870,19 @@ def ap_aging_report(db: Session, as_of_date: date) -> dict:
             }
         return aging[vid]
 
-    # Today's open bills dated on or before the report's date, aged against
-    # it, as the A/R side does (#285: a bill dated after the date was in
-    # the report). A bill paid since the date is not rebuilt as owed on it:
-    # this is the current ledger aged, not a reconstruction.
-    bills = (
-        db.query(Bill)
-        .filter(Bill.status.in_([BillStatus.UNPAID, BillStatus.PARTIAL]))
-        .filter(Bill.balance_due > 0)
-        .filter(Bill.date <= as_of_date)
-        .all()
-    )
-    for bill in bills:
+    # What was open on the date, not what is open today: a bill paid since
+    # still counts, so the total is account 2000 on that date, as the A/R
+    # side does. Only bills dated on or before it (#285).
+    bills = open_bills_as_of(db, as_of_date)
+    for bill, open_amount in bills:
         r = row(bill.vendor_id)
         # A bill with no due date (bills made from a PO before 2.18
         # never got one) ages from its date and terms, not as current.
-        due = bill.due_date or _due_date_from_terms(bill.date, bill.terms)
+        # by the bill's own rule (#664): its term if it was saved under one,
+        # else the old reading of its text, never a term added since
+        due = bill.due_date or document_due_date(db, bill)
         days = (as_of_date - due).days
-        bal = home_amount(bill.balance_due, bill.exchange_rate)
+        bal = home_amount(open_amount, bill.exchange_rate)
         if days <= 0:
             r["current"] += bal
         elif days <= 30:
@@ -312,32 +903,26 @@ def ap_aging_report(db: Session, as_of_date: date) -> dict:
         r["current"] -= amount
         r["total"] -= amount
 
-    for vc in (
-        db.query(VendorCredit)
-        .filter(VendorCredit.status != VendorCreditStatus.VOID)
-        .filter(VendorCredit.date <= as_of_date)
-        .filter(VendorCredit.balance_remaining > 0)
-        .all()
-    ):
-        credit(vc.vendor_id, Decimal(str(vc.balance_remaining)))
+    for vc, left in unapplied_vendor_credits_as_of(db, as_of_date):
+        credit(vc.vendor_id, _q(left))
 
-    applied = dict(
-        db.query(
-            BillPaymentAllocation.bill_payment_id,
-            sqlfunc.coalesce(sqlfunc.sum(BillPaymentAllocation.amount), 0),
-        )
-        .group_by(BillPaymentAllocation.bill_payment_id)
-        .all()
-    )
-    for bp in (
-        db.query(BillPayment)
-        .filter(BillPayment.date <= as_of_date)
-        .filter(BillPayment.is_voided.isnot(True))
-        .all()
-    ):
-        left = _q(Decimal(str(bp.amount or 0)) - Decimal(str(applied.get(bp.id, 0))))
-        if left > 0:
-            credit(bp.vendor_id, home_amount(left, bp.exchange_rate))
+    for bp, left in unapplied_bill_payments_as_of(db, as_of_date):
+        credit(bp.vendor_id, home_amount(left, bp.exchange_rate))
+
+    # A journal entry on A/P that names the vendor (#897): QuickBooks keeps it
+    # as the vendor's payable and an import carries it. The vendor's entries
+    # that lower what is owed pay its oldest raising ones first (#917), so
+    # what is still owed ages from the entry it is owed on, and only a
+    # payment with nothing left to pay is a credit, as a vendor credit is.
+    from app.services.control_journal_lines import aging_bucket, applied, payable_lines
+
+    for vid, aged in applied(payable_lines(db, as_of_date, named_only=True)).items():
+        for on, left in aged.open_items:
+            r = row(vid)
+            r[aging_bucket(as_of_date, on)] += left
+            r["total"] += left
+        if aged.credit:
+            credit(vid, aged.credit)
 
     _COLS = ("current", "over_30", "over_60", "over_90", "total", "unapplied_credits")
     items = sorted(aging.values(), key=lambda i: (i["vendor_name"] or "").lower())
@@ -350,15 +935,54 @@ def ap_aging_report(db: Session, as_of_date: date) -> dict:
     return {"as_of_date": as_of_date.isoformat(), "items": items, "totals": totals}
 
 
-@router.get("/ap-aging")
+@router.get("/ap-aging", dependencies=[Depends(refuse_unknown_filters)])
 def ap_aging(as_of_date: date = Query(default=None), db: Session = Depends(get_db)):
     """AP Aging report — mirrors AR aging but for bills."""
     return ap_aging_report(db, as_of_date or date.today())
 
 
+@router.get("/ap-aging/csv", dependencies=[Depends(refuse_unknown_filters)])
+def ap_aging_csv_route(
+    request: Request,
+    as_of_date: date = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """The A/P Aging as a spreadsheet (#393): the file the Accountant's
+    Package carries, on its own. Always the whole company, as the screen
+    is (opened from a vendor's page it only highlights their row)."""
+    from app.routes.csv import _csv_response
+    from app.routes.reports.financial import _company_name
+    from app.services.ledger_exports import aging_csv
+
+    data = ap_aging_report(db, as_of_date or date.today())
+    name = f"ap-aging_{data['as_of_date']}"
+    return _csv_response(
+        aging_csv(data, _company_name(db), "ap"), f"{name}.csv", request
+    )
+
+
+@router.get("/ap-aging/pdf", dependencies=[Depends(refuse_unknown_filters)])
+def ap_aging_pdf(as_of_date: date = Query(default=None), db: Session = Depends(get_db)):
+    """The A/P Aging in the report PDF theme (#808): the as-of date, the
+    buckets, a row per vendor and the totals, as the screen shows them.
+    Always the whole company, as the screen and Save CSV are."""
+    from app.routes.reports.financial import _pdf_response
+    from app.services.ledger_exports import aging_section
+    from app.services.terminology import terms_from_db
+
+    data = ap_aging_report(db, as_of_date or date.today())
+    return _pdf_response(
+        [aging_section(data, "ap", terms_from_db(db))],
+        db,
+        f"ap-aging_{data['as_of_date']}.pdf",
+    )
+
+
 @router.get("/1099-summary")
 def report_1099_summary(
-    year: int = Query(default=None),
+    year: int = Query(
+        default=None, ge=2000, le=2100, description="A tax year, 2000 to 2100"
+    ),
     db: Session = Depends(get_db),
 ):
     """1099 Summary: total payments to 1099 vendors for a year."""
@@ -367,7 +991,7 @@ def report_1099_summary(
 
     from app.models.bills import BillPayment, BillPaymentAllocation
 
-    from app.services.form_1099 import is_1099_vendor
+    from app.services.form_1099 import is_1099_vendor, register_payment_totals
 
     # The same rule as the 1099-NEC / 1096, so a vendor on this summary is
     # on those forms too (NEC type).
@@ -393,7 +1017,14 @@ def report_1099_summary(
         .group_by(BillPayment.vendor_id)
         .all()
     )
+    # plus the register entries that name the vendor (#590): the same source
+    # the 1099-NEC adds beside bill payments
+    for vid, paid in register_payment_totals(db, year).items():
+        totals_by_vendor[vid] = Decimal(str(totals_by_vendor.get(vid, 0))) + paid
 
+    from app.services.form_1099 import nec_threshold
+
+    threshold = nec_threshold(year)  # $600 through 2025, $2,000 from 2026
     items = []
     total = Decimal(0)
     above_threshold = 0
@@ -402,7 +1033,7 @@ def report_1099_summary(
     for vendor in vendors_1099:
         vendor_total = Decimal(str(totals_by_vendor.get(vendor.id, 0) or 0))
         total += vendor_total
-        flagged = vendor_total >= 600
+        flagged = vendor_total >= threshold
         if flagged:
             above_threshold += 1
             if not vendor.w9_on_file:
@@ -428,5 +1059,5 @@ def report_1099_summary(
         "total": float(total),
         "vendors_above_threshold": above_threshold,
         "vendors_missing_w9": missing_w9,
-        "threshold": 600.0,
+        "threshold": float(threshold),
     }

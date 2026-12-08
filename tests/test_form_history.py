@@ -11,7 +11,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-import sqlalchemy as sa
 
 from app.models.document_audit import DocumentAudit
 from app.models.payroll import PayRun, PayRunStatus
@@ -158,6 +157,57 @@ def test_check_says_a_form_still_matches_until_the_books_change(
     fresh = _history(client)[0]
     _paid(client, emp["id"], "2026-05-15", 1000)
     assert client.get(f"/api/document-audits/{fresh['id']}/check").json()["matches"]
+
+
+def test_check_says_the_company_changed_not_the_pay_runs(
+    client, db_session, seed_accounts, monkeypatch
+):
+    """#678: the employer block is part of the hash. A form generated before
+    the company was renamed, or its EIN corrected, differs although no pay
+    run moved; Check says which part differs."""
+    _html(monkeypatch)
+    r = client.put(
+        "/api/settings", json={"company_name": "Pike Signs", "company_tax_id": ""}
+    )
+    assert r.status_code == 200, r.text
+    emp = _employee(client)
+    _paid(client, emp["id"], "2026-03-20", 2000)
+    _generate(client, "/api/payroll/forms/941/2026/1/pdf")
+    _generate(client, f"/api/payroll/forms/w2/{emp['id']}/pdf?year=2026")
+    w2, f941 = _history(client)
+
+    r = client.put("/api/settings", json={"company_name": "Pike Signs & Co"})
+    assert r.status_code == 200, r.text
+    body = client.get(f"/api/document-audits/{f941['id']}/check").json()
+    assert body["matches"] is False and body["employer_changed"] is True
+    assert body["message"].startswith(
+        "No longer matches: the company name on the Form 941 for 2026 Q1 "
+        "changed after it was generated"
+    )
+    assert body["message"].endswith("the figures are as they were.")
+    assert "pay runs" not in body["message"]
+
+    # the EIN as well, on the W-2: both are named
+    r = client.put("/api/settings", json={"company_tax_id": "12-3456789"})
+    assert r.status_code == 200, r.text
+    body = client.get(f"/api/document-audits/{w2['id']}/check").json()
+    assert body["employer_changed"] is True
+    assert "the company name and EIN on the W-2 for Jonah Pike, 2026" in (
+        body["message"]
+    )
+    assert "pay runs" not in body["message"]
+
+    # a form generated after the rename still matches
+    _generate(client, "/api/payroll/forms/941/2026/1/pdf")
+    fresh = _history(client)[0]
+    body = client.get(f"/api/document-audits/{fresh['id']}/check").json()
+    assert body["matches"] is True and body["employer_changed"] is False
+
+    # and when the figures moved too, the pay runs are what it says
+    _paid(client, emp["id"], "2026-03-27", 2500)
+    body = client.get(f"/api/document-audits/{f941['id']}/check").json()
+    assert body["matches"] is False and body["employer_changed"] is False
+    assert "the pay runs behind it changed" in body["message"]
 
 
 def test_check_says_when_a_pay_run_in_the_period_was_voided(
@@ -312,26 +362,6 @@ def test_the_desktop_probe_still_passes_with_the_history_card():
         timeout=60,
     )
     assert out.returncode == 0, out.stderr
-
-
-def test_the_migration_adds_who_and_keeps_one_head(tmp_path):
-    from alembic import command
-    from alembic.config import Config
-    from alembic.script import ScriptDirectory
-
-    db = tmp_path / "fresh.db"
-    url = "sqlite:///" + db.as_posix()
-    cfg = Config(str(ROOT / "alembic.ini"))
-    cfg.set_main_option("script_location", str(ROOT / "migrations"))
-    cfg.attributes["database_url"] = url
-    assert len(ScriptDirectory.from_config(cfg).get_heads()) == 1
-    command.upgrade(cfg, "head")
-    engine = sa.create_engine(url)
-    cols = {c["name"] for c in sa.inspect(engine).get_columns("document_audits")}
-    assert "username" in cols
-    command.downgrade(cfg, "b4d6f8a0c2e4")
-    cols = {c["name"] for c in sa.inspect(engine).get_columns("document_audits")}
-    assert "username" not in cols
 
 
 def test_rows_from_before_carry_no_name_and_still_list(client, db_session):

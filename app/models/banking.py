@@ -78,9 +78,23 @@ class BankTransaction(Base):
     # OFX/QFX import fields (Feature 18)
     import_id = Column(String(100), nullable=True)  # OFX FITID for dedup
     import_source = Column(String(50), nullable=True)  # e.g. "ofx", "qfx"
-    # "unmatched" | "auto" | "manual" | "added" | "excluded"
-    # (auto/manual = linked to an existing posting; added = posted from here)
+    # "unmatched" | "auto" | "manual" | "added" | "excluded" | "in_books"
+    # (auto/manual = linked to an existing posting; added = posted from here;
+    # in_books = excluded by an import as already in the books, W-116)
     match_status = Column(String(20), nullable=True)
+    # What the To review row picked besides the category (#904), kept on
+    # the line as it is picked so a redraw or a reload keeps it: the
+    # entry's class and job, and the vendor or customer it names, or a name
+    # typed that is no vendor's. Used when the line is added, then cleared.
+    # Plain ids, no foreign keys: a pick never stops a record's delete, and
+    # one whose record is gone is ignored.
+    pick_class_id = Column(Integer, nullable=True)
+    pick_job_id = Column(Integer, nullable=True)
+    pick_vendor_id = Column(Integer, nullable=True)
+    pick_customer_id = Column(Integer, nullable=True)
+    pick_payee = Column(String(200), nullable=True)
+    # the memo typed on the row (#1049), posted as the entry's memo
+    pick_memo = Column(String(500), nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
@@ -101,6 +115,12 @@ class Reconciliation(Base):
     account_id = Column(Integer, ForeignKey("accounts.id"), nullable=True)
     bank_account_id = Column(Integer, ForeignKey("bank_accounts.id"), nullable=True)
     statement_date = Column(Date, nullable=False)
+    # The latest statement date this session has ever had (its high-water
+    # mark). Moving the date earlier leaves lines that were in reach before
+    # ticked but off the session; this remembers the old window so we can
+    # count only those lines, not every cleared line after the date (#400
+    # review). Set to statement_date at start; only ever raised.
+    max_statement_date = Column(Date, nullable=True)
     statement_balance = Column(Numeric(15, 2), nullable=False)
     # The prior completed statement's balance; cleared_total is stamped on
     # completion so the history reads without recomputing.
@@ -115,3 +135,8 @@ class Reconciliation(Base):
 
     bank_account = relationship("BankAccount")
     account = relationship("Account", foreign_keys=[account_id])
+
+    @property
+    def account_name(self):
+        """The ledger account's name, for a list across accounts (#395)."""
+        return self.account.name if self.account else None

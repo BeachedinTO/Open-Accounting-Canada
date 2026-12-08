@@ -8,18 +8,34 @@
 # total or balance due, sales receipts, credit memos and estimates by
 # total, payments by amount. Searching 612.30 found nothing (2.17.3
 # exploratory test, W-L8).
+#
+# Transactions (#695): QuickBooks Desktop's Find reaches every posting by
+# its memo, reference number or amount. A check by its number, a journal
+# entry or register entry by its memo, an expense by its reference, a bill
+# payment by its check number are found here, each opening its document as
+# the report drill-downs do (a bank entry, its register).
+#
+# Names (#1276): a vendor's or customer's name (or company), inactive ones
+# included, also finds their documents and postings: a vendor's bills,
+# checks, bill payments and register entries, a customer's invoices, sales
+# receipts, estimates, credit memos, payments, and any deposit or register
+# entry with a line naming the customer. In every
+# section the direct matches (number, reference, memo, amount) come first,
+# newest first, and the name matches after them, so a name that holds the
+# text typed ("84 Lumber" for 84, "Co" in every "Co.") never pushes a
+# document matched by its own number or amount out of the section.
 # ============================================================================
 
 import re
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import false
+from sqlalchemy import case, false, func, select
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.models.accounts import Account
-from app.models.bills import Bill, BillStatus
+from app.models.bills import Bill, BillPayment, BillStatus
 from app.models.classes import TxnClass
 from app.models.contacts import Customer, Vendor
 from app.models.credit_memos import CreditMemo
@@ -27,6 +43,13 @@ from app.models.items import Item
 from app.models.invoices import Invoice, InvoiceStatus
 from app.models.estimates import Estimate
 from app.models.payments import Payment
+from app.models.transactions import Transaction, TransactionLine
+from app.services.bank_register import (
+    payees_for,
+    references_for,
+    source_link,
+    voided_transaction_ids,
+)
 
 router = APIRouter(prefix="/api/search", tags=["search"])
 
@@ -55,11 +78,35 @@ def _is_amount(column, amount):
     return column.between(amount - _HALF_CENT, amount + _HALF_CENT)
 
 
+def _direct_first(direct):
+    """Order key: a row matched by its own number, reference, memo or amount
+    (0) before one found only by its vendor's or customer's name (1)."""
+    return case((direct, 0), else_=1)
+
+
+def _named_vendors(pattern):
+    """The vendors whose name or company holds the text,
+    inactive ones too (their history is still theirs), so a vendor's name
+    finds its bills, checks and bill payments, as QuickBooks' Find does."""
+    return select(Vendor.id).where(
+        Vendor.name.ilike(pattern) | Vendor.company.ilike(pattern)
+    )
+
+
+def _named_customers(pattern):
+    """The customers whose name or company holds the text, for the same."""
+    return select(Customer.id).where(
+        Customer.name.ilike(pattern) | Customer.company.ilike(pattern)
+    )
+
+
 @router.get("")
 def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
     pattern = f"%{q}%"
     amount = _amount(q)
     results = {}
+    vendors_named = _named_vendors(pattern)
+    customers_named = _named_customers(pattern)
 
     # Customers
     customers = (
@@ -150,18 +197,21 @@ def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
         ]
 
     # Invoices (a sales receipt is listed under its own heading below)
+    direct = (
+        Invoice.invoice_number.ilike(pattern)
+        | _is_amount(Invoice.total, amount)
+        | (
+            (Invoice.status != InvoiceStatus.VOID)
+            & _is_amount(Invoice.balance_due, amount)
+        )
+    )
     invoices = (
         db.query(Invoice)
         .filter(
             Invoice.is_sales_receipt.is_(False),
-            Invoice.invoice_number.ilike(pattern)
-            | _is_amount(Invoice.total, amount)
-            | (
-                (Invoice.status != InvoiceStatus.VOID)
-                & _is_amount(Invoice.balance_due, amount)
-            ),
+            direct | Invoice.customer_id.in_(customers_named),
         )
-        .order_by(Invoice.date.desc())
+        .order_by(_direct_first(direct), Invoice.date.desc())
         .limit(LIMIT_PER)
         .all()
     )
@@ -179,13 +229,14 @@ def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
         ]
 
     # Sales receipts
+    direct = Invoice.invoice_number.ilike(pattern) | _is_amount(Invoice.total, amount)
     receipts = (
         db.query(Invoice)
         .filter(
             Invoice.is_sales_receipt.is_(True),
-            Invoice.invoice_number.ilike(pattern) | _is_amount(Invoice.total, amount),
+            direct | Invoice.customer_id.in_(customers_named),
         )
-        .order_by(Invoice.date.desc())
+        .order_by(_direct_first(direct), Invoice.date.desc())
         .limit(LIMIT_PER)
         .all()
     )
@@ -202,14 +253,15 @@ def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
         ]
 
     # Bills
+    direct = (
+        Bill.bill_number.ilike(pattern)
+        | _is_amount(Bill.total, amount)
+        | ((Bill.status != BillStatus.VOID) & _is_amount(Bill.balance_due, amount))
+    )
     bills = (
         db.query(Bill)
-        .filter(
-            Bill.bill_number.ilike(pattern)
-            | _is_amount(Bill.total, amount)
-            | ((Bill.status != BillStatus.VOID) & _is_amount(Bill.balance_due, amount))
-        )
-        .order_by(Bill.date.desc())
+        .filter(direct | Bill.vendor_id.in_(vendors_named))
+        .order_by(_direct_first(direct), Bill.date.desc())
         .limit(LIMIT_PER)
         .all()
     )
@@ -226,12 +278,13 @@ def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
         ]
 
     # Credit memos
+    direct = CreditMemo.memo_number.ilike(pattern) | _is_amount(
+        CreditMemo.total, amount
+    )
     memos = (
         db.query(CreditMemo)
-        .filter(
-            CreditMemo.memo_number.ilike(pattern) | _is_amount(CreditMemo.total, amount)
-        )
-        .order_by(CreditMemo.date.desc())
+        .filter(direct | CreditMemo.customer_id.in_(customers_named))
+        .order_by(_direct_first(direct), CreditMemo.date.desc())
         .limit(LIMIT_PER)
         .all()
     )
@@ -248,12 +301,13 @@ def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
         ]
 
     # Estimates
+    direct = Estimate.estimate_number.ilike(pattern) | _is_amount(
+        Estimate.total, amount
+    )
     estimates = (
         db.query(Estimate)
-        .filter(
-            Estimate.estimate_number.ilike(pattern) | _is_amount(Estimate.total, amount)
-        )
-        .order_by(Estimate.date.desc())
+        .filter(direct | Estimate.customer_id.in_(customers_named))
+        .order_by(_direct_first(direct), Estimate.date.desc())
         .limit(LIMIT_PER)
         .all()
     )
@@ -269,17 +323,17 @@ def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
             for e in estimates
         ]
 
-    # Payments (search by reference/check number, or amount)
+    # Payments (by reference or check number, or amount; then by the
+    # customer's name)
+    direct = (
+        Payment.reference.ilike(pattern)
+        | Payment.check_number.ilike(pattern)
+        | _is_amount(Payment.amount, amount)
+    )
     payments = (
         db.query(Payment)
-        .filter(
-            (
-                Payment.reference.ilike(pattern)
-                | Payment.check_number.ilike(pattern)
-                | _is_amount(Payment.amount, amount)
-            )
-        )
-        .order_by(Payment.date.desc())
+        .filter(direct | Payment.customer_id.in_(customers_named))
+        .order_by(_direct_first(direct), Payment.date.desc())
         .limit(LIMIT_PER)
         .all()
     )
@@ -295,4 +349,144 @@ def unified_search(q: str = Query(min_length=2), db: Session = Depends(get_db)):
             for p in payments
         ]
 
+    txns = _transactions(db, pattern, amount, vendors_named, customers_named)
+    if txns:
+        results["transactions"] = txns
+
     return results
+
+
+# Postings a section above already lists by number and amount: an invoice
+# (a sales receipt's too), a bill, a credit memo, a customer payment.
+_OWN_SECTION = ("invoice", "bill", "credit_memo", "payment")
+# A void's reversal, an edit's or an applied payment's adjustment: not a
+# transaction of its own (the voided one is listed, and says so).
+_SIDE_POSTINGS = ("_void", "_edit", "_apply")
+
+
+def _transactions(
+    db: Session, pattern: str, amount, vendors_named=None, customers_named=None
+):
+    """Posted transactions whose memo, description, reference or check
+    number holds the text, or whose total is the amount to the cent; newest
+    first. Voided ones are found too, marked. Also those paid
+    to a vendor (a check, a bill payment, a register entry linked to it) or
+    naming a customer on a line, whose name holds the text, listed after
+    the direct matches."""
+    if vendors_named is None:
+        vendors_named = _named_vendors(pattern)
+    if customers_named is None:
+        customers_named = _named_customers(pattern)
+    total = (
+        select(func.coalesce(func.sum(TransactionLine.debit), 0))
+        .where(TransactionLine.transaction_id == Transaction.id)
+        .scalar_subquery()
+    )
+    line_memo = (
+        select(TransactionLine.id)
+        .where(
+            TransactionLine.transaction_id == Transaction.id,
+            TransactionLine.description.ilike(pattern),
+        )
+        .exists()
+    )
+    bp_check = select(BillPayment.id).where(BillPayment.check_number.ilike(pattern))
+    bp_vendor = select(BillPayment.id).where(BillPayment.vendor_id.in_(vendors_named))
+    line_customer = (
+        select(TransactionLine.id)
+        .where(
+            TransactionLine.transaction_id == Transaction.id,
+            TransactionLine.customer_id.in_(customers_named),
+        )
+        .exists()
+    )
+    kind = func.coalesce(Transaction.source_type, "")
+    direct = (
+        Transaction.description.ilike(pattern)
+        | Transaction.memo.ilike(pattern)
+        | Transaction.reference.ilike(pattern)
+        | line_memo
+        | ((kind == "bill_payment") & Transaction.source_id.in_(bp_check))
+        | _is_amount(total, amount)
+    )
+    named = (
+        # an expense's source_id is its vendor (expenses.py)
+        ((kind == "expense") & Transaction.source_id.in_(vendors_named))
+        | ((kind == "bill_payment") & Transaction.source_id.in_(bp_vendor))
+        | Transaction.vendor_id.in_(vendors_named)
+        | line_customer
+    )
+    query = db.query(Transaction, total).filter(
+        kind.notin_(_OWN_SECTION),
+        *[~kind.endswith(end, autoescape=True) for end in _SIDE_POSTINGS],
+        direct | named,
+    )
+    rows = (
+        query.order_by(
+            _direct_first(direct), Transaction.date.desc(), Transaction.id.desc()
+        )
+        .limit(LIMIT_PER)
+        .all()
+    )
+    if not rows:
+        return []
+    txns = [t for t, _ in rows]
+    ids = [t.id for t in txns]
+    voided = voided_transaction_ids(db, ids)
+    payees = payees_for(db, txns)
+    refs = references_for(db, txns)
+    # a bank entry opens its register: the bank or card account it is on
+    registers = dict(
+        db.query(TransactionLine.transaction_id, TransactionLine.account_id)
+        .join(Account, Account.id == TransactionLine.account_id)
+        .filter(
+            TransactionLine.transaction_id.in_(
+                [t.id for t in txns if t.source_type == "bank_entry"] or [0]
+            ),
+            Account.bank_kind.isnot(None),
+        )
+        .all()
+    )
+    # The words found (2.31.6, W-112): a bank entry keeps its memo
+    # on its lines and its payee (or "Bank entry") on the description, the
+    # memo column empty, so one found by its memo was listed with none. With
+    # no memo of its own the result says the description or the line's memo,
+    # whichever holds the text searched, so it shows the words it matched.
+    line_words = {}
+    for txn_id, words in (
+        db.query(TransactionLine.transaction_id, TransactionLine.description)
+        .filter(
+            TransactionLine.transaction_id.in_(ids),
+            TransactionLine.description.ilike(pattern),
+        )
+        .order_by(TransactionLine.id)
+        .all()
+    ):
+        line_words.setdefault(txn_id, words)
+    text = pattern.strip("%").lower()
+
+    def _memo(t):
+        if t.memo:
+            return t.memo
+        for words in (t.description, line_words.get(t.id)):
+            if words and text in words.lower():
+                return words
+        return t.description or line_words.get(t.id) or ""
+
+    return [
+        {
+            "id": t.id,
+            "date": t.date.isoformat(),
+            "source_type": t.source_type or "journal",
+            "source_kind": t.source_kind,
+            "reference": refs.get(t.id, ""),
+            "description": t.description or "",
+            "memo": _memo(t),
+            "payee": payees.get(t.id, ""),
+            "total": float(tot or 0),
+            "voided": t.id in voided,
+            "link": source_link(t) or f"/#/journal/{t.id}",
+            "register_account_id": registers.get(t.id),
+        }
+        for t, tot in rows
+    ]

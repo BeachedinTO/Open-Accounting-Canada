@@ -13,6 +13,10 @@ class IIFImportResult(BaseModel):
     estimates: int = 0
     bills: int = 0
     deposits: int = 0
+    # checks, card charges, transfers, bill payments and journal entries
+    # (#344), and the GENERAL JOURNAL ones of those
+    ledger_entries: int = 0
+    journal_entries: int = 0
     duplicates_skipped: int = 0
     # #288: a mixed file reconciles — parsed blocks = imported + duplicates
     # + unsupported + failed; the unsupported ones are named
@@ -37,3 +41,9 @@ class IIFValidationReport(BaseModel):
     caps_name_examples: list[dict] = []
     unsupported: list[dict] = []  # #288: the blocks the import would not take
     unsupported_counts: dict = {}
+    # How many "Customer:Job" rows the customer list holds: jobs, or
+    # sub-customers if the import is told so (#638)
+    customer_job_names: int = 0
+    # The "A:B:C" ones among them: more than one level, which the import
+    # keeps one level deep and says so (#638 review)
+    nested_customer_job_names: list[str] = []

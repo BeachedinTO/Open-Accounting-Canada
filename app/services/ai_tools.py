@@ -1,5 +1,5 @@
 # ============================================================================
-# Slowbooks Pro 2026 — AI Query Tools (Phase 9.5b — tool-calling LLM support)
+# SlowBooks Pro 2026 — AI Query Tools (Phase 9.5b — tool-calling LLM support)
 #
 # Sixteen read-only tools that an LLM can call to answer business questions:
 #   "How much did I spend at Jack in the Box in 2025?"
@@ -286,6 +286,8 @@ def list_accounts(
                 "account_number": a.account_number,
                 "name": a.name,
                 "account_type": a.account_type.value if a.account_type else None,
+                "detail_type": a.detail_type,
+                "detail_type_label": a.detail_type_label,
                 "balance": _to_float(a.balance),
             }
             for a in accounts
@@ -309,6 +311,8 @@ def get_account_balance(
         "account_number": acct.account_number,
         "name": acct.name,
         "account_type": acct.account_type.value if acct.account_type else None,
+        "detail_type": acct.detail_type,
+        "detail_type_label": acct.detail_type_label,
         "balance": _to_float(acct.balance),
     }
 
@@ -386,11 +390,17 @@ def get_tax_summary(
     total_tax_collected = sum(Decimal(i.tax_amount or 0) for i in invoices)
 
     # Group expenses by account
+    from app.services.account_label import account_label
+    from app.services.settings_service import use_account_numbers
+
+    numbered = use_account_numbers(db)
     expenses_by_account = {}
     bill_lines = db.query(BillLine).join(BillLine.bill).join(BillLine.account)
     for bl in bill_lines:
         if bl.account:
-            key = f"{bl.account.account_number or ''} {bl.account.name}"
+            key = account_label(
+                bl.account.account_number, bl.account.name, numbered, " "
+            )
             expenses_by_account[key] = _to_float(
                 (Decimal(expenses_by_account.get(key, 0)) or 0)
                 + (Decimal(bl.amount or 0) or 0)
@@ -468,9 +478,13 @@ def get_expenses_by_category(
         except (ValueError, TypeError):
             pass
 
+    from app.services.settings_service import use_account_numbers
+
+    numbered = use_account_numbers(db)
     expenses_by_category = {}
     for number, name, amount in AnalyticsEngine(db).expenses_by_account(sd, ed):
-        category_name = account_label(number, name)  # as the page names it
+        # as the page names it
+        category_name = account_label(number, name, numbered)
         expenses_by_category[category_name] = _to_float(
             Decimal(str(expenses_by_category.get(category_name, 0)))
             + Decimal(str(amount))

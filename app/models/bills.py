@@ -18,12 +18,15 @@ from sqlalchemy import (
     Text,
     Enum,
     ForeignKey,
+    Index,
+    false,
     func,
 )
 from sqlalchemy import true as sa_true
 from sqlalchemy.orm import relationship
 
 from app.database import Base
+from app.models.column_types import DocumentTaxRate
 
 
 class BillStatus(str, enum.Enum):
@@ -36,6 +39,12 @@ class BillStatus(str, enum.Enum):
 
 class Bill(Base):
     __tablename__ = "bills"
+    # One bill per vendor invoice number (#501): the route's check is a
+    # read, which two sign-ins on PostgreSQL can both pass; the index is
+    # what refuses the second.
+    __table_args__ = (
+        Index("uq_bills_vendor_bill_number", "vendor_id", "bill_number", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     bill_number = Column(String(100), nullable=False)
@@ -48,14 +57,34 @@ class Bill(Base):
     date = Column(Date, nullable=False)
     due_date = Column(Date, nullable=True)
     terms = Column(String(50), default="Net 30")
+    # The list entry these terms named when the bill was saved (#664),
+    # whose rule gives its discount; NULL for text that named none then
+    # (free text, or a bill from before the list), which keeps the old
+    # reading of "Net N" and nothing more, however the list changes later.
+    payment_term_id = Column(Integer, ForeignKey("payment_terms.id"), nullable=True)
     ref_number = Column(String(100), nullable=True)
 
     subtotal = Column(Numeric(15, 2), default=0)
-    tax_rate = Column(Numeric(7, 6), default=0)  # a fraction: 8.875% is 0.08875
+    tax_rate = Column(DocumentTaxRate, default=0)  # a fraction: 8.875% is 0.08875
     tax_amount = Column(Numeric(15, 2), default=0)
     total = Column(Numeric(15, 2), default=0)
     amount_paid = Column(Numeric(15, 2), default=0)
     balance_due = Column(Numeric(15, 2), default=0)
+
+    # Construction (#553): retainage held back on this bill (credited to
+    # Retainage Payable, 2050, instead of A/P), and the sub's lien-waiver
+    # status for the period. Retainage release is #555.
+    retainage_held = Column(Numeric(15, 2), nullable=False, default=0)
+    # Retainage released on this bill (#555): a release bill debits Retainage
+    # Payable (2050) and credits A/P for this amount, payable through Pay Bills.
+    retainage_released = Column(Numeric(15, 2), nullable=False, default=0)
+    # True once a request named retainage_held (a figure set by hand); a
+    # converted bill whose figure is still the commitment's rate on its
+    # subtotal stays False and follows the rate on every re-post.
+    retainage_manual = Column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    lien_waiver_status = Column(String(16), nullable=True)
 
     notes = Column(Text, nullable=True)
     transaction_id = Column(Integer, ForeignKey("transactions.id"), nullable=True)
@@ -104,6 +133,15 @@ class BillLine(Base):
     job_id = Column(Integer, ForeignKey("jobs.id"), nullable=True)
     class_id = Column(Integer, ForeignKey("classes.id"), nullable=True)
     cost_code_id = Column(Integer, ForeignKey("cost_codes.id"), nullable=True)
+    # Per-line cost type; NULL falls back to the cost code's default.
+    cost_type = Column(String(20), nullable=True)
+    # Construction (#553): the commitment line this bill line draws on, so
+    # partial billing can tally billed-to-date per schedule-of-values line.
+    purchase_order_line_id = Column(
+        Integer,
+        ForeignKey("purchase_order_lines.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     function = Column(String(20), nullable=True)  # nonprofit function
     # Cost billable to the job's customer; set when it is pulled onto an invoice
     is_billable = Column(Boolean, nullable=False, default=False)
@@ -114,6 +152,14 @@ class BillLine(Base):
         Integer, ForeignKey("invoice_lines.id"), nullable=True
     )
     line_order = Column(Integer, default=0)
+    # Use tax on the line (construction): None follows the job's sales tax
+    # rule (a material line on a "contractor pays" job, on a bill that
+    # carries no sales tax), True accrues it anyway, False never.
+    use_tax = Column(Boolean, nullable=True)
+    # The use-tax rate (a fraction) the line accrued at, set when its use tax
+    # first accrues; an edit re-posts at it, not at today's setting. None for
+    # a line that accrued none.
+    use_tax_rate = Column(Numeric(7, 6), nullable=True)
 
     bill = relationship("Bill", back_populates="lines")
     item = relationship("Item")
@@ -136,6 +182,27 @@ class BillPayment(Base):
     exchange_rate = Column(Numeric(18, 8), nullable=True)
     transaction_id = Column(Integer, ForeignKey("transactions.id"), nullable=True)
     is_voided = Column(Boolean, default=False, nullable=False)
+    # Construction (#553): paid to a Sub whose certificate of insurance had
+    # expired, by explicit override; the note says which certificate.
+    coi_override = Column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    coi_override_note = Column(String(200), nullable=True)
+    # An early-payment discount taken against the terms (#664): the payment
+    # said allow_discount_override, and the note says who and on what.
+    discount_override = Column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+    discount_override_note = Column(Text, nullable=True)
+    # The class the payment's own posted lines carry (#686): the bank, A/P
+    # and any early-payment discount taken with it. None posts as before.
+    class_id = Column(Integer, ForeignKey("classes.id"), nullable=True)
+    # Void-and-replace (#689): a posted bill payment with no edit of its own is
+    # changed by voiding it and posting a new one; each names the other.
+    # Plain ids, no foreign key: both rows always stay (a void keeps the
+    # original). NULL on everything else.
+    replaces_id = Column(Integer, nullable=True)
+    replaced_by_id = Column(Integer, nullable=True)
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

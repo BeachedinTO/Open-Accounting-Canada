@@ -8,7 +8,15 @@ from app.models.payments import Payment, PaymentAllocation
 from app.models.banking import BankAccount, BankTransaction, Reconciliation
 from app.models.settings import Settings
 from app.models.classes import TxnClass  # noqa: F401 — registers the table
-from app.models.jobs import Job  # noqa: F401 — registers the table
+from app.models.jobs import Job, SovLine  # noqa: F401 — registers the tables
+from app.models.change_orders import (  # noqa: F401 — registers the tables
+    ChangeOrder,
+    ChangeOrderLine,
+)
+from app.models.field_tickets import (  # noqa: F401 — registers the tables
+    FieldTicket,
+    FieldTicketLine,
+)
 from app.models.preferences import UserPreference  # noqa: F401 — registers the table
 from app.models.cost_codes import CostCode  # noqa: F401 — registers the table
 from app.models.job_costing import (  # noqa: F401 — registers the tables
@@ -17,6 +25,11 @@ from app.models.job_costing import (  # noqa: F401 — registers the tables
     JobBudget,
     JobCost,
     JobCostLine,
+    JobCostToComplete,
+)
+from app.models.trade_packages import (  # noqa: F401 — registers the tables
+    TradePackage,
+    TradePackageSection,
 )
 from app.models.fixed_assets import FixedAsset, FixedAssetType  # noqa: F401
 from app.models.in_kind import InKindGift, InKindGiftLine  # noqa: F401
@@ -46,7 +59,12 @@ from app.models.vendor_credits import (
 )
 
 # Phase 3: Productivity
+from app.models.payment_terms import PaymentTerm  # noqa: F401 — registers the table
 from app.models.recurring import RecurringInvoice, RecurringInvoiceLine
+from app.models.memorized import (  # noqa: F401 — registers the tables
+    MemorizedTransaction,
+    MemorizedTransactionLine,
+)
 
 # Phase 4: Communication & Export
 from app.models.email_log import EmailLog
@@ -80,6 +98,14 @@ from app.models.benefits import (
     PayStubBenefit,
 )
 
+# Opening YTD balances for a mid-year switch (#433)
+from app.models.payroll_opening import (  # noqa: F401 — registers the tables
+    PayrollOpeningBalance,
+    PayrollOpeningBenefit,
+    PayrollOpeningQuarter,
+    PayrollOpeningStateBalance,
+)
+
 # Tier 3: HR onboarding
 from app.models.hr import OnboardingTask
 
@@ -92,10 +118,14 @@ from app.models.budgets import Budget
 from app.models.attachments import Attachment
 from app.models.stored_files import StoredFile
 from app.models.email_templates import EmailTemplate
+from app.models.invoice_messages import InvoiceMessage
 
 # Phase 11: Inventory + Saved Reports
-from app.models.items import InventoryMovement
+from app.models.items import InventoryAdjustment, InventoryMovement
 from app.models.saved_reports import SavedReport
+
+# Possible Duplicates report (#414): groups kept as "not a duplicate"
+from app.models.duplicate_dismissals import DuplicateDismissal  # noqa: F401
 
 __all__ = [
     "Account",
@@ -132,6 +162,8 @@ __all__ = [
     # Phase 3
     "RecurringInvoice",
     "RecurringInvoiceLine",
+    "MemorizedTransaction",
+    "MemorizedTransactionLine",
     # Phase 4
     "EmailLog",
     # Phase 5
@@ -168,8 +200,10 @@ __all__ = [
     "Attachment",
     "StoredFile",
     "EmailTemplate",
+    "InvoiceMessage",
     # Phase 11
     "InventoryMovement",
+    "InventoryAdjustment",
     "SavedReport",
     # Auth audit
     "LoginAttempt",
@@ -182,3 +216,22 @@ __all__ = [
 ]
 from app.models.ocr_templates import OcrTemplate  # noqa: F401
 from app.models.request_keys import RequestKey  # noqa: F401
+from app.models.accountants_copies import AccountantsCopy  # noqa: E402,F401
+
+# Construction billing (#555): registered here too, not only through their
+# routes, so every process that imports the models knows every table. The
+# cron script (scripts/run_recurring.py) imports the services without the
+# web app, and its first invoice could not be flushed: invoices.
+# pay_application_id names pay_applications, a table only the routes had
+# registered (2.31.1 gate, W-83).
+from app.models.pay_applications import PayApplication  # noqa: E402,F401
+from app.models.pay_applications import PayApplicationLine  # noqa: E402,F401
+from app.models.lien_waivers import LienWaiver  # noqa: E402,F401
+from app.models.job_deposits import JobDeposit  # noqa: E402,F401
+from app.models.collections import (  # noqa: F401 — registers the tables
+    CustomerStatement,
+    InvoiceReminder,
+    InvoiceReminderRule,
+)
+from app.models.bank_check_details import BankCheckDetails  # noqa: E402,F401
+from app.models.deposit_lines import DepositOtherLine  # noqa: E402,F401

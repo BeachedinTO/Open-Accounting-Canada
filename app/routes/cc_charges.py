@@ -15,6 +15,7 @@ from app.services.accounting import create_journal_entry, get_cc_account_id
 from app.services.bank_posting import void_document
 from app.services.bank_register import voided_transaction_ids
 from app.services.closing_date import check_closing_date
+<<<<<<< HEAD
 from app.services.purchase_posting import (
     get_itc_account_id,
     is_itc_line,
@@ -24,6 +25,10 @@ from app.services.purchase_posting import (
     split_paid_amount,
     split_purchase_lines,
 )
+=======
+from app.services import pending_attachments
+from app.services.purchase_posting import refuse_control_account
+>>>>>>> v2.32.3
 from app.models.transactions import Transaction
 
 router = APIRouter(prefix="/api/cc-charges", tags=["cc-charges"])
@@ -75,6 +80,8 @@ def list_cc_charges(db: Session = Depends(get_db)):
                     names.get(card_line.account_id, "") if card_line else ""
                 ),
                 "status": "void" if txn.id in voided else "recorded",
+                "replaces_id": txn.replaces_id,
+                "replaced_by_id": txn.replaced_by_id,
             }
         )
     return results
@@ -83,6 +90,9 @@ def list_cc_charges(db: Session = Depends(get_db)):
 @router.post("", status_code=201)
 def create_cc_charge(data: CCChargeCreate, db: Session = Depends(get_db)):
     check_closing_date(db, data.date)
+    # files attached on the form before this save (#796): checked before
+    # anything is written, attached with the charge below
+    pending = pending_attachments.take(db, data.pending_attachments)
 
     cc_account_id = data.card_account_id or get_cc_account_id(db)
     if not cc_account_id:
@@ -98,6 +108,15 @@ def create_cc_charge(data: CCChargeCreate, db: Session = Depends(get_db)):
             detail=f"{card.name} is not a credit-card (liability) account",
         )
 
+<<<<<<< HEAD
+=======
+    expense_account = db.query(Account).filter(Account.id == data.account_id).first()
+    if not expense_account:
+        raise HTTPException(status_code=404, detail="Expense account not found")
+    # never A/R, A/P, Undeposited Funds or Inventory (#785)
+    refuse_control_account(expense_account, "The card charge")
+
+>>>>>>> v2.32.3
     amount = Decimal(str(data.amount))
     if amount <= 0:
         raise HTTPException(status_code=400, detail="Amount must be positive")
@@ -161,6 +180,8 @@ def create_cc_charge(data: CCChargeCreate, db: Session = Depends(get_db)):
         class_id=data.class_id,
         job_id=header_job,
     )
+    db.flush()
+    pending_attachments.bind(db, pending, "cc_charge", txn.id)
 
     db.commit()
     return {"status": "ok", "transaction_id": txn.id, "amount": float(amount)}
@@ -185,3 +206,14 @@ def void_cc_charge(charge_id: int, db: Session = Depends(get_db)):
         "transaction_id": txn.id,
         "void_transaction_id": reversal.id,
     }
+
+
+@router.post("/{charge_id}/replace")
+def replace_cc_charge(
+    charge_id: int, data: CCChargeCreate, db: Session = Depends(get_db)
+):
+    """Change a card charge (#689): void it and post `data` in its place,
+    the two linked, under the void's refusals."""
+    from app.services.replace_transaction import replace
+
+    return replace(db, "cc_charge", charge_id, data)

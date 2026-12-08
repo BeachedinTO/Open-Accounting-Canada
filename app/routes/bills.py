@@ -3,29 +3,49 @@
 # Feature 1: DR Expense, CR AP (2000) on create; DR AP, CR Bank on payment
 # ============================================================================
 
-import re
+from app.services.terminology import said
+from app.routes._print import print_html
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, Response
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.database import get_db
-from app.routes._helpers import clamp_pagination
+from app.routes._helpers import clamp_pagination, reject_null_updates
 from app.routes.invoices.helpers import _due_date_from_terms
 from app.models.bills import Bill, BillLine, BillStatus
 from app.models.contacts import Vendor
 from app.models.items import Item
-from app.schemas.bills import BillCreate, BillLineCreate, BillResponse, BillUpdate
+from app.models.purchase_orders import PurchaseOrder, PurchaseOrderLine
+from app.schemas.bills import (
+    BillCreate,
+    BillLineCreate,
+    BillResponse,
+    BillUpdate,
+    VendorCompliance,
+)
 from app.services.accounting import (
     _q,
     create_journal_entry,
     compute_line_totals,
+    refuse_total_past_column,
     get_ap_account_id,
     reversing_lines,
 )
+from app.services import pending_attachments
 from app.services.audit import audited_bulk_delete
+from app.services.compliance import vendor_compliance
+from app.services.early_pay_discounts import discounted_on
+from app.services.payment_terms import (
+    DocumentTerms,
+    document_due_date,
+    picked_term_id,
+    retie,
+)
 from app.services.closing_date import check_closing_date
+from app.services.job_costing import line_cost_type
 from app.services.request_utils import content_disposition
 from app.services.purchase_posting import (
     expense_account_for,
@@ -33,6 +53,10 @@ from app.services.purchase_posting import (
     purchase_tax_split,
     resolve_job,
     unit_cost_with_tax,
+    use_tax_for,
+    use_tax_lines,
+    use_tax_rate,
+    use_tax_rate_warnings,
 )
 
 router = APIRouter(prefix="/api/bills", tags=["bills"])
@@ -69,10 +93,14 @@ def list_bills(
         )
     bills = q.order_by(Bill.date.desc(), Bill.id.desc()).offset(skip).limit(limit).all()
     results = []
+    # the discounts taken, one query for the page (not one a row)
+    terms_reader = DocumentTerms(db, "bill").prefetch(bills)
     for b in bills:
         resp = BillResponse.model_validate(b)
+        terms_reader.fill(resp, b)
         if b.vendor:
             resp.vendor_name = b.vendor.name
+            resp.vendor_compliance = VendorCompliance(**vendor_compliance(b.vendor))
         results.append(resp)
     return results
 
@@ -83,8 +111,10 @@ def get_bill(bill_id: int, db: Session = Depends(get_db)):
     if not bill:
         raise HTTPException(status_code=404, detail="Bill not found")
     resp = BillResponse.model_validate(bill)
+    DocumentTerms(db, "bill").fill(resp, bill)
     if bill.vendor:
         resp.vendor_name = bill.vendor.name
+        resp.vendor_compliance = VendorCompliance(**vendor_compliance(bill.vendor))
     return resp
 
 
@@ -95,6 +125,7 @@ def _bill_html(db: Session, bill_id: int) -> tuple[Bill, str]:
     bill = db.query(Bill).filter(Bill.id == bill_id).first()
     if not bill:
         raise HTTPException(status_code=404, detail="Bill not found")
+<<<<<<< HEAD
     # bsq: each line's Customer:Job, as QuickBooks prints it (the job
     # named after its customer is just the customer)
     from app.models.jobs import Job
@@ -109,13 +140,26 @@ def _bill_html(db: Session, bill_id: int) -> tuple[Bill, str]:
             )
     expense_lines = [ln for ln in bill.lines if not ln.item_id and ln.quantity == 1]
     item_lines = [ln for ln in bill.lines if ln not in expense_lines]
+=======
+    from app.services.payment_terms import (
+        document_discount_line,
+        document_discount_taken,
+    )
+
+>>>>>>> v2.32.3
     return bill, _render(
         "bill_pdf.html",
         get_all_settings(db),
         bill=bill,
+<<<<<<< HEAD
         line_jobs=line_jobs,
         expense_lines=expense_lines,
         item_lines=item_lines,
+=======
+        discount_line=document_discount_line(bill),
+        # the discount already taken, shown in place of the offer (#664)
+        discount_taken=document_discount_taken(db, bill),
+>>>>>>> v2.32.3
     )
 
 
@@ -143,21 +187,16 @@ def bill_pdf(bill_id: int, db: Session = Depends(get_db)):
 def bill_print_preview(bill_id: int, db: Session = Depends(get_db)):
     """The bill as a page that opens the print dialog."""
     _, html_str = _bill_html(db, bill_id)
-    return HTMLResponse(
-        content=html_str.replace(
-            "</body>",
-            "<script>window.onload=function(){window.print();}</script></body>",
-        )
-    )
+    return HTMLResponse(content=print_html(html_str))
 
 
 def _default_bill_number(db: Session, vendor: Vendor, date) -> str:
     """'20260902-GK' for Gin Kee on 2026-09-02; '-2', '-3' … when that
     vendor already has a bill under the same generated number."""
-    initials = "".join(
-        w[0] for w in re.findall(r"[A-Za-z0-9]+", vendor.name or "")
-    ).upper()[:4]
-    base = f"{date:%Y%m%d}-{initials or 'BILL'}"
+    # the same base the check memo reads as "no reference" (#800)
+    from app.services.check_memo import generated_bill_number_base
+
+    base = generated_bill_number_base(vendor.name, date)
     taken = {
         row[0]
         for row in db.query(Bill.bill_number)
@@ -182,12 +221,27 @@ def _post_bill_lines(
     doc_rate,
     txn_date,
     existing_transaction=None,
+    retainage_held: Decimal = Decimal("0"),
+    booked_use_tax_rates=None,
+    booked_accounts=None,
 ):
     """Write the bill's lines, post its journal (DR each line's account or
     Inventory, CR Accounts Payable) and record its inventory receipts. Used
     by create and, with `existing_transaction`, by an edit that re-posts
-    the same journal (#225), so both post exactly the same way."""
+    the same journal (#225), so both post exactly the same way.
+
+    `booked_use_tax_rates` (an edit's): the use-tax rate each of the bill's
+    lines accrued at before the edit, by line id. A line sent with its id
+    keeps its own rate wherever it sits now; a new line, or one that had
+    none, accrues at today's setting.
+
+    `booked_accounts` (an edit's): the account each of the bill's lines was
+    saved on, by line id. A line sent with its id and that account keeps it
+    even when it is a control a new line is refused (#785)."""
     from app.services.currency import convert_lines
+
+    booked_use_tax_rates = booked_use_tax_rates or {}
+    booked_accounts = booked_accounts or {}
 
     # A missing Accounts Payable account is the first thing to say (#119),
     # ahead of anything about one line.
@@ -206,7 +260,7 @@ def _post_bill_lines(
         record_purchase,
     )
 
-    inv_receipts = []  # [(item, quantity, unit_cost), ...]
+    inv_receipts = []  # [(item, quantity, unit_cost, line number), ...]
 
     # Round per line so stored BillLine.amount matches compute_line_totals
     # and the JE debit lands on the same cents as the rounded AP credit.
@@ -227,6 +281,8 @@ def _post_bill_lines(
     journal_lines = []
     for i, line_data in enumerate(lines):
         amt = amounts[i]
+        # The line's cost type, validated and filled from the code when blank.
+        eff_cost_type = line_cost_type(db, line_data.cost_code_id, line_data.cost_type)
         item = None
         if line_data.item_id:
             item = db.query(Item).filter(Item.id == line_data.item_id).first()
@@ -259,6 +315,7 @@ def _post_bill_lines(
                         unit_cost_with_tax(
                             amt, tax_shares[i], line_data.quantity, line_data.rate
                         ),
+                        i + 1,
                     )
                 )
         elif amt > 0 or line_data.account_id:
@@ -269,6 +326,10 @@ def _post_bill_lines(
                 account_id=line_data.account_id,
                 item=item,
                 vendor=vendor,
+                cost_code_id=line_data.cost_code_id,
+                cost_type=eff_cost_type,
+                refuse_controls=True,
+                kept_account_id=booked_accounts.get(getattr(line_data, "id", None)),
             )
         else:
             # A description-only line (no amount) posts nothing; keep the
@@ -277,6 +338,7 @@ def _post_bill_lines(
                 vendor.default_expense_account_id
             )
 
+<<<<<<< HEAD
         db.add(
             BillLine(
                 bill_id=bill.id,
@@ -294,7 +356,27 @@ def _post_bill_lines(
                 is_taxable=getattr(line_data, "is_taxable", None) is not False,
                 line_order=line_data.line_order or i,
             )
+=======
+        bill_line = BillLine(
+            bill_id=bill.id,
+            item_id=line_data.item_id,
+            account_id=posting_acct,
+            description=line_data.description,
+            quantity=line_data.quantity,
+            rate=line_data.rate,
+            amount=amt,
+            job_id=line_data.job_id,
+            class_id=line_data.class_id,
+            cost_code_id=line_data.cost_code_id,
+            cost_type=eff_cost_type,
+            purchase_order_line_id=getattr(line_data, "purchase_order_line_id", None),
+            function=line_data.function,
+            is_billable=line_data.is_billable,
+            use_tax=getattr(line_data, "use_tax", None),
+            line_order=i,
+>>>>>>> v2.32.3
         )
+        db.add(bill_line)
 
         if amt > 0 and posting_acct:
             journal_lines.append(
@@ -306,6 +388,7 @@ def _post_bill_lines(
                     "job_id": line_data.job_id,
                     "class_id": line_data.class_id,
                     "cost_code_id": line_data.cost_code_id,
+                    "cost_type": eff_cost_type,
                     "is_billable": line_data.is_billable,
                     # absent = default from the fund; explicit null = unassigned
                     **(
@@ -315,8 +398,29 @@ def _post_bill_lines(
                     ),
                 }
             )
+            # Use tax a "contractor pays" job owes on the line (construction).
+            if not (item and item.track_inventory):
+                job_id = line_data.job_id or bill.job_id
+                booked = booked_use_tax_rates.get(getattr(line_data, "id", None))
+                ut_rate = booked if booked is not None else use_tax_rate(db)
+                accrual = use_tax_for(
+                    db,
+                    amount=amt,
+                    job_id=job_id,
+                    cost_type=eff_cost_type,
+                    bill_taxed=tax_amount > 0,
+                    use_tax=getattr(line_data, "use_tax", None),
+                    rate=ut_rate,
+                )
+                if accrual:
+                    bill_line.use_tax_rate = ut_rate
+                journal_lines.extend(
+                    use_tax_lines(db, journal_lines[-1], accrual, job_id, ut_rate)
+                )
 
-    # Credit AP
+    # Credit AP for the net; any retainage held rides on Retainage Payable
+    # (2050) instead, so Pay Bills pays only the net (#553). #555 releases it
+    # with a debit to 2050.
     if ap_id and journal_lines:
         if itc:
             journal_lines.append(
@@ -331,10 +435,23 @@ def _post_bill_lines(
             {
                 "account_id": ap_id,
                 "debit": Decimal("0"),
-                "credit": total,
+                "credit": _q(total - retainage_held),
                 "description": f"Bill {bill.bill_number} - {vendor.name}",
             }
         )
+        if retainage_held and retainage_held > 0:
+            from app.services.accounting import ensure_construction_accounts
+
+            retainage_acct = ensure_construction_accounts(db)["2050"]
+            journal_lines.append(
+                {
+                    "account_id": retainage_acct.id,
+                    "debit": Decimal("0"),
+                    "credit": retainage_held,
+                    "description": f"Retainage held - {bill.bill_number}",
+                    "job_id": bill.job_id,  # so release (#576) can find it by job
+                }
+            )
         txn = create_journal_entry(
             db,
             txn_date,
@@ -349,8 +466,11 @@ def _post_bill_lines(
         bill.transaction_id = txn.id
 
     # Phase 11: record inventory movements (no additional JE — the bill's
-    # existing JE already debits the Inventory Asset account for these lines)
-    for item, qty, unit_cost in inv_receipts:
+    # existing JE already debits the Inventory Asset account for these lines;
+    # a receipt into a count below zero posts what the hole cost under the
+    # bill, W-60). The memo names the line, so a reversal can name the
+    # receipt it reverses (W-68).
+    for item, qty, unit_cost, line_no in inv_receipts:
         record_purchase(
             db,
             item,
@@ -358,16 +478,98 @@ def _post_bill_lines(
             unit_cost=unit_cost,
             source_type="bill",
             source_id=bill.id,
-            memo=f"Bill {bill.bill_number}",
+            memo=f"Bill {bill.bill_number} line {line_no}",
             post_journal=False,
             txn_date=txn_date,
         )
     return inv_receipts
 
 
+BILL_NUMBER_INDEX = "uq_bills_vendor_bill_number"
+
+
+def _flush_number(db: Session, number: str) -> None:
+    """Write the bill's number now, so a second sign-in saving the same
+    vendor's same number at the same moment meets the unique index here
+    and gets the 409 the check above gives (#501): the check is a read, and
+    two reads can both find nothing on PostgreSQL before either writes."""
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        text = str(exc.orig)
+        if (
+            BILL_NUMBER_INDEX not in text
+            and "bills.vendor_id, bills.bill_number" not in text
+        ):
+            raise
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=said("Bill number {!r} already exists for this vendor", number),
+        )
+
+
+def _reject_po_line_links(lines) -> None:
+    """A bill line's purchase_order_line_id is set only when a commitment is
+    converted (#553); a hand-entered or edited bill may not claim one, or the
+    void path would hand dollars back to a commitment it never billed."""
+    if any(getattr(ln, "purchase_order_line_id", None) is not None for ln in lines):
+        raise HTTPException(
+            status_code=422,
+            detail="purchase_order_line_id is set by converting a commitment, "
+            "not on a bill entered or edited by hand.",
+        )
+
+
+def _linked_amounts(lines, from_request: bool) -> dict[int, Decimal]:
+    """Dollars per commitment line a set of bill lines draws on. Request lines
+    carry quantity x rate; stored lines carry the amount."""
+    out: dict[int, Decimal] = {}
+    for ln in lines:
+        link = getattr(ln, "purchase_order_line_id", None)
+        if link is None:
+            continue
+        amt = (
+            _q(Decimal(str(ln.quantity)) * Decimal(str(ln.rate)))
+            if from_request
+            else _q(Decimal(str(ln.amount or 0)))
+        )
+        out[link] = out.get(link, Decimal("0")) + amt
+    return out
+
+
+def _resync_po_status(db: Session, po_ids) -> None:
+    """Set each commitment's status from what its lines have billed (#553):
+    nothing billed reopens it, something left is partial, all billed closes
+    it. DRAFT and RECEIVED are never walked back."""
+    from app.models.purchase_orders import POStatus, PurchaseOrder
+
+    for po_id in po_ids:
+        po = db.get(PurchaseOrder, po_id)
+        if not po or po.status in (POStatus.DRAFT, POStatus.RECEIVED):
+            continue
+        billed = sum(
+            (Decimal(str(ln.billed_amount or 0)) for ln in po.lines), Decimal("0")
+        )
+        remaining = any(
+            Decimal(str(ln.amount or 0)) - Decimal(str(ln.billed_amount or 0)) > 0
+            for ln in po.lines
+        )
+        if billed <= 0:
+            po.status = POStatus.SENT
+        elif remaining:
+            po.status = POStatus.PARTIAL
+        else:
+            po.status = POStatus.CLOSED
+
+
 @router.post("", response_model=BillResponse, status_code=201)
 def create_bill(data: BillCreate, db: Session = Depends(get_db)):
     check_closing_date(db, data.date)
+    _reject_po_line_links(data.lines)
+    # files attached on the form before this save (#796): checked before
+    # anything is written, attached with the bill below
+    pending = pending_attachments.take(db, data.pending_attachments)
 
     vendor = db.query(Vendor).filter(Vendor.id == data.vendor_id).first()
     if not vendor:
@@ -395,7 +597,11 @@ def create_bill(data: BillCreate, db: Session = Depends(get_db)):
     if dup:
         raise HTTPException(
             status_code=409,
-            detail=f"Bill number {bill_number!r} already exists for this vendor (bill #{dup.id})",
+            detail=said(
+                "Bill number {!r} already exists for this vendor (bill #{})",
+                bill_number,
+                dup.id,
+            ),
         )
 
     # Terms the caller didn't send are the vendor's (Blue Heron is Net 15;
@@ -405,15 +611,36 @@ def create_bill(data: BillCreate, db: Session = Depends(get_db)):
     terms = data.terms
     if "terms" not in data.model_fields_set or not (terms or "").strip():
         terms = vendor.terms or "Net 30"
-    due_date = data.due_date or _due_date_from_terms(data.date, terms)
+    # An explicit pick of a list entry (#664): validated before anything is
+    # written.
+    term_id = picked_term_id(db, terms, data.payment_term_id)
+    due_date = data.due_date or _due_date_from_terms(db, data.date, terms)
 
+    # A new bill has no lines yet for an id to point at.
+    if any(ln.id is not None for ln in data.lines):
+        raise HTTPException(
+            status_code=422,
+            detail="A new bill has no lines yet; send its lines without an id.",
+        )
     subtotal, tax_amount, total = compute_line_totals(data.lines, data.tax_rate)
+    refuse_total_past_column(subtotal, tax_amount, total)
     if total <= 0:
         raise HTTPException(
             status_code=400,
             detail=(
-                "A bill must be for more than zero. Enter the quantity and "
-                "rate the vendor charged on at least one line."
+                "A bill must be for more than zero. Enter the amount the "
+                "vendor charged, or its quantity and rate, on at least one line."
+            ),
+        )
+
+    # Retainage held by hand (#553): between zero and the subtotal.
+    retainage_held = _q(data.retainage_held or 0)
+    if retainage_held > subtotal:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Retainage held ({retainage_held:.2f}) cannot exceed the "
+                f"subtotal ({subtotal:.2f})."
             ),
         )
 
@@ -429,19 +656,23 @@ def create_bill(data: BillCreate, db: Session = Depends(get_db)):
         date=data.date,
         due_date=due_date,
         terms=terms,
+        payment_term_id=term_id,
         ref_number=data.ref_number,
         po_id=data.po_id,
         subtotal=subtotal,
         tax_rate=data.tax_rate,
         tax_amount=tax_amount,
         total=total,
-        balance_due=total,
+        retainage_held=retainage_held,
+        retainage_manual="retainage_held" in data.model_fields_set,
+        lien_waiver_status=data.lien_waiver_status,
+        balance_due=_q(total - retainage_held),
         class_id=data.class_id,
         job_id=data.job_id,
         notes=data.notes,
     )
     db.add(bill)
-    db.flush()
+    _flush_number(db, bill.bill_number)
 
     _post_bill_lines(
         db,
@@ -452,12 +683,18 @@ def create_bill(data: BillCreate, db: Session = Depends(get_db)):
         total,
         doc_rate,
         data.date,
+        retainage_held=retainage_held,
     )
+    db.flush()
+    pending_attachments.bind(db, pending, "bill", bill.id)
 
     db.commit()
     db.refresh(bill)
     resp = BillResponse.model_validate(bill)
+    DocumentTerms(db, "bill").fill(resp, bill)
     resp.vendor_name = vendor.name
+    resp.vendor_compliance = VendorCompliance(**vendor_compliance(vendor))
+    resp.warnings = use_tax_rate_warnings(db, bill)
     return resp
 
 
@@ -475,9 +712,41 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Bill not found")
     if bill.status == BillStatus.VOID:
         raise HTTPException(status_code=400, detail="Cannot edit a voided bill")
-    check_closing_date(db, bill.date)
+    # A converted bill's lines keep their link to the commitment line they
+    # draw on (#553); an edit may carry those links, never invent a new one.
+    old_links = _linked_amounts(bill.lines, from_request=False)
+    if data.lines is not None:
+        stray = {
+            ln.purchase_order_line_id
+            for ln in data.lines
+            if ln.purchase_order_line_id is not None
+        } - set(old_links)
+        if stray:
+            raise HTTPException(
+                status_code=422,
+                detail="purchase_order_line_id is set by converting a commitment, "
+                "not on a bill entered or edited by hand.",
+            )
+    # A lien waiver is metadata, not a posting: saving only that moves no
+    # money, so it is allowed on a closed-period bill (#553).
+    if data.model_fields_set - {"lien_waiver_status"}:
+        check_closing_date(db, bill.date)
 
-    update_data = data.model_dump(exclude_unset=True, exclude={"lines"})
+    # The edit form sends a cleared number as null; the generate step below
+    # fills it in, so it is the one NOT NULL column null may reach.
+    update_data = reject_null_updates(
+        Bill,
+        data.model_dump(exclude_unset=True, exclude={"lines"}),
+        allow_null=("bill_number",),
+    )
+    # a discount taken under its terms and date keeps them (#664)
+    from app.services.early_pay_discounts import refuse_moving_its_terms
+
+    refuse_moving_its_terms(db, bill, update_data, "bill")
+    # A retainage the request names is set by hand from here on: later edits
+    # of the lines, tax or date keep it instead of re-deriving it (#597).
+    if "retainage_held" in update_data:
+        update_data["retainage_manual"] = True
 
     vendor = bill.vendor
     if "vendor_id" in update_data and update_data["vendor_id"] != bill.vendor_id:
@@ -507,7 +776,11 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
         if dup:
             raise HTTPException(
                 status_code=409,
-                detail=f"Bill number {number!r} already exists for this vendor (bill #{dup.id})",
+                detail=said(
+                    "Bill number {!r} already exists for this vendor (bill #{})",
+                    number,
+                    dup.id,
+                ),
             )
 
     date_changed = new_date != bill.date
@@ -533,11 +806,36 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
         "job_id",
         "vendor_id",
         "bill_number",
+        "retainage_held",  # moves the A/P vs 2050 split (#553)
     }
     needs_repost = data.lines is not None or any(
         key in update_data and update_data[key] != getattr(bill, key)
         for key in repost_fields
     )
+    # A bill the QuickBooks Online import carried onto 2000 has no posting of
+    # its own: its balance is the history's. An edit of its lines or amount
+    # would move the A/P aging without moving 2000, so they stay as they
+    # came (#713, as #704 keeps a carried invoice's); the rest edits as on any
+    # bill, with nothing posted.
+    from app.services.qbo_export_import import (
+        carried_bill_edit_refusal,
+        is_carried_payable,
+    )
+
+    if is_carried_payable(db, bill):
+        refusal = carried_bill_edit_refusal(bill, data, update_data)
+        if refusal:
+            raise HTTPException(status_code=409, detail=refusal)
+        needs_repost = False
+
+    # A retainage release bill (#555) debits 2050, not an expense account; a
+    # re-post would put its line on the vendor's default expense instead.
+    if needs_repost and (bill.retainage_released or 0) > 0:
+        raise HTTPException(
+            status_code=409,
+            detail="A retainage release bill can't be re-lined; void it and "
+            "release again.",
+        )
 
     # The lines to post: the ones sent, else the bill's own. A header-only
     # edit that re-posts (a class, a job, a new vendor or number, the tax
@@ -556,7 +854,13 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
                 job_id=ln.job_id,
                 class_id=ln.class_id,
                 cost_code_id=ln.cost_code_id,
+                cost_type=ln.cost_type,
+                # Keep the commitment back-link across a repost (#553), so a
+                # later void still restores the PO line's billed_amount.
+                purchase_order_line_id=ln.purchase_order_line_id,
                 is_billable=bool(ln.is_billable),
+                use_tax=ln.use_tax,
+                id=ln.id,
                 description=ln.description,
                 # the stored Decimals, not a float round trip (everything
                 # below reads them through Decimal(str(...)))
@@ -571,15 +875,19 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
                 fields["function"] = ln.function
             effective_lines.append(BillLineCreate.model_construct(**fields))
     amount_paid = bill.amount_paid or Decimal("0")
+    retally: dict[int, Decimal] = {}
     if needs_repost:
         tax_rate = data.tax_rate if data.tax_rate is not None else bill.tax_rate
         subtotal, tax_amount, total = compute_line_totals(effective_lines, tax_rate)
+        # the same refusal create gives, before anything is torn down: a
+        # figure past the money column would otherwise be stored as it came
+        refuse_total_past_column(subtotal, tax_amount, total)
         if total <= 0:
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    "A bill must be for more than zero. Enter the quantity and "
-                    "rate the vendor charged on at least one line."
+                    "A bill must be for more than zero. Enter the amount the "
+                    "vendor charged, or its quantity and rate, on at least one line."
                 ),
             )
         if total < amount_paid:
@@ -587,10 +895,80 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
                 status_code=400,
                 detail=(
                     f"Bill total cannot be less than the amount already paid "
-                    f"({amount_paid:.2f}). Void the payment first, or keep the "
+                    f"({amount_paid:.2f}{discounted_on(db, bill, 'bill')}). Void the "
+                    "payment first, or keep the "
                     "total at least that much."
                 ),
             )
+        # Retainage held (#553) stays between zero and the subtotal, and what
+        # is left payable after it cannot fall below what has been paid.
+        # Checked here, before anything is torn down, so a bad edit mutates
+        # nothing.
+        retainage_held = _q(update_data.get("retainage_held", bill.retainage_held) or 0)
+        # A bill converted from a commitment with a retainage rate follows its
+        # lines: held is the rate on the new subtotal, unless the request names
+        # an amount or one was set by hand earlier (retainage_manual, #597).
+        # The flag, not a comparison with the old figure, decides: after the
+        # commitment's rate changes, the stored figure is no longer the rate
+        # on the old subtotal, yet it was never set by hand.
+        if (
+            "retainage_held" not in update_data
+            and bill.po_id
+            and not bill.retainage_manual
+        ):
+            from app.models.purchase_orders import PurchaseOrder
+
+            po = db.get(PurchaseOrder, bill.po_id)
+            if po and po.retainage_pct:
+                rate = Decimal(str(po.retainage_pct)) / Decimal("100")
+                retainage_held = _q(subtotal * rate)
+        if retainage_held > subtotal:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Retainage held ({retainage_held:.2f}) cannot exceed the "
+                    f"subtotal ({subtotal:.2f})."
+                ),
+            )
+        if _q(total - retainage_held) < amount_paid:
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Retainage held ({retainage_held:.2f}) would leave less "
+                    f"than the {amount_paid:.2f} already paid. Lower the "
+                    "retainage or void the payment first."
+                ),
+            )
+        # Re-tally the commitment (#553): what these lines draw on replaces
+        # what the old ones did, and may not pass a line's scheduled value.
+        # Locked and checked here so a refused edit moves nothing.
+        new_links = _linked_amounts(effective_lines, from_request=True)
+        retally: dict[int, Decimal] = {}
+        for link in set(old_links) | set(new_links):
+            delta = new_links.get(link, Decimal("0")) - old_links.get(
+                link, Decimal("0")
+            )
+            if delta == 0:
+                continue
+            poline = (
+                db.query(PurchaseOrderLine)
+                .filter(PurchaseOrderLine.id == link)
+                .with_for_update()
+                .first()
+            )
+            if not poline:
+                continue
+            billed = _q(Decimal(str(poline.billed_amount or 0))) + delta
+            if billed > _q(Decimal(str(poline.amount or 0))):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        f"That edit bills {billed:.2f} against "
+                        f"'{poline.description or 'a line'}', more than its "
+                        f"{_q(Decimal(str(poline.amount or 0))):.2f} on the commitment."
+                    ),
+                )
+            retally[link] = max(Decimal("0"), billed)
 
     # Check every posting before any state moves (as the invoice edit does).
     from app.models.transactions import Transaction
@@ -604,35 +982,71 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
         if txn:
             check_closing_date(db, txn.date)
 
+    # The old receipts come out and the new lines go in (below): a net take
+    # past what is on hand is said in the response, or refused with the
+    # setting on, the way a sale past the stock is (W-67), before anything
+    # is written.
+    stock_warnings: list[str] = []
+    if needs_repost:
+        from app.routes.invoices.helpers import warn_or_refuse_shorts
+        from app.services.inventory_hooks import oversold_by_reversal
+
+        stock_warnings = warn_or_refuse_shorts(
+            db, oversold_by_reversal(db, bill, effective_lines), "edit"
+        )
+
+    renumbered = number != bill.bill_number or vendor.id != bill.vendor_id
+    terms_before = bill.terms
+    # An explicit pick goes through picked_term_id below, not straight onto
+    # the column, so a bad one is refused (#664).
+    pick = update_data.pop("payment_term_id", None)
     for key, val in update_data.items():
         setattr(bill, key, val)
+    if renumbered:
+        _flush_number(db, number)
+    # Terms the person changed tie the bill to the entry they name now
+    # (#664); the same terms sent back leave it as it was saved.
+    terms_changed = retie(db, bill, terms_before)
+    # An explicit pick ties it even when its text is the entry's own name,
+    # so a legacy bill can finally follow a term added since (#664).
+    if pick is not None:
+        bill.payment_term_id = picked_term_id(db, bill.terms, pick)
 
-    # Terms or date changed without a due date: the due date follows the
-    # terms, as on create; a cleared due date is derived the same way.
-    if (
-        "terms" in update_data or "date" in update_data
-    ) and "due_date" not in update_data:
-        bill.due_date = _due_date_from_terms(bill.date, bill.terms or "Net 30")
+    # Terms or date changed (or a pick) without a due date: the due date
+    # follows the bill's own rule, as on create; a cleared due date is
+    # derived the same way. A blank terms text is the default Net 30.
+    if (terms_changed or pick is not None or "date" in update_data) and (
+        "due_date" not in update_data
+    ):
+        bill.due_date = document_due_date(db, bill)
     if "due_date" in update_data and bill.due_date is None:
-        bill.due_date = _due_date_from_terms(bill.date, bill.terms or "Net 30")
+        bill.due_date = document_due_date(db, bill)
 
     if needs_repost:
         from app.routes.invoices.helpers import _reverse_and_delete_journal
-        from app.services.inventory_service import _append_movement
-        from app.models.items import MovementType as _MovementType
+        from app.services.inventory_hooks import reverse_receipts_for_bill
 
-        # What the old lines received into stock, to be reversed below so
-        # the stock ledger nets to the edit (an invoice edit posts the delta
-        # of its sales the same way).
-        old_receipts: dict[int, tuple[Decimal, Decimal]] = {}
-        for ln in bill.lines:
-            if ln.item_id and ln.quantity and ln.quantity > 0:
-                it = db.query(Item).filter(Item.id == ln.item_id).first()
-                if it and it.track_inventory:
-                    q, _c = old_receipts.get(ln.item_id, (Decimal("0"), Decimal("0")))
-                    old_receipts[ln.item_id] = (
-                        q + Decimal(str(ln.quantity)),
-                        Decimal(str(ln.rate)),
+        # the rate each line's use tax was booked at, by line id, before the
+        # lines are deleted: the re-post keeps it for a line sent with its id
+        booked_use_tax_rates = {ln.id: ln.use_tax_rate for ln in bill.lines}
+        booked_accounts = {ln.id: ln.account_id for ln in bill.lines}
+        if data.lines is not None:
+            sent_ids = set()
+            for sent in data.lines:
+                if sent.id is not None and sent.id in sent_ids:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Line id {sent.id} is sent twice.",
+                    )
+                sent_ids.add(sent.id)
+                if sent.id is not None and sent.id not in booked_use_tax_rates:
+                    raise HTTPException(
+                        status_code=422,
+                        detail=f"Line id {sent.id} is not a line of this bill. "
+                        "The bill was probably changed after you opened it: "
+                        "close it and open it again, then make your change. "
+                        "(Through the API, add a new line by sending it "
+                        "without an id.)",
                     )
 
         # each old line leaves a DELETE event with its amounts (#289)
@@ -649,24 +1063,25 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
             txn.class_id = bill.class_id
             txn.job_id = bill.job_id
 
+        # retainage_held was validated above, before the teardown.
+        bill.retainage_held = retainage_held
         bill.subtotal = subtotal
         bill.tax_rate = tax_rate
         bill.tax_amount = tax_amount
         bill.total = total
-        bill.balance_due = _q(total - amount_paid)
+        bill.balance_due = _q(total - retainage_held - amount_paid)
 
-        for item_id, (qty, unit_cost) in old_receipts.items():
-            it = db.query(Item).filter(Item.id == item_id).first()
-            _append_movement(
-                db,
-                it,
-                _MovementType.VOID,
-                quantity=-qty,
-                unit_cost=unit_cost,
-                source_type="bill_edit",
-                source_id=bill.id,
-                memo=f"Edit Bill {bill.bill_number}: previous receipt reversed",
-            )
+        # What the old lines received into stock comes back out, each
+        # receipt at the cost it went in at (#646), before the new lines are
+        # received below, so the stock ledger nets to the edit (an invoice
+        # edit posts the delta of its sales the same way).
+        reverse_receipts_for_bill(
+            db,
+            bill,
+            source_type="bill_edit",
+            txn_date=bill.date,
+            memo="Edit {receipt}: previous receipt reversed",
+        )
         _post_bill_lines(
             db,
             bill,
@@ -677,6 +1092,9 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
             bill.exchange_rate,
             bill.date,
             existing_transaction=txn,
+            retainage_held=retainage_held,
+            booked_use_tax_rates=booked_use_tax_rates,
+            booked_accounts=booked_accounts,
         )
         db.flush()
         if txn and billed_before:
@@ -685,7 +1103,22 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
             restore_billed(db, txn.id, billed_before)
         db.refresh(bill)
 
-        if bill.balance_due == 0 and amount_paid >= bill.total:
+        # Its payments recognized the expense as the lines stood; rewrite that
+        # from the lines as they now stand (#483).
+        from app.services import cash_basis
+
+        cash_basis.recompute_bill_cash_lines(db, bill)
+
+        touched_pos = set()
+        for link, billed in retally.items():
+            poline = db.get(PurchaseOrderLine, link)
+            poline.billed_amount = billed
+            touched_pos.add(poline.purchase_order_id)
+        _resync_po_status(db, touched_pos)
+
+        # Net of retainage is what's payable, so a bill paid down to the held
+        # amount is PAID, not stuck PARTIAL (#553).
+        if bill.balance_due <= 0 and amount_paid >= _q(total - retainage_held):
             bill.status = BillStatus.PAID
         elif amount_paid > 0:
             bill.status = BillStatus.PARTIAL
@@ -698,7 +1131,12 @@ def update_bill(bill_id: int, data: BillUpdate, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(bill)
     resp = BillResponse.model_validate(bill)
+    DocumentTerms(db, "bill").fill(resp, bill)
     resp.vendor_name = vendor.name
+    resp.vendor_compliance = VendorCompliance(**vendor_compliance(vendor))
+    resp.warnings = stock_warnings + (
+        use_tax_rate_warnings(db, bill) if needs_repost else []
+    )
     return resp
 
 
@@ -726,6 +1164,22 @@ def void_bill(bill_id: int, db: Session = Depends(get_db)):
     # can be reversed into a locked period.
     check_closing_date(db, bill.date)
 
+    # The receipts still in stock come back out: past what is on hand, the
+    # void says so in the response, or is refused with the setting on, the
+    # way a sale past the stock is (W-67), before anything is written.
+    from app.routes.invoices.helpers import warn_or_refuse_shorts
+    from app.services.inventory_hooks import oversold_by_reversal
+
+    stock_warnings = warn_or_refuse_shorts(db, oversold_by_reversal(db, bill), "void")
+
+    # A bill the QuickBooks Online import carried onto 2000 with no posting:
+    # its balance moves off 2000 to QuickBooks' payable, so the A/P aging
+    # still equals 2000 (#713, as #704 does for a carried invoice)
+    from app.services.qbo_export_import import void_carried_payable_posting
+
+    void_carried_payable_posting(db, bill=bill)
+
+    reversal_id = None
     if bill.transaction_id:
         from app.models.transactions import TransactionLine
 
@@ -736,7 +1190,7 @@ def void_bill(bill_id: int, db: Session = Depends(get_db)):
         )
         reverse_lines = reversing_lines(original_lines)
         if reverse_lines:
-            create_journal_entry(
+            reversal_id = create_journal_entry(
                 db,
                 bill.date,
                 f"VOID Bill {bill.bill_number}",
@@ -745,27 +1199,55 @@ def void_bill(bill_id: int, db: Session = Depends(get_db)):
                 source_id=bill.id,
                 class_id=bill.class_id,
                 job_id=bill.job_id,
-            )
+            ).id
 
-    # Phase 11: reverse inventory receipts (the reversing JE already undoes
-    # the Inventory Asset side; we just need the movement rows)
-    from app.services.inventory_service import _append_movement
-    from app.models.items import MovementType as _MovementType
+    # Phase 11: the receipts come back out at the cost they went in at, one
+    # reversal per receipt naming it and linked to the reversing entry, which
+    # already undoes the Inventory side (#646; what the pool cannot absorb is
+    # posted by the hook, #647).
+    from app.services.inventory_hooks import reverse_receipts_for_bill
 
+    reverse_receipts_for_bill(
+        db,
+        bill,
+        source_type="bill_void",
+        txn_date=bill.date,
+        memo="VOID {receipt}",
+        transaction_id=reversal_id,
+    )
+
+    # Give the billed dollars back to the commitment this bill drew on, and
+    # reopen it (#553): the reversing JE above already backed out the A/P and
+    # any Retainage Payable (2050) credits.
+    touched_pos = set()
     for line in bill.lines:
-        if not line.item_id:
+        if not line.purchase_order_line_id:
             continue
-        item = db.query(Item).filter(Item.id == line.item_id).first()
-        if item and item.track_inventory and line.quantity > 0:
-            _append_movement(
-                db,
-                item,
-                _MovementType.VOID,
-                quantity=-Decimal(str(line.quantity)),
-                unit_cost=Decimal(str(line.rate)),
-                source_type="bill_void",
-                source_id=bill.id,
-                memo=f"VOID Bill {bill.bill_number}",
+        poline = db.get(PurchaseOrderLine, line.purchase_order_line_id)
+        if not poline:
+            continue
+        poline.billed_amount = _q(
+            max(
+                Decimal("0"),
+                Decimal(str(poline.billed_amount or 0))
+                - Decimal(str(line.amount or 0)),
+            )
+        )
+        touched_pos.add(poline.purchase_order_id)
+    _resync_po_status(db, touched_pos)
+
+    # A retainage-release bill (#555) gave the figure back to its commitment;
+    # voiding it (the reversing JE above already backed out the 2050/A-P split)
+    # restores the outstanding retainage on the commitment.
+    if (bill.retainage_released or Decimal("0")) > 0 and bill.po_id:
+        po = db.get(PurchaseOrder, bill.po_id)
+        if po is not None:
+            po.retainage_released = _q(
+                max(
+                    Decimal("0"),
+                    Decimal(str(po.retainage_released or 0))
+                    - Decimal(str(bill.retainage_released or 0)),
+                )
             )
 
     bill.status = BillStatus.VOID
@@ -773,6 +1255,9 @@ def void_bill(bill_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(bill)
     resp = BillResponse.model_validate(bill)
+    DocumentTerms(db, "bill").fill(resp, bill)
     if bill.vendor:
         resp.vendor_name = bill.vendor.name
+        resp.vendor_compliance = VendorCompliance(**vendor_compliance(bill.vendor))
+    resp.warnings = stock_warnings
     return resp

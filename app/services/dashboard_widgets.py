@@ -76,14 +76,36 @@ def receivables(db: Session) -> dict:
     # What customers owe net of the credits they hold (unapplied payments,
     # credit memos), in home currency: the A/R Aging total and account 1100.
     # Summing invoice balances alone read $782.13 against a balance sheet of
-    # $555.74 (explore 2.17.3, F17).
+    # $555.74 (explore 2.17.3, F17). The count is overdue invoices, the
+    # documents themselves, and the card's label says so (#943, the owner's
+    # call): a customer-named journal entry is in the total and on the A/R
+    # Aging card, not in this count.
     total = _ar_aging_totals(db)["total"]
     overdue = (
         db.query(func.count(Invoice.id))
         .filter(*_owing(), _past_due(Invoice.due_date))
         .scalar()
     )
-    return {"total": _f(total), "overdue_count": int(overdue or 0)}
+    # pledges apart from invoices (#952): a nonprofit's program-fee invoice
+    # is an Invoice on its own face, and only a flagged pledge is a Pledge,
+    # so the label names each kind it counts. Only a nonprofit has pledges
+    # (#960): any other company reads every invoice as an invoice, flag or
+    # not, as Books Check and the Overdue rows do.
+    from app.services.terminology import terms_from_db
+
+    pledges = 0
+    if terms_from_db(db).is_nonprofit:
+        pledges = (
+            db.query(func.count(Invoice.id))
+            .filter(*_owing(), _past_due(Invoice.due_date), Invoice.is_pledge.is_(True))
+            .scalar()
+        )
+    return {
+        "total": _f(total),
+        "overdue_count": int(overdue or 0),
+        "overdue_pledges": int(pledges or 0),
+        "overdue_invoices": int(overdue or 0) - int(pledges or 0),
+    }
 
 
 def overdue_invoices(db: Session) -> dict:
@@ -100,12 +122,18 @@ def overdue_invoices(db: Session) -> dict:
         .scalar()
     )
     today = date.today()
+    from app.services.donor_documents import document_label
+    from app.services.terminology import terms_from_db
+
+    t = terms_from_db(db)
     return {
         "count": int(count or 0),
         "items": [
             {
                 "id": i.id,
                 "invoice_number": i.invoice_number,
+                # the document's own face (#952): Invoice, Pledge, …
+                "label": document_label(i, t),
                 "customer": i.customer.name if i.customer else "",
                 "balance_due": _f(i.balance_due),
                 "days_overdue": (today - i.due_date).days if i.due_date else 0,
@@ -124,11 +152,15 @@ def active_customers(db: Session) -> dict:
 
 
 def payables(db: Session) -> dict:
-    total = (
-        db.query(func.coalesce(func.sum(Bill.balance_due), 0))
-        .filter(Bill.status.in_(OPEN_BILL))
-        .scalar()
-    )
+    # What is owed net of vendor credits and unapplied bill-payment balances:
+    # the A/P Aging report's TOTAL row, the same source the report page shows,
+    # so the card can't disagree with it. Summing raw Bill.balance_due ignored
+    # the credits the aging nets, reading high against a 2000 of less. The
+    # import is local because ap_aging_report lives in a route module (as
+    # _ar_aging_totals reaches ar_aging_report), which would otherwise cycle.
+    from app.routes.reports.payables_tax import ap_aging_report
+
+    total = ap_aging_report(db, date.today())["totals"]["total"]
     overdue = (
         db.query(func.count(Bill.id))
         .filter(*_bills_owing(), _past_due(Bill.due_date))
@@ -195,8 +227,20 @@ def _month_bounds(year: int, month: int) -> tuple[date, date]:
     return date(year, month, 1), date(year, month, monthrange(year, month)[1])
 
 
+# The card's caption in construction mode, where a WIP schedule can be posted.
+MONTHLY_REVENUE_WIP_NOTE = "Billed revenue by month; WIP adjustments are on the P&L"
+
+
 def monthly_revenue(db: Session) -> dict:
-    """Last 12 months of income from the ledger (not just invoices)."""
+    """Last 12 months of income from the ledger (not just invoices).
+
+    The WIP schedule's as-of entry, its next-day reversal and the voids of
+    both are left out (#805). The pair is right on a P&L by period, but on a
+    quick look at revenue by month it read as a rise one month and a fall
+    the next that nobody billed. A book with no WIP entry is unchanged."""
+    from app.services.jobs_service import not_wip_entry
+    from app.services.terminology import terms_from_db
+
     today = date.today()
     out = []
     for i in range(11, -1, -1):
@@ -215,19 +259,35 @@ def monthly_revenue(db: Session) -> dict:
             .join(Account, Account.id == TransactionLine.account_id)
             .filter(Transaction.date >= start, Transaction.date <= end)
             .filter(Account.account_type == AccountType.INCOME)
+            .filter(not_wip_entry())
             .scalar()
         )
-        out.append({"month": start.strftime("%b"), "year": year, "amount": _f(total)})
-    return {"months": out}
+        out.append(
+            {
+                "month": start.strftime("%b"),
+                "year": year,
+                "amount": float(_q(_money(total))),
+            }
+        )
+    data = {"months": out}
+    if terms_from_db(db).is_construction:
+        data["note"] = MONTHLY_REVENUE_WIP_NOTE
+    return data
 
 
 def recent_invoices(db: Session) -> dict:
+    from app.services.donor_documents import document_label
+    from app.services.terminology import terms_from_db
+
+    t = terms_from_db(db)
     rows = db.query(Invoice).order_by(Invoice.created_at.desc()).limit(5).all()
     return {
         "items": [
             {
                 "id": i.id,
                 "invoice_number": i.invoice_number,
+                # the document's own face (#958), as the Overdue rows carry
+                "label": document_label(i, t),
                 "customer": i.customer.name if i.customer else "",
                 "total": _f(i.total),
                 "balance_due": _f(i.balance_due),
@@ -302,15 +362,23 @@ def pnl_month(db: Session) -> dict:
 
 
 def pnl_ytd(db: Session) -> dict:
-    """Year-to-date income, expenses and net, plus the cumulative net
-    by month within the year (current month is month-to-date)."""
+    """Fiscal-year-to-date income, expenses and net, plus the cumulative net
+    by month within the fiscal year (current month is month-to-date). Follows
+    the first-month-of-fiscal-year setting (#444); a January start is the
+    calendar year and reads exactly as before."""
+    from app.services.fiscal_year import fiscal_year_bounds, fiscal_year_label
+
     today = date.today()
-    totals = _pl_for(db, date(today.year, 1, 1), today)
+    fy_start, fy_end = fiscal_year_bounds(db, today)
+    totals = _pl_for(db, fy_start, today)
 
     months = []
     running = 0.0
-    for m in range(1, today.month + 1):
-        start, end = _month_bounds(today.year, m)
+    year, month = fy_start.year, fy_start.month
+    while True:
+        start, end = _month_bounds(year, month)
+        if start > today:
+            break
         if end > today:
             end = today
         net = _pl_for(db, start, end)["net"]
@@ -318,8 +386,13 @@ def pnl_ytd(db: Session) -> dict:
         months.append(
             {"month": start.strftime("%b"), "net": net, "cumulative": running}
         )
+        if year == today.year and month == today.month:
+            break
+        month += 1
+        if month == 13:
+            month, year = 1, year + 1
     return {
-        "year": today.year,
+        "year": fiscal_year_label(fy_start, fy_end),
         "income": totals["income"],
         "expenses": totals["expenses"],
         "net": totals["net"],
@@ -519,6 +592,143 @@ def job_budget_vs_actual(db: Session) -> dict:
     }
 
 
+# ── construction tiles ───────────────────────────────────────────────────
+# A contractor's overview: what owners hold, what is held from subs, where
+# billing stands against the work done, what is left to earn and what is
+# committed to subs and suppliers. Each reads the report behind it as of
+# today (one run per page load, shared by the tiles that use it).
+
+
+def _cached(db: Session, key: str, build: Callable[[], dict]) -> dict:
+    """One run of a report per request: the session lives as long as the
+    request, so the tiles that read the same report share it."""
+    cache = db.info.setdefault("_dashboard_reports", {})
+    if key not in cache:
+        cache[key] = build()
+    return cache[key]
+
+
+def _retainage(db: Session) -> dict:
+    from app.services.retainage_report import retainage_report
+
+    return _cached(db, "retainage", lambda: retainage_report(db, date.today()))
+
+
+def _wip(db: Session) -> dict:
+    from app.services.job_reports import wip_schedule
+
+    return _cached(db, "wip", lambda: wip_schedule(db, date.today()))
+
+
+def _commitments(db: Session) -> dict:
+    from app.services.job_reports import commitment_status
+
+    return _cached(db, "commitments", lambda: commitment_status(db, date.today()))
+
+
+def _job_amounts(rows: list[dict], key: str) -> list[dict]:
+    """The jobs behind a tile's total, largest first: what the tile shows on
+    hover. A job at zero is left out."""
+    out = [
+        {"job_id": r["job_id"], "job": r["job_name"], "amount": _f(r[key])}
+        for r in rows
+        if r.get(key)
+    ]
+    out.sort(key=lambda r: -abs(r["amount"]))
+    return out
+
+
+def retainage_receivable(db: Session) -> dict:
+    """Retainage owners hold from us: account 1150 as of today, by job."""
+    data = _retainage(db)
+    jobs = [
+        {
+            "job_id": j["job_id"],
+            "job": j["job_name"],
+            "amount": j["receivable"]["outstanding"],
+        }
+        for j in data["jobs"]
+        if j["receivable"]["outstanding"]
+    ]
+    jobs.sort(key=lambda r: -abs(r["amount"]))
+    return {"total": data["totals"]["receivable"], "jobs": jobs, "as_of": data["as_of"]}
+
+
+def retainage_payable(db: Session) -> dict:
+    """Retainage we hold from subs: account 2050 as of today, by job."""
+    data = _retainage(db)
+    jobs = [
+        {
+            "job_id": j["job_id"],
+            "job": j["job_name"],
+            "amount": j["payable"]["outstanding"],
+        }
+        for j in data["jobs"]
+        if j["payable"]["outstanding"]
+    ]
+    jobs.sort(key=lambda r: -abs(r["amount"]))
+    return {"total": data["totals"]["payable"], "jobs": jobs, "as_of": data["as_of"]}
+
+
+def billing_position(db: Session) -> dict:
+    """Over- and under-billing from the WIP schedule as of today: billed
+    ahead of the work (a liability) and work done not yet billed (an asset)."""
+    wip = _wip(db)
+    over = _job_amounts(wip["rows"], "over_billing")
+    under = _job_amounts(wip["rows"], "under_billing")
+    return {
+        "over": wip["totals"]["over_billing"],
+        "under": wip["totals"]["under_billing"],
+        "over_jobs": over,
+        "under_jobs": under,
+        "as_of": wip["as_of"],
+    }
+
+
+def backlog(db: Session) -> dict:
+    """Revised contract less earned revenue on open jobs: the work still to
+    earn, from the WIP schedule as of today."""
+    wip = _wip(db)
+    return {
+        "total": wip["totals"]["backlog"],
+        "jobs": _job_amounts(wip["rows"], "backlog"),
+        "as_of": wip["as_of"],
+    }
+
+
+def committed_unbilled(db: Session) -> dict:
+    """What open commitments (subcontracts and POs) still have to bill, on
+    open jobs, from Commitment Status as of today."""
+    data = _commitments(db)
+    jobs = [
+        {
+            "job_id": j["job_id"],
+            "job": j["job_name"],
+            "amount": j["totals"]["remaining"],
+        }
+        for j in data["jobs"]
+        if j["totals"]["remaining"]
+    ]
+    jobs.sort(key=lambda r: -abs(r["amount"]))
+    return {"total": data["totals"]["remaining"], "jobs": jobs, "as_of": data["as_of"]}
+
+
+def books_check(db: Session) -> dict:
+    """Books Check as of today (#893): how many subledgers differ from their
+    control accounts and the sentence the card says, with the report's
+    address beside it."""
+    from app.services.books_check import books_check as run
+
+    data = run(db)
+    return {
+        "as_of": data["as_of"],
+        "differences": data["differences"],
+        "checked": data["checked"],
+        "summary": data["summary"],
+        "failing": [r["name"] for r in data["rows"] if r["status"] == "difference"],
+    }
+
+
 # ── registry ─────────────────────────────────────────────────────────────
 
 # id → (title, size, description, builder). Size is a layout hint the page
@@ -528,7 +738,7 @@ WIDGETS: dict[str, tuple[str, str, str, Callable[[Session], dict]]] = {
     "receivables": (
         "Total Receivables",
         "stat",
-        "Open invoice balances, with the overdue count",
+        "What customers owe (the A/R Aging total), with how many invoices are overdue",
         receivables,
     ),
     "overdue_invoices": (
@@ -546,7 +756,7 @@ WIDGETS: dict[str, tuple[str, str, str, Callable[[Session], dict]]] = {
     "payables": (
         "Total Payables",
         "stat",
-        "Open bill balances, with the overdue count",
+        "What is owed to vendors (the A/P Aging total), with how many bills are overdue",
         payables,
     ),
     "bank_balances": (
@@ -559,7 +769,7 @@ WIDGETS: dict[str, tuple[str, str, str, Callable[[Session], dict]]] = {
     "monthly_revenue": (
         "Monthly Revenue",
         "half",
-        "Income from the ledger, last 12 months",
+        "Billed revenue by month, last 12 months",
         monthly_revenue,
     ),
     "recent_invoices": (
@@ -616,10 +826,62 @@ WIDGETS: dict[str, tuple[str, str, str, Callable[[Session], dict]]] = {
         "Active jobs ranked by projected variance",
         job_budget_vs_actual,
     ),
+    "retainage_receivable": (
+        "Retainage Owed to Me",
+        "stat",
+        "Retainage owners hold from you (1150), by job",
+        retainage_receivable,
+    ),
+    "retainage_payable": (
+        "Retainage I Owe",
+        "stat",
+        "Retainage you hold from subs (2050), by job",
+        retainage_payable,
+    ),
+    "billing_position": (
+        "Over / Under Billed",
+        "stat",
+        "Billed ahead of the work, and work done not yet billed, from the WIP schedule",
+        billing_position,
+    ),
+    "backlog": (
+        "Backlog",
+        "stat",
+        "Revised contract less earned revenue on open jobs",
+        backlog,
+    ),
+    "committed_unbilled": (
+        "Committed, Not Yet Billed",
+        "stat",
+        "What open subcontracts and purchase orders still have to bill",
+        committed_unbilled,
+    ),
+    "books_check": (
+        "Books Check",
+        "half",
+        "Whether every subledger agrees with its control account today",
+        books_check,
+    ),
+}
+
+# Cards only a construction company is offered.
+CONSTRUCTION_ONLY = (
+    "retainage_receivable",
+    "retainage_payable",
+    "billing_position",
+    "backlog",
+    "committed_unbilled",
+)
+
+# A contractor's receivables and payables leave retainage out (it sits on 1150
+# and 2050, which the next tiles show), so the titles say so.
+CONSTRUCTION_TITLES = {
+    "Total Receivables": "Total Receivables (excl. retainage)",
+    "Total Payables": "Total Payables (excl. retainage)",
 }
 
 # The order and set a company gets before anyone customises anything —
-# the pre-2.8 overview, exactly.
+# the pre-2.8 overview, then the Books Check card (#893).
 DEFAULT_LAYOUT = [
     "receivables",
     "overdue_invoices",
@@ -630,6 +892,7 @@ DEFAULT_LAYOUT = [
     "monthly_revenue",
     "recent_invoices",
     "recent_payments",
+    "books_check",
 ]
 
 
@@ -645,12 +908,36 @@ NONPROFIT_DEFAULT_LAYOUT = [
     "pnl_month",
     "cash_position",
     "job_budget_vs_actual",
+    "books_check",
+]
+
+
+# What a contractor sees first: the money in and out, the retainage on both
+# sides, where billing stands against the work, the backlog and what is
+# committed to subs, then the classic overview.
+CONSTRUCTION_DEFAULT_LAYOUT = [
+    "receivables",
+    "payables",
+    "retainage_receivable",
+    "retainage_payable",
+    "billing_position",
+    "backlog",
+    "committed_unbilled",
+    "overdue_invoices",
+    "bank_balances",
+    "ar_aging",
+    "monthly_revenue",
+    "recent_invoices",
+    "recent_payments",
+    "books_check",
 ]
 
 
 def default_layout(t=None) -> list[str]:
     if t is not None and t.is_nonprofit:
         return list(NONPROFIT_DEFAULT_LAYOUT)
+    if t is not None and t.is_construction:
+        return list(CONSTRUCTION_DEFAULT_LAYOUT)
     return list(DEFAULT_LAYOUT)
 
 
@@ -660,9 +947,30 @@ def catalog(t=None) -> list[dict]:
         from app.services.terminology import Terms
 
         t = Terms()
+    construction = t.is_construction
+
+    def describe(wid, desc):
+        text = t.text(desc)
+        if wid == "receivables" and t.is_nonprofit:
+            # the card counts pledges and program-fee invoices both (#952,
+            # #969, #983); the vocabulary alone would call them all pledges
+            text = text.replace(
+                "how many pledges are overdue",
+                "how many pledges and invoices are overdue",
+            )
+        return text
+
     return [
-        {"id": wid, "title": t(title), "size": size, "description": t.text(desc)}
+        {
+            "id": wid,
+            "title": t(
+                CONSTRUCTION_TITLES.get(title, title) if construction else title
+            ),
+            "size": size,
+            "description": describe(wid, desc),
+        }
         for wid, (title, size, desc, _) in WIDGETS.items()
+        if construction or wid not in CONSTRUCTION_ONLY
     ]
 
 

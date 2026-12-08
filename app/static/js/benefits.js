@@ -28,14 +28,11 @@ const BenefitsPage = {
         } catch (err) { body = `<div class="empty-state"><p>${escapeHtml(err.message)}</p></div>`; }
         return `
             <div class="page-header">
-                <h2>Benefits & Deductions</h2>
+                <div style="display:flex; gap:4px; align-items:center;"><h2>Benefits & Deductions</h2>${hint(`A benefit is a code with a rule. Pre-tax codes apply in sequence order and each one changes the taxable base for the next.
+                Rates are dated and resolve against the pay-period end date; processed pay runs keep the rules they used.
+                Garnishments live on the <a href="#/hr/deductions">Garnishments</a> page.`, 'Benefits & Deductions')}</div>
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">${tabs}</div>
             </div>
-            <p style="font-size:12px;color:var(--gray-400);margin:0 0 12px;">
-                A benefit is a code with a rule. Pre-tax codes apply in sequence order and each one changes the taxable base for the next.
-                Rates are dated and resolve against the pay-period end date; processed pay runs keep the rules they used.
-                Garnishments live on the <a href="#/hr/deductions">Garnishments</a> page.
-            </p>
             <div id="benefits-body">${body}</div>`;
     },
 
@@ -53,7 +50,7 @@ const BenefitsPage = {
     _acctOptions(accounts, selected, types) {
         const list = types ? accounts.filter(a => types.includes(a.account_type)) : accounts;
         return '<option value="">— none —</option>' + list.map(a =>
-            `<option value="${a.id}" ${String(a.id) === String(selected || '') ? 'selected' : ''}>${escapeHtml(a.account_number || '')} ${escapeHtml(a.name)}</option>`).join('');
+            `<option value="${a.id}" ${String(a.id) === String(selected || '') ? 'selected' : ''}>${accountLabel(a, null, ' ')}</option>`).join('');
     },
 
     // ------------------------------------------------------------------ codes
@@ -77,7 +74,7 @@ const BenefitsPage = {
             <td>${escapeHtml(c.calc_method)}${c.employer_calc_method ? ` / ${escapeHtml(c.employer_calc_method)}` : ''}</td>
             <td style="font-size:12px;">${c.category === 'pretax' ? ['reduces_federal', 'reduces_state', 'reduces_fica'].filter(k => c[k]).map(k => k.replace('reduces_', '')).join(', ') || 'none' : '—'}</td>
             <td>${BenefitsPage._fmtRate(c)}</td>
-            <td>${c.burden_routing === 'job_burden' ? 'job burden' : 'fringe pool'}${c.tracks_balance ? ' · balance' : ''}</td>
+            <td>${c.burden_routing === 'job_burden' ? Terms.text('job burden') : 'fringe pool'}${c.tracks_balance ? ' · balance' : ''}</td>
             <td class="actions">
                 <button class="btn btn-sm btn-secondary" onclick="BenefitsPage.showCodeForm(${c.id})">Edit</button>
                 <button class="btn btn-sm btn-secondary" onclick="BenefitsPage.showRates(${c.id})">Rates</button>
@@ -131,7 +128,7 @@ const BenefitsPage = {
                     <div class="form-group"><label>Employee calc method</label>${sel('calc_method', methods, c.calc_method)}</div>
                     <div class="form-group"><label>Employer calc method</label>${sel('employer_calc_method', [['', 'Same as employee'], ...methods, ['match_percent', 'Match % of employee contribution']], c.employer_calc_method || '')}</div>
                     <div class="form-group"><label>Sequence (pre-tax order)</label><input name="sequence" type="number" value="${c.sequence}"></div>
-                    <div class="form-group"><label>Burden routing (job costing)</label>${sel('burden_routing', [['fringe_pool', 'Fringe pool (stay in expense)'], ['job_burden', 'Distribute to jobs as labor burden']], c.burden_routing)}</div>
+                    <div class="form-group"><label>${Terms.text('Burden routing (job costing)')}</label>${sel('burden_routing', [['fringe_pool', 'Fringe pool (stay in expense)'], ['job_burden', Terms.text('Distribute to jobs as labor burden')]], c.burden_routing)}</div>
                     <div class="form-group"><label>Expense account (employer side)</label><select name="expense_account_id">${BenefitsPage._acctOptions(accounts, c.expense_account_id, ['expense', 'cogs'])}</select></div>
                     <div class="form-group"><label>Liability account</label><select name="liability_account_id">${BenefitsPage._acctOptions(accounts, c.liability_account_id, ['liability'])}</select></div>
                     <div class="form-group"><label>Remittance vendor</label><select name="remittance_vendor_id"><option value="">— none —</option>${vendors.map(v => `<option value="${v.id}" ${String(v.id) === String(c.remittance_vendor_id || '') ? 'selected' : ''}>${escapeHtml(v.name)}</option>`).join('')}</select></div>
@@ -277,9 +274,8 @@ const BenefitsPage = {
         </tr>`).join('');
         return `
             <div style="margin-bottom:12px;"><button class="btn btn-primary" onclick="BenefitsPage.showGroupForm()">+ Add Group</button></div>
-            <p style="font-size:12px;color:var(--gray-400);">A group is a template: every employee in it gets the group's codes. An enrollment on the employee overrides the group for that code.</p>
             <div class="table-container"><table>
-                <thead><tr><th scope="col">Group</th><th scope="col">Codes</th><th scope="col" class="amount">Members</th><th scope="col">Actions</th></tr></thead>
+                <thead><tr><th scope="col">Group ${hint("A group is a template: every employee in it gets the group's codes. An enrollment on the employee overrides the group for that code.", 'Group')}</th><th scope="col">Codes</th><th scope="col" class="amount">Members</th><th scope="col">Actions</th></tr></thead>
                 <tbody>${rows || '<tr><td colspan="4" style="text-align:center;color:var(--gray-400);">No groups yet</td></tr>'}</tbody>
             </table></div>`;
     },

@@ -44,13 +44,35 @@
  *     "inline" wouldn't help) is read straight off disk by Python and
  *     copied to the user's Downloads folder, since the desktop app and
  *     the file are already on the same machine.
- *   - An HTML response (print-preview pages) is handed to
- *     open_document_html(), which opens it in a new native window via
- *     pywebview's html= parameter.
+ *   - A print or print-preview sheet (a GET under /api/ ending in /print
+ *     or /print-preview) opens at a real address (#823): this page asks
+ *     the server for a one-time token (POST /api/print-tokens, under this
+ *     page's own sign-in, which the sheet inherits), and
+ *     open_document_url() opens http://127.0.0.1:<port>/print/<token> in a
+ *     new native window. The token is the permission, so the window needs
+ *     no cookie (the failure of attempt 2 above); it serves once, within a
+ *     minute. The print dialog's footer then prints that short address and
+ *     the sheet's title, not the data: string an html= window has, and
+ *     relative links and assets in the sheet resolve as in a browser.
+ *   - On a Mac a document's Print (a /print-preview sheet: an invoice, an
+ *     estimate, a bill, Print all) and a report's Print (a /print sheet
+ *     with its PDF beside it, #1040) print the PDF instead
+ *     (#1030): WebKit ignores the footer's keep-together rules, so a
+ *     document ending near a sheet's foot printed one more sheet with only
+ *     its footer, or nothing; WeasyPrint's PDF is right. The PDF is at the
+ *     sheet's address with /pdf for /print-preview, and
+ *     print_document_pdf() opens the Mac's print panel on it. Windows and
+ *     Linux print the sheet as before (Chromium honours the rules).
+ *   - Any other HTML response, or a sheet whose address cannot be made, is
+ *     handed to open_document_html(), which opens it in a new native
+ *     window via pywebview's html= parameter.
  *   - A PDF response is base64-encoded and handed to open_document_pdf(),
  *     which saves it under Documents/SlowBooks Pro and opens it from there
  *     (file:// needs no auth at all) in a window of its own, under a
  *     toolbar with Open in <the PDF app> and Show in folder.
+ *
+ * Ctrl + / Ctrl - / Ctrl 0 (Cmd on a Mac) and Ctrl + wheel step the Text
+ * size setting from here too (text_size.js; see zoomKey below).
  *
  * In a normal browser this file is a no-op, but for
  * window.SlowbooksDesktop.saveFile(), which answers false there.
@@ -143,7 +165,84 @@
         }
         return true;
     }
-    window.SlowbooksDesktop = { saveFile: saveFile };
+    // Ctrl + / Ctrl - / Ctrl 0 (Cmd on a Mac) change the text size.
+    // pywebview's zoomable=True (desktop_launcher.py) only turns on Ctrl +
+    // wheel: the Windows release build switches WebView2's browser
+    // accelerator keys off, which takes the zoom keys with it, and WKWebView
+    // on a Mac has no zoom keys at all. They step through the Text size
+    // setting's four sizes (text_size.js, #717), the one setting Settings →
+    // My Preferences sets too, so there are not two zooms that multiply.
+    // The size is kept per computer and applied from <head> on every page,
+    // in a browser too; only the keys and the wheel are the desktop's.
+    // A document window (print preview, PDF) is its own page with no shim,
+    // so only pywebview's own wheel zoom reaches it.
+    function textSize() {
+        return window.SlowbooksTextSize || null;
+    }
+
+    function readZoom() {
+        const sizes = textSize();
+        return sizes ? sizes.read() : 100;
+    }
+
+    function applyZoom(size) {
+        const sizes = textSize();
+        return sizes ? sizes.apply(size) : 100;
+    }
+
+    function stepZoom(direction) {
+        const sizes = textSize();
+        if (!sizes) return 100;
+        return direction === 0 ? sizes.apply(100) : sizes.step(direction);
+    }
+
+    // The keydown handler: true when the key was a zoom key and taken. Only
+    // those combos are prevented; Ctrl+= in a text box zooms like anywhere
+    // else, and every other key (Ctrl+S, Ctrl+K, plain typing) passes.
+    function zoomKey(e) {
+        if (!(e.ctrlKey || e.metaKey) || e.altKey || !inDesktopShell()) return false;
+        let direction;
+        if (e.key === '=' || e.key === '+' || e.code === 'NumpadAdd') direction = 1;
+        else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') direction = -1;
+        else if (e.key === '0') direction = 0;
+        else return false;
+        e.preventDefault();
+        stepZoom(direction);
+        return true;
+    }
+    document.addEventListener('keydown', zoomKey, true);
+
+    // Ctrl + wheel (Cmd on a Mac) steps the same size. pywebview's
+    // zoomable=True gives WebView2 its own Ctrl + wheel, which zooms the
+    // view without touching the setting, and the Cocoa backend never
+    // reads the flag at all (2.30.0 gate NEW-186), so the shim takes the
+    // wheel on both: one notch (a wheel's 100, or a trackpad's run of
+    // small deltas adding up to it) is one size, and the size is kept
+    // like the keys'. preventDefault keeps WebView2's own zoom out of it.
+    let wheelRun = 0;
+    function zoomWheel(e) {
+        if (!(e.ctrlKey || e.metaKey) || !inDesktopShell()) return false;
+        e.preventDefault();
+        wheelRun += e.deltaY || 0;
+        if (Math.abs(wheelRun) < 50) return true;
+        const direction = wheelRun < 0 ? 1 : -1;
+        wheelRun = 0;
+        stepZoom(direction);
+        return true;
+    }
+    document.addEventListener('wheel', zoomWheel, { capture: true, passive: false });
+
+    window.SlowbooksDesktop = {
+        saveFile: saveFile,
+        // the print sheet a URL names, as POST /api/print-tokens takes it,
+        // or null (#823)
+        printSheet: printSheet,
+        // whether this page is in the desktop window: there Ctrl+F (⌘F)
+        // finds with the app's search, there being no browser find bar
+        // to fall through to (#695)
+        inShell: inDesktopShell,
+        zoom: { handle: zoomKey, wheel: zoomWheel, apply: applyZoom, read: readZoom },
+    };
 
     // Backups download URLs are handled by save_backup_file() instead of a
     // fetch (see module docstring) -- matched here so the click handler can
@@ -161,7 +260,102 @@
         return m ? decodeURIComponent(m[1]) : null;
     }
 
+    // A print sheet of this app: the server makes one-time addresses for
+    // these and nothing else (app/routes/print_tokens.py). A check prints
+    // as a PDF on the stock, so /api/checks/print takes the PDF path.
+    const PRINT_SHEET_RE = /^\/api(\/[A-Za-z0-9_-]+)+\/(print|print-preview)$/;
+    function printSheet(url) {
+        try {
+            const u = new URL(url, window.location.href);
+            if (!PRINT_SHEET_RE.test(u.pathname) || /^\/api\/checks\//.test(u.pathname)) return null;
+            return { path: u.pathname, query: u.search.replace(/^\?/, '') };
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Open a print sheet at its one-time address (#823). True when the
+    // window opened; false sends the caller down the fetch path, which
+    // opens the sheet as before or says what refused it.
+    async function openPrintAddress(url) {
+        const api = window.pywebview && window.pywebview.api;
+        const sheet = printSheet(url);
+        if (!sheet || !api || !api.open_document_url) return false;
+        let data;
+        try {
+            const res = await fetch('/api/print-tokens', {
+                method: 'POST',
+                credentials: 'same-origin',
+                headers: { 'Content-Type': 'application/json', 'X-Slowbooks-Desktop': '1' },
+                body: JSON.stringify(sheet),
+            });
+            if (!res.ok) return false;
+            data = await res.json();
+        } catch (e) {
+            return false;
+        }
+        if (!data || !data.token) return false;
+        const address = window.location.origin + '/print/' + encodeURIComponent(data.token);
+        let result;
+        try {
+            result = await api.open_document_url('SlowBooks Pro 2026', address);
+        } catch (e) {
+            return false;
+        }
+        return !!(result && result.success);
+    }
+
+    // On a Mac a document's Print prints its saved PDF (#1030): WebKit ignores
+    // break-before: avoid and break-inside: avoid, so a document whose last
+    // rows ended near a sheet's foot printed one more sheet carrying only
+    // its footer, or nothing (2.32.0 gate, NEW-255); the PDF, drawn by
+    // WeasyPrint, keeps the footer with the block before it. Every
+    // /print-preview sheet has its PDF at /pdf with the same query, and so
+    // has every report's /print (#1040: a customer statement prints by a
+    // report's path, and still printed a blank sheet). A sheet with no PDF
+    // beside it (the Budgets sheets) answers no PDF and prints as before.
+    // True when the panel opened; false and the sheet prints as before,
+    // which is also how Windows and Linux print (the bridge answers
+    // unsupported there, and the PDF is never fetched for them).
+    const IS_MAC = /Mac/.test(navigator.platform || '') || /Macintosh/.test(navigator.userAgent || '');
+    function documentPdfUrl(url) {
+        const sheet = printSheet(url);
+        if (!sheet) return null;
+        return sheet.path.replace(/\/(print-preview|print)$/, '/pdf') + (sheet.query ? '?' + sheet.query : '');
+    }
+    async function printDocumentPdf(url) {
+        const api = window.pywebview && window.pywebview.api;
+        if (!IS_MAC || !api || !api.print_document_pdf) return false;
+        const pdfUrl = documentPdfUrl(url);
+        if (!pdfUrl) return false;
+        let response;
+        try {
+            response = await fetch(pdfUrl, {
+                credentials: 'same-origin',
+                headers: { 'X-Slowbooks-Desktop': '1' },
+            });
+        } catch (e) {
+            return false;
+        }
+        const type = (response.headers.get('Content-Type') || '').toLowerCase();
+        if (!response.ok || !type.includes('pdf')) return false;
+        const title = filenameFromDisposition(response.headers.get('Content-Disposition') || '', 'document.pdf');
+        let result;
+        try {
+            result = await api.print_document_pdf(title, arrayBufferToBase64(await response.arrayBuffer()));
+        } catch (e) {
+            return false;
+        }
+        if (result && result.success) return true;
+        if (result && result.error && !result.unsupported && typeof toast === 'function') {
+            toast('Could not print the PDF: ' + result.error, 'error');
+        }
+        return false;
+    }
+
     async function openSameOriginUrl(url) {
+        if (await printDocumentPdf(url)) return;
+        if (await openPrintAddress(url)) return;
         let response;
         try {
             response = await fetch(url, {
@@ -236,7 +430,8 @@
             return;
         }
 
-        // Anything else (print-preview HTML, etc.)
+        // Anything else: an HTML page with no one-time address (see
+        // openPrintAddress), shown from the HTML in hand
         const html = await response.text();
         if (window.pywebview && window.pywebview.api && window.pywebview.api.open_document_html) {
             await window.pywebview.api.open_document_html('Open Accounting Canada', html);
@@ -294,6 +489,18 @@
     // path below.
     document.addEventListener('click', function (e) {
         if (!inDesktopShell()) return;
+        // A mailto: link (Contact support's Send) is the mail program's,
+        // not the web view's: WebView2 hands the scheme to Windows, but
+        // WKWebView can't load it and pywebview's delegate lets it drop
+        // (2.30.0 gate NEW-185), so the launcher bridge opens it.
+        const mail = e.target && e.target.closest
+            ? e.target.closest('a[href^="mailto:"]')
+            : null;
+        if (mail && window.pywebview && window.pywebview.api && window.pywebview.api.open_external) {
+            e.preventDefault();
+            window.pywebview.api.open_external(mail.href);
+            return;
+        }
         const a = e.target && e.target.closest
             ? e.target.closest('a[target="_blank"], a[download]')
             : null;

@@ -64,7 +64,7 @@ function page(files, extras) {
     openModal() {}, closeModal() {},
     App: { setStatus() {}, navigate() {}, refresh() {} },
     T: (s) => s,
-    Terms: { text: (s) => s, isNonprofit: () => false },
+    Terms: { text: (s) => s, isNonprofit: () => false, isConstruction: () => false },
     formatCurrency: (n) => '$' + Number(n || 0).toFixed(2),
     formatDate: (s) => s,
   }, extras || {});
@@ -117,9 +117,36 @@ const scenarios = {
     await p.get('ExpensesPage').uploadAttachment(1);
     return last(p.toasts);
   },
+  // a card charge's Files (#796)
+  async 'cc_charges.js attachment'() {
+    const p = page(['app/static/js/cc_charges.js']);
+    await p.get('CCChargesPage').uploadAttachment(1);
+    return last(p.toasts);
+  },
   async 'journal.js attachment'() {
     const p = page(['app/static/js/journal.js']);
     await p.get('JournalPage').uploadAttachment(1);
+    return last(p.toasts);
+  },
+  // a field ticket's photo of the signed paper (construction)
+  async 'field_tickets.js attachment'() {
+    const p = page(['app/static/js/field_tickets.js']);
+    await p.get('FieldTickets').upload(1);
+    return last(p.toasts);
+  },
+  // the Accountant's Copy (#346): the copy opened, the changes file previewed
+  async 'companies.js open accountant\'s copy'() {
+    const p = page(['app/static/js/companies.js']);
+    await p.get('CompaniesPage').openCopy({
+      preventDefault() {},
+      target: { file: { files: [{ name: 'books.sbacopy' }] }, passphrase: { value: 'passphrase' } },
+    });
+    return last(p.toasts);
+  },
+  async 'companies.js accountant\'s changes'() {
+    const p = page(['app/static/js/companies.js']);
+    p.ctx.document.querySelector = () => ({ file: { files: [{ name: 'changes.sbchanges' }] } });
+    await p.get('CompaniesPage').previewChanges({ preventDefault() {} });
     return last(p.toasts);
   },
   async 'employees.js dropped document'() {
@@ -140,6 +167,11 @@ const scenarios = {
   async 'iif.js export'() {
     const p = page(['app/static/js/iif.js']);
     await p.get('IIFPage')._download('/api/iif/export/all', 'slowbooks_export.iif');
+    return last(p.toasts);
+  },
+  async 'payroll.js direct deposit file'() {
+    const p = page(['app/static/js/payroll.js']);
+    await p.get('PayrollPage').downloadDirectDeposit(1);
     return last(p.toasts);
   },
   async 'iif.js validate'() {

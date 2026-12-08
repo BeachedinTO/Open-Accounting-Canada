@@ -2,13 +2,16 @@ import json
 from datetime import date
 from decimal import Decimal
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Query
 from sqlalchemy.orm import Session, joinedload
 
+from app.services.terminology import said
 from app.database import get_db
 from app.routes._helpers import clamp_pagination
 from app.routes.payroll._router import router
-from app.routes.payroll.ytd import _ytd_supplemental, employee_ytd
+from app.services.account_label import label_for
+from app.services.direct_deposit import pays_by_direct_deposit
+from app.routes.payroll.ytd import _ytd_supplemental, employee_ytd, wage_base_ytd
 from app.models.payroll import (
     PayRun,
     PayStub,
@@ -22,7 +25,20 @@ from app.models.deductions import GarnishmentOrder
 from app.models.accounts import Account
 from app.schemas.payroll import PayRunCreate, PayRunResponse
 from app.schemas.deductions import GrossUpRequest, GrossUpResponse
-from app.services.payroll_service import _q, calculate_withholdings
+from app.services.payroll_accounts import PayrollAccountProblem, posting_accounts
+from app.services.payroll_service import (
+    META_TABLES_YEAR,
+    TABLES_YEAR,
+    _q,
+    calculate_withholdings,
+    has_tables,
+    legacy_tables_note,
+    tables_year_note,
+    tables_year_refusal,
+    wage_base_note,
+)
+from app.services.state_tax.wa import salaried_lni_hours
+from app.services.state_tax import employer_share
 from app.services.accounting import create_journal_entry
 from app.services.garnishment import (
     GarnishmentSpec,
@@ -35,11 +51,76 @@ from app.services.state_tax.reciprocity import withholding_state
 from app.services import benefits_engine
 
 
+def _stub_detail(stub) -> dict:
+    try:
+        data = json.loads(stub.detail_json or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def stub_notes(stub) -> list[str]:
+    """The sentences a stub carries about how it was figured ("work state
+    missing", the salaried L&I hours): its detail's ``note:`` entries."""
+    return [str(v) for k, v in _stub_detail(stub).items() if str(k).startswith("note:")]
+
+
+def _stub_states(stub) -> set[str]:
+    """The work state and the withholding state a stub was figured in."""
+    work = (stub.work_state or "").strip().upper()
+    if not work:
+        return set()
+    emp = stub.employee
+    wh = withholding_state(work, emp.residence_state if emp else None) or work
+    return {work, wh.strip().upper()}
+
+
+def _tables_notes(run: PayRun) -> list[str]:
+    """What a run says about the year of the tables it was figured with: a
+    state with no tables of the pay date's year (#818), or a run figured
+    before per-year tables, which used 2026's whatever its date."""
+    if not run.pay_date:
+        return []
+    year = run.pay_date.year
+    if run.stubs and not any(META_TABLES_YEAR in _stub_detail(s) for s in run.stubs):
+        note = legacy_tables_note(year)
+        return [note] if note else []
+    states: set[str] = set()
+    for stub in run.stubs:
+        states |= _stub_states(stub)
+    note = tables_year_note(year, states)
+    return [note] if note else []
+
+
+# The stub detail key of the sentence saying whether the work state's
+# paid-leave employer share applied as the agency determined (#825).
+EMPLOYER_SHARE_NOTE = "note:employer_share"
+
+
+def _run_notes(run: PayRun) -> list[str]:
+    """The run's own sentences, once each: which paid-leave employer share
+    applied by the company's setting, and why (#825)."""
+    notes: list[str] = []
+    for stub in run.stubs:
+        note = _stub_detail(stub).get(EMPLOYER_SHARE_NOTE)
+        if note and str(note) not in notes:
+            notes.append(str(note))
+    return notes
+
+
 def _with_employee_names(run: PayRun) -> PayRunResponse:
     resp = PayRunResponse.model_validate(run)
+    # a run's tables note is on it wherever it is read, not only in the
+    # answer to its creation (2.31.3 gate, note A)
+    notes = _tables_notes(run)
+    if notes:
+        resp.warnings = notes
+    resp.notes = _run_notes(run)
     for stub_resp, stub in zip(resp.stubs, run.stubs):
+        stub_resp.notes = stub_notes(stub)
         if stub.employee:
             stub_resp.employee_name = stub.employee.full_name
+            stub_resp.direct_deposit = pays_by_direct_deposit(stub.employee)
     return resp
 
 
@@ -48,7 +129,11 @@ def list_pay_runs(skip: int = 0, limit: int = 200, db: Session = Depends(get_db)
     skip, limit = clamp_pagination(skip, limit, max_limit=500)
     runs = (
         db.query(PayRun)
-        .options(joinedload(PayRun.stubs).joinedload(PayStub.employee))
+        .options(
+            joinedload(PayRun.stubs)
+            .joinedload(PayStub.employee)
+            .selectinload(Employee.bank_accounts)
+        )
         .order_by(PayRun.pay_date.desc(), PayRun.id.desc())
         .offset(skip)
         .limit(limit)
@@ -61,7 +146,11 @@ def list_pay_runs(skip: int = 0, limit: int = 200, db: Session = Depends(get_db)
 def get_pay_run(run_id: int, db: Session = Depends(get_db)):
     run = (
         db.query(PayRun)
-        .options(joinedload(PayRun.stubs).joinedload(PayStub.employee))
+        .options(
+            joinedload(PayRun.stubs)
+            .joinedload(PayStub.employee)
+            .selectinload(Employee.bank_accounts)
+        )
         .filter(PayRun.id == run_id)
         .first()
     )
@@ -166,6 +255,20 @@ def _unapproved_time(db: Session, employee_id: int, start: date, end: date):
     return len(waiting), _q(hours)
 
 
+def _entered_hours(stub_input) -> tuple[Decimal, Decimal, Decimal]:
+    """(regular, overtime, double-time) hours typed on a stub: regular is
+    regular_hours when given, else hours less the overtime and double time."""
+    ot = Decimal(str(stub_input.overtime_hours or 0))
+    dt = Decimal(str(stub_input.doubletime_hours or 0))
+    if stub_input.regular_hours is not None:
+        reg = Decimal(str(stub_input.regular_hours))
+    else:
+        reg = Decimal(str(stub_input.hours or 0)) - ot - dt
+    if reg < 0:
+        reg = Decimal("0")
+    return reg, ot, dt
+
+
 def _entries(count: int) -> str:
     return f"{count} time entry" if count == 1 else f"{count} time entries"
 
@@ -176,7 +279,7 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
         run_type = PayRunType(data.run_type)
     except ValueError:
         raise HTTPException(
-            status_code=400, detail=f"Invalid run_type: {data.run_type}"
+            status_code=400, detail=said("Invalid run_type: {}", data.run_type)
         )
     if not data.stubs:
         # A run with nobody on it used to be a 201 that paid no one. An
@@ -202,6 +305,13 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
             ),
         )
 
+    # every table is the pay date's year's (#818): a year SlowBooks keeps
+    # none for is refused before anything is written
+    if not has_tables(data.pay_date.year):
+        raise HTTPException(
+            status_code=422, detail=tables_year_refusal(data.pay_date.year)
+        )
+
     run = PayRun(
         period_start=data.period_start,
         period_end=data.period_end,
@@ -212,6 +322,24 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
     db.flush()
 
     year = data.pay_date.year
+    # the company's active employees, for the state leave programs whose
+    # employer share applies from a headcount: Paid Leave Oregon counts every
+    # employee (25+), WA PFML the employees working in Washington (50+)
+    active = db.query(Employee).filter(Employee.is_active.is_(True)).all()
+    employee_count = len(active)
+    state_counts: dict[str, int] = {}
+    for e in active:
+        # the employee's work state, read as the stub reads it; a blank one
+        # counts toward no state (it was counted as Washington, #818)
+        code = (e.work_state or "").strip().upper()
+        if code:
+            state_counts[code] = state_counts.get(code, 0) + 1
+    # the employer share as the agency determined it, per state (#825):
+    # yes, no, or the headcount above (the default)
+    share_settings = {
+        code: employer_share.setting_value(db, code) for code in employer_share.PROGRAMS
+    }
+    share_warnings: dict[str, str] = {}
     total_gross = total_taxes = total_net = total_employer = Decimal("0")
     total_employer_benefits = Decimal("0")
     period = f"{data.period_start} to {data.period_end}"
@@ -221,6 +349,7 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
     # unapproved beside approved time is paid later; the run says so.
     refused: list[str] = []
     warnings: list[str] = []
+    states_used: set[str] = set()
 
     for stub_input in data.stubs:
         emp = db.query(Employee).filter(Employee.id == stub_input.employee_id).first()
@@ -240,6 +369,9 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
             # Bug 3 fix: divide by the employee's actual pay frequency, not a
             # hardcoded 26.
             gross = rate / periods_per_year(emp.pay_frequency)
+            # hours entered on a salaried stub do not change its pay; they
+            # are the hours worked, which Washington L&I is figured on (#826)
+            reg, ot, dt = _entered_hours(stub_input)
         else:
             if stub_input.use_time_entries:
                 entries = (
@@ -263,14 +395,7 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
                     db, emp.id, data.period_start, data.period_end
                 )
             else:
-                ot = Decimal(str(stub_input.overtime_hours or 0))
-                dt = Decimal(str(stub_input.doubletime_hours or 0))
-                if stub_input.regular_hours is not None:
-                    reg = Decimal(str(stub_input.regular_hours))
-                else:
-                    reg = Decimal(str(stub_input.hours or 0)) - ot - dt
-                if reg < 0:
-                    reg = Decimal("0")
+                reg, ot, dt = _entered_hours(stub_input)
             gross = reg * rate + ot * rate * Decimal("1.5") + dt * rate * Decimal("2")
 
         gross = _q(gross)
@@ -327,14 +452,58 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
 
         # Multi-state: per-stub work location, with reciprocity deciding which
         # state's income tax is actually withheld.
-        work_state = (stub_input.work_state or emp.work_state or "WA").upper()
-        wh_state = withholding_state(work_state, emp.residence_state)
+        work_state = (stub_input.work_state or emp.work_state or "").strip().upper()
+        stub_notes_: dict[str, str] = {}
+        if work_state:
+            wh_state = withholding_state(work_state, emp.residence_state)
+        else:
+            # a blank work state is no state: nothing is counted or charged
+            # for it, and the run and the stub say so (#818)
+            wh_state = None
+            missing = (
+                f"{name}: work state missing. No state income tax, leave "
+                "premiums, L&I or state unemployment were figured. Set the "
+                "work state on the employee and run the stub again."
+            )
+            warnings.append(missing)
+            stub_notes_["note:work_state"] = "No state taxes: work state missing."
+
+        # Washington L&I is per hour; a salaried stub with no hours entered
+        # reports the state's basis for salaried workers, 160 hours a month
+        # prorated to the period (#826). Hours entered win.
+        lni_hours = total_hours
+        if (
+            work_state == "WA"
+            and emp.pay_type.value == "salary"
+            and stub_input.gross_override is None
+            and not stub_input.supplemental
+            and total_hours == 0
+        ):
+            lni_hours = salaried_lni_hours(periods_per_year(emp.pay_frequency))
+            stub_notes_["note:lni"] = (
+                f"L&I on 160 hours (salaried, no hours entered): "
+                f"{lni_hours} hours this period."
+            )
+
+        # the work state's leave-program employer share: the company's
+        # setting when it says yes or no, the headcount otherwise (#825)
+        share = employer_share.decide(
+            work_state,
+            share_settings.get(work_state, employer_share.FOLLOW_HEADCOUNT),
+            employee_count if work_state == "OR" else state_counts.get(work_state, 0),
+        )
+        if share.note:
+            stub_notes_[EMPLOYER_SHARE_NOTE] = share.note
+        if share.warning:
+            share_warnings.setdefault(work_state, share.warning)
 
         regular_wages = Decimal("0")
         if stub_input.supplemental and stub_input.supplemental_method == "aggregate":
             regular_wages = _last_regular_gross(db, emp.id, data.pay_date)
 
         ytd = employee_ytd(db, emp.id, year, before=data.pay_date)
+        # the caps measure the opening's taxable wages, SUTA per state (#433)
+        bases = wage_base_ytd(db, emp.id, year, work_state, before=data.pay_date)
         ytd_suppl = (
             _ytd_supplemental(db, emp.id, year, before=data.pay_date)
             if stub_input.supplemental
@@ -377,7 +546,10 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
             state_extra_withholding=emp.state_extra_withholding or 0,
             state_rate_override=emp.state_rate_override,
             local_tax_rate=emp.local_tax_rate,
-            hours=total_hours,
+            employee_count=employee_count,
+            state_employee_count=state_counts.get(work_state, 0),
+            employer_share_applies=share.applies,
+            hours=lni_hours,
             pretax_deductions=ben.pretax_federal + adhoc_pretax,
             pretax_state=ben.pretax_state + adhoc_pretax,
             pretax_fica=ben.pretax_fica,
@@ -385,6 +557,8 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
             supplemental_method=stub_input.supplemental_method or "flat",
             regular_wages=regular_wages,
             ytd_supplemental=ytd_suppl,
+            ytd_bases=bases,
+            year=year,
         )
 
         # Garnishments are applied to disposable earnings (gross less the
@@ -463,6 +637,10 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
             detail["other_pretax_deductions"] = str(adhoc_pretax)
         if adhoc_posttax:
             detail["other_posttax_deductions"] = str(adhoc_posttax)
+        detail.update(stub_notes_)
+        # the year whose tables figured the stub (#818)
+        detail[META_TABLES_YEAR] = str(year)
+        states_used.update({work_state, (wh_state or "").strip().upper()} - {""})
 
         stub = PayStub(
             pay_run_id=run.id,
@@ -481,7 +659,7 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
             posttax_deductions=posttax,
             garnishments=garnish_total,
             reimbursements=reimbursements,
-            work_state=work_state,
+            work_state=work_state or None,
             net_pay=net,
             employer_ss_tax=result["employer_ss"],
             employer_medicare_tax=result["employer_medicare"],
@@ -512,6 +690,13 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
     if refused:
         # Nothing is written: the session is never committed.
         raise HTTPException(status_code=422, detail=" ".join(refused))
+    warnings.extend(share_warnings.values())
+    note = wage_base_note(year)
+    if note:
+        warnings.append(note)
+    note = tables_year_note(year, states_used)
+    if note:
+        warnings.append(note)
 
     run.total_gross = total_gross
     run.total_taxes = total_taxes
@@ -527,8 +712,18 @@ def create_pay_run(data: PayRunCreate, db: Session = Depends(get_db)):
 
 
 @router.post("/{run_id}/process")
-def process_pay_run(run_id: int, db: Session = Depends(get_db)):
-    """Process a pay run — posts the payroll journal entry."""
+def process_pay_run(
+    run_id: int,
+    acknowledge_stale: bool = Query(False),
+    db: Session = Depends(get_db),
+):
+    """Process a pay run: posts the payroll journal entry.
+
+    Where each line posts is a setting (#620, Settings → Payroll Accounts):
+    net pay to a bank account or, for wages paid later, a liability such as
+    2300 Payroll Liabilities; the rest to the seeded accounts unless another
+    is chosen. The void reverses the entry line for line, so it puts back
+    whatever accounts the run used, whatever the settings say by then."""
     from app.services.closing_date import check_closing_date
 
     run = (
@@ -543,6 +738,13 @@ def process_pay_run(run_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="Pay run already processed")
     if run.status == PayRunStatus.VOID:
         raise HTTPException(status_code=400, detail="Pay run is void")
+    if run.stale_reason and not acknowledge_stale:
+        # an opening YTD changed after the draft was figured (#433)
+        raise HTTPException(
+            status_code=409,
+            detail=run.stale_reason
+            + " To process it as figured, send acknowledge_stale=1.",
+        )
     # Pay-run processing posts a dated JE; subject to closing-date enforcement
     # like every other JE-posting route. Without this, an operator can process
     # a backdated pay run into a closed period.
@@ -556,23 +758,31 @@ def process_pay_run(run_id: int, db: Session = Depends(get_db)):
             return _acct(fallback)
         return None
 
-    # Expense accounts (fall back to generic expense if payroll accounts are
-    # missing on an un-migrated company file).
-    wage_expense = _acct("6110", "6000")
-    payroll_tax_expense = _acct("6120", "6000")
+    # Where each piece posts (#620): the account chosen under Settings →
+    # Payroll Accounts, else the seeded one by number as it always was (6110
+    # wages and 6120 employer taxes, 6000 on an un-migrated chart; 1000
+    # Checking for the net pay; 2310–2370 for the payables, each falling back
+    # to the umbrella 2300 Payroll Liabilities). A chosen account that no
+    # longer works is refused in a sentence rather than posted somewhere else.
+    try:
+        posting = posting_accounts(db)
+    except PayrollAccountProblem as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    wage_expense = posting["payroll_wages_account_id"]
+    payroll_tax_expense = posting["payroll_employer_tax_account_id"]
     reimb_expense = _acct("6140", "6950")
-    bank = _acct("1000")
-    # Liability payables fall back to the umbrella "Payroll Liabilities" (2300).
-    fed = _acct("2310", "2300")
-    state_wh = _acct("2320", "2300")
-    ss_acct = _acct("2330", "2300")
-    medicare_acct = _acct("2340", "2300")
-    futa_acct = _acct("2350", "2300")
-    suta_acct = _acct("2360", "2300")
-    other_acct = _acct("2370", "2300")
+    # A bank account, or a liability when the wages are paid later.
+    net_pay_acct = posting["payroll_net_pay_account_id"]
+    fed = posting["payroll_federal_withholding_account_id"]
+    state_wh = posting["payroll_state_withholding_account_id"]
+    ss_acct = posting["payroll_social_security_account_id"]
+    medicare_acct = posting["payroll_medicare_account_id"]
+    futa_acct = posting["payroll_futa_account_id"]
+    suta_acct = posting["payroll_suta_account_id"]
+    other_acct = posting["payroll_other_deductions_account_id"]
     benefits_expense = _acct("6150", "6120") or payroll_tax_expense
 
-    if not wage_expense or not bank:
+    if not wage_expense or not net_pay_acct:
         raise HTTPException(
             status_code=400,
             detail="Required payroll accounts not found (need 6110/6000 and 1000).",
@@ -681,7 +891,7 @@ def process_pay_run(run_id: int, db: Session = Depends(get_db)):
         (total_futa, futa_acct, "FUTA payable", "2350"),
         (total_suta, suta_acct, "SUTA payable", "2360"),
         (total_other, other_acct, "Other payroll deductions payable", "2370"),
-        (total_net, bank, "Net payroll", "1000"),
+        (total_net, net_pay_acct, "Net payroll", "1000"),
     ]
     # A withholding with nowhere to post used to be left out, and the entry
     # then failed to balance as a 500 (2.23.5 round 2, W-16 / NEW-139: the
@@ -751,6 +961,542 @@ def process_pay_run(run_id: int, db: Session = Depends(get_db)):
     }
 
 
+def _money(x) -> str:
+    return f"${Decimal(str(x or 0)):,.2f}"
+
+
+def _utc_naive(dt):
+    """A stored timestamp as naive UTC, so a DateTime(timezone=True) column
+    and a server_default now() compare the same on SQLite and Postgres."""
+    if dt is None:
+        return None
+    if dt.tzinfo is not None:
+        from datetime import timezone
+
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+
+def _already_reversed(db: Session, run: PayRun, txn):
+    """The entry that already reversed this run's posting, if any: a void
+    of the run itself, or a Journal-page void of its payroll entry (the
+    route refuses those now, but a company file may hold one from before)."""
+    from app.models.transactions import Transaction
+    from app.services.qbo_documents import REVERSALS
+
+    q = db.query(Transaction).filter(
+        Transaction.source_type == "payroll_void", Transaction.source_id == run.id
+    )
+    found = q.first()
+    if found is None and txn is not None:
+        found = (
+            db.query(Transaction)
+            .filter(
+                Transaction.source_type.in_(REVERSALS),
+                Transaction.source_id == txn.id,
+            )
+            .first()
+        )
+    return found
+
+
+def _refuse_reconciled(db: Session, txn) -> None:
+    """A line of the run's posting in a completed reconciliation (net pay
+    that cleared the bank, most often) keeps the run from being voided:
+    the reversal would move a reconciled balance. Same rule as every other
+    void (assert_not_reconciled), said for a pay run."""
+    from app.models.banking import Reconciliation
+
+    for ln in txn.lines:
+        if not ln.reconciliation_id:
+            continue
+        acct = db.get(Account, ln.account_id)
+        rec = db.get(Reconciliation, ln.reconciliation_id)
+        where = label_for(acct, db) if acct else "the bank account"
+        when = f" (statement {rec.statement_date:%Y-%m-%d})" if rec else ""
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"This pay run's {_money(ln.credit or ln.debit)} on {where} is "
+                f"in a completed reconciliation{when} and cannot be voided: a "
+                "finished reconciliation is not reopened. Correct the run with "
+                "a new pay run or a journal entry instead."
+            ),
+        )
+
+
+def _nacha_cautions(db: Session, run: PayRun) -> list[str]:
+    """A NACHA file already made (the ACH export records an EXPORT audit
+    row): the bank may have it, and the void does not stop the money."""
+    from app.models.audit import AuditLog
+
+    out = []
+    for ex in (
+        db.query(AuditLog)
+        .filter(
+            AuditLog.table_name == "pay_runs",
+            AuditLog.record_id == run.id,
+            AuditLog.action == "EXPORT",
+        )
+        .order_by(AuditLog.timestamp.desc())
+        .all()
+    ):
+        nv = ex.new_values or {}
+        out.append(
+            f"A direct deposit file for this run was made on "
+            f"{ex.timestamp:%Y-%m-%d} ({nv.get('total')}, effective "
+            f"{nv.get('effective_date')}); the bank may already have it. "
+            "Voiding the run does not stop the money."
+        )
+    return out
+
+
+def _paid_liability_cautions(db: Session, run: PayRun, txn) -> list[str]:
+    """Payments already made out of the liabilities this run accrued.
+
+    A 941 deposit, a state withholding payment, a benefit remittance: each
+    is a debit to the payable (2310, 2330, 2340… — an expense, check, bill
+    payment or journal entry against the account) dated on or after the pay
+    date. Voiding the run debits the payable again, so what was paid for
+    this run is left as a debit balance the agency owes back. The app has
+    no deposit-to-run link, so any such payment counts."""
+    from app.models.accounts import AccountType
+    from app.models.transactions import Transaction, TransactionLine
+    from sqlalchemy import or_
+
+    accrued: dict[int, Decimal] = {}
+    for ln in txn.lines:
+        credit = Decimal(str(ln.credit or 0))
+        if credit <= 0:
+            continue
+        acct = db.get(Account, ln.account_id)
+        if acct is None or acct.account_type != AccountType.LIABILITY:
+            continue
+        accrued[acct.id] = accrued.get(acct.id, Decimal("0")) + credit
+    if not accrued:
+        return []
+
+    rows = (
+        db.query(TransactionLine, Transaction)
+        .join(Transaction, TransactionLine.transaction_id == Transaction.id)
+        .filter(
+            TransactionLine.account_id.in_(list(accrued)),
+            TransactionLine.debit > 0,
+            Transaction.date >= run.pay_date,
+            Transaction.id != txn.id,
+            or_(
+                Transaction.source_type.is_(None),
+                ~Transaction.source_type.in_(("payroll", "payroll_void")),
+            ),
+        )
+        .all()
+    )
+    paid: dict[int, list] = {}
+    for ln, t in rows:
+        if (t.source_type or "").endswith("_void"):
+            continue  # a reversal, not a payment
+        paid.setdefault(ln.account_id, []).append((t.date, Decimal(str(ln.debit))))
+
+    out = []
+    for acct_id, payments in paid.items():
+        acct = db.get(Account, acct_id)
+        total = sum((amt for _, amt in payments), Decimal("0"))
+        latest = max(d for d, _ in payments)
+        out.append(
+            f"{label_for(acct, db)} has had {_money(total)} paid out "
+            f"of it since this run's pay date (latest {latest:%Y-%m-%d}). Voiding "
+            f"the run takes this run's {_money(accrued[acct_id])} back out of it, "
+            "so a deposit already made for this run is left as a balance the "
+            "agency owes you: claim the refund or apply it to the next deposit."
+        )
+    return out
+
+
+def _filed_form_cautions(db: Session, run: PayRun, txn) -> list[str]:
+    """Tax forms generated for this run's quarter or year after the run was
+    processed: the run is on them, and the void takes it off. The app does
+    not record filing, only generation (the forms' document-audit rows), so
+    a form generated is treated as possibly filed."""
+    from app.models.document_audit import DocumentAudit
+
+    year = run.pay_date.year
+    quarter = (run.pay_date.month - 1) // 3 + 1
+    emp_ids = sorted({s.employee_id for s in run.stubs})
+    names = {s.employee_id: s.employee for s in run.stubs}
+    keys = {
+        ("941", f"yr{year}-q{quarter}"),
+        ("940", f"yr{year}"),
+        ("w3", f"yr{year}"),
+        *(("w2", f"emp{e}-yr{year}") for e in emp_ids),
+    }
+    processed_at = _utc_naive(
+        getattr(txn, "created_at", None) if txn is not None else None
+    ) or _utc_naive(run.created_at)
+
+    latest: dict[tuple, object] = {}
+    for a in (
+        db.query(DocumentAudit)
+        .filter(
+            DocumentAudit.doc_type.in_({t for t, _ in keys}),
+            DocumentAudit.doc_key.in_({k for _, k in keys}),
+        )
+        .all()
+    ):
+        if (a.doc_type, a.doc_key) not in keys:
+            continue
+        made = _utc_naive(a.created_at)
+        if processed_at is not None and made is not None and made < processed_at:
+            continue  # generated before this run posted: the run is not on it
+        prev = latest.get((a.doc_type, a.doc_key))
+        if prev is None or made > prev:
+            latest[(a.doc_type, a.doc_key)] = made
+
+    out = []
+    when = latest.get(("941", f"yr{year}-q{quarter}"))
+    if when:
+        out.append(
+            f"Form 941 for Q{quarter} {year} was generated on {when:%Y-%m-%d} "
+            "with this run on it; the void takes the run off. If it was "
+            "filed, file a Form 941-X."
+        )
+    w2 = [
+        (e, latest[("w2", f"emp{e}-yr{year}")])
+        for e in emp_ids
+        if ("w2", f"emp{e}-yr{year}") in latest
+    ]
+    if w2:
+        who = ", ".join(
+            (names[e].full_name if names.get(e) is not None else f"employee #{e}")
+            for e, _ in w2
+        )
+        out.append(
+            f"{year} W-2s were generated on {max(d for _, d in w2):%Y-%m-%d} "
+            f"for {who} with this run on them; the void takes the run off. If "
+            "they went out, issue a W-2c."
+        )
+    for doc, label, fix in (
+        ("w3", "W-3", "file a W-3c with the W-2c"),
+        ("940", "Form 940", "file an amended 940"),
+    ):
+        when = latest.get((doc, f"yr{year}"))
+        if when:
+            out.append(
+                f"The {year} {label} was generated on {when:%Y-%m-%d} with this "
+                f"run on it; the void takes the run off. If it was filed, {fix}."
+            )
+    return out
+
+
+def _restore_loan_balances(db: Session, run: PayRun) -> list[str]:
+    """Give each loan back what this run took from it. record_on_stub ran
+    the balance down on the very enrollment the engine resolved; the stub's
+    snapshot names it (assignment_id), so the restore goes to that one —
+    not to whichever enrollment on the same code comes first. A stub from
+    before the snapshot named it falls back to the one active enrollment on
+    the code that covered the run's period; with none or several, the
+    balance is left alone and the response says so."""
+    from app.models.benefits import BenefitCode, EmployeeBenefit
+
+    notes = []
+    for stub in run.stubs:
+        for b in stub.benefits:
+            if not b.employee_amount or not b.benefit_code_id:
+                continue
+            code = db.get(BenefitCode, b.benefit_code_id)
+            if code is None or not code.tracks_balance:
+                continue
+            try:
+                rule = json.loads(b.rule_json or "{}")
+            except (TypeError, ValueError):
+                rule = {}
+            enr = None
+            assignment_id = (
+                rule.get("assignment_id") if isinstance(rule, dict) else None
+            )
+            if assignment_id:
+                enr = db.get(EmployeeBenefit, assignment_id)
+                if enr is not None and (
+                    enr.employee_id != stub.employee_id
+                    or enr.benefit_code_id != b.benefit_code_id
+                ):
+                    enr = None
+            else:
+                candidates = [
+                    a
+                    for a in db.query(EmployeeBenefit)
+                    .filter(
+                        EmployeeBenefit.employee_id == stub.employee_id,
+                        EmployeeBenefit.benefit_code_id == b.benefit_code_id,
+                        EmployeeBenefit.is_active,
+                        EmployeeBenefit.balance_remaining.isnot(None),
+                    )
+                    .all()
+                    if not (a.start_date and a.start_date > run.period_end)
+                    and not (a.end_date and a.end_date < run.period_start)
+                ]
+                enr = candidates[0] if len(candidates) == 1 else None
+            who = stub.employee.full_name if stub.employee else f"#{stub.employee_id}"
+            if enr is None or enr.balance_remaining is None:
+                notes.append(
+                    f"{who}'s {code.code} balance was not restored: the "
+                    "enrollment this run deducted from could not be found. "
+                    f"Add {_money(b.employee_amount)} back to it by hand."
+                )
+                continue
+            enr.balance_remaining = Decimal(str(enr.balance_remaining)) + Decimal(
+                str(b.employee_amount)
+            )
+            if not enr.is_active:
+                notes.append(
+                    f"{who}'s {code.code} enrollment has ended; its balance is "
+                    f"back up by {_money(b.employee_amount)}. Reopen it if the "
+                    "deduction should continue."
+                )
+    return notes
+
+
+@router.post("/{run_id}/void", response_model=PayRunResponse)
+def void_pay_run(
+    run_id: int,
+    confirm: bool = Query(
+        False,
+        description="Void even though the run's direct deposit file was made, "
+        "its liabilities were paid, or its tax forms were generated",
+    ),
+    db: Session = Depends(get_db),
+):
+    """Void a processed pay run (#432).
+
+    Reverses the payroll journal entry (a dated mirror; both stay in the
+    register) and the burden Job Cost Entry if the run wrote one, backs the
+    amounts out of each employee's YTD and BenefitYTD, puts the paid time
+    entries back to approved-unpaid, restores loan balances and marks the
+    stubs void. Matched bank-feed lines go back to review.
+
+    Refused: a draft, a void run, a run whose entry was already reversed, a
+    pay date in a closed period, and a posting in a completed
+    reconciliation. A run whose NACHA file was made, whose liabilities were
+    since paid, or whose quarter's 941 / year's W-2s were generated answers
+    409 with the warnings and changes nothing; send confirm=true to void it
+    anyway (the warnings come back on the response)."""
+    from app.services.closing_date import check_closing_date
+    from app.services.accounting import reversing_lines
+    from app.services.bank_posting import release_statement_links
+    from app.services.job_costing import void_job_cost
+    from app.services.safe_errors import DataProblem
+    from app.models.job_costing import JobCost
+    from app.models.transactions import Transaction
+
+    run = (
+        db.query(PayRun)
+        .options(joinedload(PayRun.stubs).joinedload(PayStub.benefits))
+        .filter(PayRun.id == run_id)
+        .first()
+    )
+    if not run:
+        raise HTTPException(status_code=404, detail="Pay run not found")
+    if run.status == PayRunStatus.VOID:
+        raise HTTPException(status_code=400, detail="Pay run is already void")
+    if run.status == PayRunStatus.DRAFT:
+        # A draft has nothing posted to reverse.
+        raise HTTPException(
+            status_code=400,
+            detail="A draft pay run is not voided; delete it or process it",
+        )
+    # The reversing JE is dated to the pay date, so the closing-date rule
+    # applies like it does on process.
+    check_closing_date(db, run.pay_date)
+
+    txn = (
+        db.query(Transaction).filter(Transaction.id == run.transaction_id).first()
+        if run.transaction_id
+        else None
+    )
+    reversal = _already_reversed(db, run, txn)
+    if reversal is not None:
+        # Reversing again would take wages, liabilities and cash off twice.
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "This pay run's payroll entry was already reversed (journal "
+                f"entry #{reversal.id}, {reversal.date:%Y-%m-%d}); voiding the "
+                "run would reverse it a second time."
+            ),
+        )
+    if txn is not None:
+        _refuse_reconciled(db, txn)
+
+    cautions = _nacha_cautions(db, run)
+    if txn is not None:
+        cautions += _paid_liability_cautions(db, run, txn)
+    cautions += _filed_form_cautions(db, run, txn)
+    if cautions and not confirm:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "confirm_void",
+                "message": "Voiding this pay run needs a second look: "
+                + " ".join(cautions),
+                "warnings": cautions,
+            },
+        )
+
+    # Reverse the payroll journal entry, unless the run posted no lines; its
+    # matched bank-feed lines go back to review and its bank lines un-clear.
+    if txn is not None:
+        create_journal_entry(
+            db,
+            run.pay_date,
+            f"VOID Payroll {run.period_start} - {run.period_end}",
+            reversing_lines(txn.lines),
+            source_type="payroll_void",
+            source_id=run.id,
+            reference=txn.reference or "",
+        )
+        release_statement_links(db, txn)
+
+    # Reverse the burden Job Cost Entry if the run wrote one (void_job_cost
+    # also releases the burden's time-entry job_cost links).
+    if run.burden_job_cost_id:
+        jc = db.query(JobCost).filter(JobCost.id == run.burden_job_cost_id).first()
+        if jc is not None and jc.status != "void":
+            try:
+                void_job_cost(db, jc)
+            except DataProblem as e:
+                raise HTTPException(status_code=400, detail=str(e))
+
+    # Put the time entries the run paid back to approved-unpaid so the next
+    # run can take them (status stays APPROVED; only the pay_run link drops).
+    for te in db.query(TimeEntry).filter(TimeEntry.pay_run_id == run.id).all():
+        te.pay_run_id = None
+
+    # Loan balances: record_on_stub ran them down and no rebuild restores
+    # them, so add this run's amounts back to the enrollment it took from.
+    notes = _restore_loan_balances(db, run)
+
+    # Flip the status, then rebuild BenefitYTD from the surviving snapshots.
+    # Employee YTD backs out on the status change alone — _ytd_stubs excludes
+    # void runs — so nothing else is needed there.
+    run.status = PayRunStatus.VOID
+    db.flush()
+    benefits_engine.rebuild_ytd(db, run.pay_date.year)
+
+    db.commit()
+    db.refresh(run)
+    resp = _with_employee_names(run)
+    resp.warnings = cautions + notes
+    return resp
+
+
+def _discard_flag(run: PayRun, names: list[str]) -> str:
+    who = ", ".join(names)
+    return (
+        f"Figured while draft pay run #{run.id} ({run.pay_date.isoformat()}) "
+        f"counted toward the year-to-date for {who}; that draft was discarded, "
+        "so this run's Social Security, Medicare, FUTA and SUTA wage bases and "
+        "benefit caps counted pay that was never made. Create the run again "
+        "to use the right ones."
+    )
+
+
+@router.delete("/{run_id}")
+def discard_pay_run(run_id: int, db: Session = Depends(get_db)):
+    """Discard a draft pay run: delete it and its stubs, and undo everything
+    creating it changed — the benefit accumulators (BenefitYTD) and loan
+    balances its stubs moved, and the time entries it took (they are free
+    for the next run again). A processed run posted its journal entry and
+    counts in the year's forms: it is voided, never discarded.
+
+    A later draft that was figured while this one counted toward the
+    year-to-date (its wage bases, or its benefit caps) is flagged, as an
+    opening YTD change flags one (stale_reason)."""
+    run = (
+        db.query(PayRun)
+        .options(
+            joinedload(PayRun.stubs).joinedload(PayStub.benefits),
+            joinedload(PayRun.stubs).joinedload(PayStub.employee),
+        )
+        .filter(PayRun.id == run_id)
+        .first()
+    )
+    if not run:
+        raise HTTPException(status_code=404, detail="Pay run not found")
+    if run.status == PayRunStatus.PROCESSED:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Pay run #{run.id} is processed: its journal entry is posted "
+                "and its stubs count in the year's tax forms, so it cannot be "
+                "discarded. Only a draft is discarded; a processed run is voided."
+            ),
+        )
+    if run.status == PayRunStatus.VOID:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Pay run #{run.id} is void; there is nothing to discard.",
+        )
+
+    year = run.pay_date.year
+    # who the later drafts' figures counted this one for: its wage bases
+    # (a later pay date), or its benefit caps (any draft created after it)
+    by_employee: dict[int, tuple[str, bool]] = {}
+    for stub in run.stubs:
+        name = (
+            stub.employee.full_name if stub.employee else f"Employee {stub.employee_id}"
+        )
+        moved_caps = any(b.employee_amount or b.employer_amount for b in stub.benefits)
+        _, before = by_employee.get(stub.employee_id, (name, False))
+        by_employee[stub.employee_id] = (name, before or moved_caps)
+        benefits_engine.unrecord_stub(db, stub, year)
+
+    # the time it paid is free for the next run (one at a time, so the
+    # audit trail records each)
+    entries = db.query(TimeEntry).filter(TimeEntry.pay_run_id == run.id).all()
+    for te in entries:
+        te.pay_run_id = None
+    released = len(entries)
+    db.flush()
+
+    flagged = []
+    if by_employee:
+        later = (
+            db.query(PayRun)
+            .options(joinedload(PayRun.stubs))
+            .filter(
+                PayRun.id != run.id,
+                PayRun.status == PayRunStatus.DRAFT,
+                PayRun.pay_date >= date(year, 1, 1),
+                PayRun.pay_date <= date(year, 12, 31),
+            )
+            .all()
+        )
+        for other in later:
+            names = []
+            for st in other.stubs:
+                hit = by_employee.get(st.employee_id)
+                if hit is None or hit[0] in names:
+                    continue
+                counted_bases = other.pay_date > run.pay_date
+                counted_caps = hit[1] and other.id > run.id
+                if counted_bases or counted_caps:
+                    names.append(hit[0])
+            if names:
+                msg = _discard_flag(run, names)
+                other.stale_reason = (
+                    f"{other.stale_reason} {msg}" if other.stale_reason else msg
+                )[:500]
+                flagged.append(other.id)
+
+    db.delete(run)
+    db.commit()
+    return {
+        "status": "discarded",
+        "pay_run_id": run_id,
+        "released_time_entries": released,
+        "flagged_runs": flagged,
+    }
+
+
 @router.post("/gross-up", response_model=GrossUpResponse)
 def gross_up_paycheck(data: GrossUpRequest, db: Session = Depends(get_db)):
     """Net-to-gross: reverse-solve the gross pay that yields a target take-home."""
@@ -761,16 +1507,38 @@ def gross_up_paycheck(data: GrossUpRequest, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail="target_net must be positive")
 
     year = date.today().year
+    # figured with the newest tables when today's year has none yet
+    figure_year = year if has_tables(year) else TABLES_YEAR
     ytd = employee_ytd(db, emp.id, year)
     ytd_suppl = (
         _ytd_supplemental(db, emp.id, year) if data.supplemental else Decimal("0")
     )
-    work_state = (emp.work_state or "WA").upper()
-    wh_state = withholding_state(work_state, emp.residence_state)
+    work_state = (emp.work_state or "").strip().upper()
+    wh_state = (
+        withholding_state(work_state, emp.residence_state) if work_state else None
+    )
+    bases = wage_base_ytd(db, emp.id, year, work_state)
+    active = db.query(Employee).filter(Employee.is_active.is_(True)).all()
+    employee_count = len(active)
+    state_employee_count = sum(
+        1
+        for e in active
+        if work_state and (e.work_state or "").strip().upper() == work_state
+    )
+    # the employer share as the agency determined it (#825); it never moves
+    # the net, but the figures stay the pay run's
+    share = employer_share.decide(
+        work_state,
+        employer_share.setting_value(db, work_state),
+        employee_count if work_state == "OR" else state_employee_count,
+    )
 
     def net_of(g: Decimal) -> Decimal:
         return calculate_withholdings(
             g,
+            employee_count=employee_count,
+            state_employee_count=state_employee_count,
+            employer_share_applies=share.applies,
             pay_frequency=emp.pay_frequency.value if emp.pay_frequency else "biweekly",
             filing_status=emp.filing_status.value if emp.filing_status else "single",
             multiple_jobs=bool(emp.multiple_jobs),
@@ -788,6 +1556,8 @@ def gross_up_paycheck(data: GrossUpRequest, db: Session = Depends(get_db)):
             local_tax_rate=emp.local_tax_rate,
             supplemental=bool(data.supplemental),
             ytd_supplemental=ytd_suppl,
+            ytd_bases=bases,
+            year=figure_year,
         )["net"]
 
     target = Decimal(str(data.target_net))

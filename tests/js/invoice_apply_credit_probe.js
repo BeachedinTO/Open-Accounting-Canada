@@ -18,7 +18,7 @@ function attr(tag, name) {
 }
 function inputs() {
   if (!modal) return [];
-  return [...modal.html.matchAll(/<input class="credit-take"[^>]*>/g)].map((m) => ({
+  return [...modal.html.matchAll(/<input class="credit-take[ "][^>]*>/g)].map((m) => ({
     value: attr(m[0], 'value'),
     dataset: { kind: attr(m[0], 'data-kind'), id: attr(m[0], 'data-id'), max: attr(m[0], 'data-max') },
   }));
@@ -44,7 +44,7 @@ const ctx = {
   location: { hash: '#/invoices' },
   App: { settings: { home_currency: 'USD' }, navigate: () => {}, refresh: () => {} },
   T: (s) => s,
-  Terms: { text: (s) => s },
+  Terms: { text: (s) => s, isNonprofit: () => false },
   escapeHtml: (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'),
   formatDate: (s) => s,
   formatCurrency: (n) => '$' + (Number(n) || 0).toFixed(2),

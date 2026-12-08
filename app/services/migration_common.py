@@ -19,15 +19,32 @@
 import csv
 import io
 import logging
+from collections.abc import Callable
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
+from types import SimpleNamespace
 
 from sqlalchemy.orm import Session
 
-from app.models.accounts import Account
+from app.models.accounts import (
+    Account,
+    default_detail_type,
+    detail_label,
+    detail_type_problem,
+)
 from app.models.transactions import Transaction
+from app.services.account_label import account_label
+from app.services.account_tree import inherited_detail_type, parent_link_problem
 from app.services.accounting import _q, create_journal_entry
+from app.services.column_fit import (
+    add_notes,
+    fit_notes,
+    fit_to_columns,
+    journal_label,
+    line_label,
+)
 from app.services.safe_errors import DataProblem
+from app.services.settings_service import use_account_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -86,14 +103,195 @@ def sniff_reader(csv_text: str) -> csv.DictReader:
 
 
 def strip_code_suffix(name: str) -> str:
-    """'Name (Code)' → 'name' for cross-file account matching."""
-    return name.split("(")[0].strip().lower()
+    """An account's matching key, the one every side of an import uses (the
+    chart files, the journal, the trial balance): 'Name (Code)' → 'name',
+    and the same for each level of a 'Parent:Child' path, so
+    'Payroll Liabilities (2100):Federal Unemployment (940)' and
+    'Payroll Liabilities:Federal Unemployment' are one account (#690).
+    Before #690 only the text before the first '(' was kept, which cut a
+    parent's suffix off together with every child under it."""
+    return ":".join(part.split("(")[0].strip() for part in name.lower().split(":"))
+
+
+def spec_path(spec: dict) -> str:
+    """A chart spec's full 'Parent:Child' path, the name every side of an
+    import matches it by. A dialect that names a sub-account by its leaf
+    (the QuickBooks Online export, NEW-203) gives the path beside the name;
+    for the others the name is the path."""
+    return spec.get("path") or spec["name"]
+
+
+def account_paths(db: Session) -> list[tuple[Account, str]]:
+    """Every account in the books with its 'Parent:Child' path: the names
+    up its parent chain joined by ':' (a top-level account's path is its
+    name). An account named by its leaf under a parent is found by the
+    path the journal and the trial balance write (NEW-203)."""
+    accounts = db.query(Account).all()
+    by_id = {a.id: a for a in accounts}
+    out = []
+    for acct in accounts:
+        parts: list[str] = []
+        seen: set = set()
+        cur = acct
+        while cur is not None and cur.id not in seen:
+            seen.add(cur.id)
+            parts.append(cur.name)
+            cur = by_id.get(cur.parent_id)
+        out.append((acct, ":".join(reversed(parts))))
+    return out
+
+
+def numbered_aliases(pairs) -> list[tuple[Account, str, str]]:
+    """(account, its path, the name QuickBooks Online writes for a numbered
+    account): the number in front of the whole path, the parents' numbers
+    left off ("1010 Operating:Operating Checking", #767). What a second
+    upload of the same export, and its Trial Balance, call the account the
+    first one made. Every caller registers these after each path and name,
+    so an alias never stands in for either."""
+    return [
+        (acct, path, f"{acct.account_number} {path}")
+        for acct, path in pairs
+        if acct.account_number
+    ]
+
+
+def books_by_name(db: Session) -> dict:
+    """{lowercased path or name → Account}: paths first, so a leaf name
+    never stands in for a top-level account the path names; a numbered
+    account's QuickBooks Online spelling last (#767)."""
+    pairs = account_paths(db)
+    found: dict = {}
+    for acct, path in pairs:
+        found.setdefault(path.lower(), acct)
+    for acct, _ in pairs:
+        found.setdefault(acct.name.lower(), acct)
+    for acct, _, alias in numbered_aliases(pairs):
+        found.setdefault(alias.lower(), acct)
+    return found
+
+
+def onto_accounts(db: Session, accounts: list[dict]) -> dict:
+    """{lowercased path → Account} for the chart specs a dialect maps onto
+    an account the books have (a spec's "onto", an account id): QuickBooks
+    Online's "Accounts Payable (A/P)" lands on the 2000 control (#704). Such
+    a spec is not created; the journal, the trial balance and any child of
+    it resolve to that account. A path the books already hold (an earlier
+    import made it) keeps its own account."""
+    in_books = books_by_name(db)
+    found: dict = {}
+    for spec in accounts:
+        if spec.get("onto") is None:
+            continue
+        path = spec_path(spec).lower()
+        if path in in_books:
+            continue
+        acct = db.get(Account, spec["onto"])
+        if acct is not None:
+            found.setdefault(path, acct)
+    return found
+
+
+def planned_sub_account_note(name: str, parent_name: str, acct_type) -> str:
+    """The words for a trial-balance account planned under its parent
+    (#690), one sentence for the engine and for a dialect that plans it."""
+    return (
+        f"Account {name!r} is on the trial balance but not in the chart "
+        f"files; it will be created as a sub-account of {parent_name!r} "
+        f"({_value(acct_type)}) to carry its opening balance"
+    )
+
+
+def _account_keys(db: Session, accounts: list[dict]) -> dict:
+    """{matching key → (name, type)} for the accounts in the books and the
+    chart files' specs: the planned chart, as the import will have it. The
+    name is the one a spec's "parent" resolves through (the path)."""
+    keys: dict = {}
+    pairs = account_paths(db)
+    for acct, path in pairs:
+        keys.setdefault(strip_code_suffix(path), (path, acct.account_type))
+    for acct, _ in pairs:
+        keys.setdefault(strip_code_suffix(acct.name), (acct.name, acct.account_type))
+    for acct, path, alias in numbered_aliases(pairs):
+        keys.setdefault(strip_code_suffix(alias), (path, acct.account_type))
+    for spec in accounts:
+        path = spec_path(spec)
+        keys.setdefault(strip_code_suffix(path), (path, spec["type"]))
+    return keys
+
+
+def _opening_accounts(
+    db: Session, accounts: list[dict], opening_balances: list[dict]
+) -> tuple[list[dict], list[str], list[str]]:
+    """The accounts the opening balances need that the chart files do not
+    list (#690): (specs to create, notes, names that cannot be planned).
+
+    A trial balance may name an account the Balance Sheet and the P&L leave
+    out. A sub-account of one the chart has is planned under it, with its
+    parent's type; any other is named, and the import refuses, rather than
+    dropping its balance from the opening journal at apply. Decided the same
+    way for the dry run and the apply."""
+    keys = _account_keys(db, accounts)
+    extra: list[dict] = []
+    notes: list[str] = []
+    missing: list[str] = []
+    # parents before their children, so a missing parent can be planned first
+    for entry in sorted(opening_balances, key=lambda e: e["account"].count(":")):
+        if entry["account"] in keys:
+            continue
+        name = (entry.get("name") or entry["account"]).strip()
+        parent = name.rsplit(":", 1)[0] if ":" in name else ""
+        found = keys.get(strip_code_suffix(parent)) if parent else None
+        if found is None:
+            missing.append(name)
+            continue
+        parent_name, acct_type = found
+        # named by its leaf under the parent, the path kept beside it, so the
+        # statements print the parent once (NEW-203) and the trial balance's
+        # "Parent:Child" spelling still finds it
+        leaf = name.rsplit(":", 1)[1].strip() or name
+        extra.append(
+            {
+                "code": None,
+                "name": leaf,
+                "type": acct_type,
+                "description": None,
+                "bank_kind": None,
+                "detail_type": None,
+                "parent": parent_name,
+                "path": name,
+            }
+        )
+        keys[entry["account"]] = (name, acct_type)
+        notes.append(planned_sub_account_note(name, parent_name, acct_type))
+    return extra, notes, missing
+
+
+def _missing_problem(missing: list[str]) -> str:
+    return (
+        f"The trial balance has a balance on {len(missing)} account(s) that the "
+        f"chart files do not list: {', '.join(repr(n) for n in missing)}. Add "
+        f"them to the chart of accounts with their type, then import again"
+    )
+
+
+def is_unknown_account_error(error: str) -> bool:
+    """The dry run's sentence for a ledger account the chart lacks, one per
+    account. A dialect that could not read a statement drops these, since
+    that statement is where they would have been (W-142)."""
+    return error.startswith("GL references account ") and error.endswith(
+        " not present in the chart of accounts"
+    )
 
 
 # ── The engine ───────────────────────────────────────────────────────────
 
 
 def _group_reference(group: list[dict]) -> str | None:
+    """The dedupe key for a journal group, cut to Transaction.reference's
+    column width (String(100)). The import posts the journal with this same
+    value (run_import_bundle), so what is stored equals what already_imported()
+    matches against — a source reference over 100 chars is not re-imported as a
+    new journal (#498)."""
     first = group[0]
     ref = first.get("journal") or first.get("reference") or None
     return str(ref)[:100] if ref else None
@@ -110,20 +308,190 @@ def already_imported(db: Session, source_type: str | None) -> set[str]:
         .filter(Transaction.reference.isnot(None))
         .all()
     )
-    return {r[0] for r in rows}
+    # Cut stored references the way _group_reference() cuts the key: books
+    # imported before #498 hold the full source reference, and an uncut set
+    # would never match the cut key, so a re-import would double them.
+    return {r[0][:100] for r in rows}
 
 
-def dry_run_bundle(
-    db: Session,
-    bundle: dict,
-    parsers: dict,
-    source_label: str,
-    source_type: str | None = None,
-) -> dict:
-    """Validate a bundle {kind: csv_text}. Nothing is written."""
+def _spec_parent(spec: dict):
+    """A parsed COA spec seen as a parent for the parent rule, for the dry run
+    where the parent is another row not yet created (#416). A new account is
+    active."""
+    return SimpleNamespace(
+        name=spec["name"],
+        account_number=spec.get("code"),
+        account_type=spec["type"],
+        detail_type=spec.get("detail_type"),
+        is_active=True,
+    )
+
+
+def _parent_decision(
+    parent, spec: dict, numbered: bool = True
+) -> tuple[bool, str | None, str | None]:
+    """The migration's parent rule in one place (#416), so the dry run
+    previews exactly what the import applies: (link it, warning, the detail
+    type the child inherits). `parent` is the resolved parent (an Account, or
+    a spec seen through _spec_parent) or None."""
+    if parent is None:
+        return False, None, None
+    named = account_label(parent.account_number, parent.name, numbered, " ")
+    if not parent.is_active:
+        # same rule and words as the API / chart import, minus "Reactivate it"
+        return (
+            False,
+            f"'{spec['name']}' was not made a sub-account of '{parent.name}': "
+            f"{named} is inactive and cannot take sub-accounts",
+            None,
+        )
+    problem = parent_link_problem(
+        parent.name,
+        parent.account_type,
+        parent.detail_type,
+        spec["type"],
+        spec.get("detail_type"),
+        spec.get("bank_kind"),
+        spec["code"],
+    )
+    if problem:
+        return (
+            False,
+            f"'{spec['name']}' was not made a sub-account of '{parent.name}': {problem}",
+            None,
+        )
+    inherited = inherited_detail_type(parent.detail_type, spec.get("detail_type"))
+    warning = None
+    if inherited and spec.get("detail_type"):
+        # the link stands but the child takes the parent's detail type (#390)
+        warning = (
+            f"'{spec['name']}' takes {detail_label(inherited)}, the detail type "
+            f"of its parent '{parent.name}' (the file said "
+            f"{detail_label(spec['detail_type'])})"
+        )
+    return True, warning, inherited
+
+
+def _value(v):
+    return getattr(v, "value", v)
+
+
+def _effective_detail(spec: dict, number, parent, link: bool, inherited):
+    """The detail type the account is created with, as the model would settle
+    it: the parent's when it hands one down, else the file's while it fits,
+    else a linked parent's when that fits, else the default for its type."""
+    if inherited:
+        return _value(inherited)
+
+    def fits(detail) -> bool:
+        if not detail:
+            return False
+        try:
+            problem = detail_type_problem(
+                detail, spec["type"], spec.get("bank_kind"), number
+            )
+        except ValueError:
+            return False
+        return problem is None
+
+    declared = _value(spec.get("detail_type"))
+    if fits(declared):
+        return declared
+    if link and fits(_value(parent.detail_type)):
+        return _value(parent.detail_type)
+    # a new account's default: 2.27.0's number and name rule (2.28.0)
+    return default_detail_type(
+        spec["type"], spec.get("bank_kind"), number, name=spec.get("name") or ""
+    ).value
+
+
+def _plan_accounts(db: Session, accounts: list[dict]) -> list[dict]:
+    """What the import does with the chart's accounts, decided once for the
+    dry run and the apply alike (#416), so the preview is what lands.
+
+    A spec whose name is already in the books is not created, and a parent
+    name resolves to the account in the books first (an inactive one too,
+    which refuses sub-accounts), then to another spec of the bundle. New
+    accounts are planned parents first, so a child listed above its parent
+    still links and a grandchild inherits through its parent's settled detail
+    type. Returns one decision per account to create, in creation order."""
+    in_books = books_by_name(db)
+    for path, acct in onto_accounts(db, accounts).items():
+        in_books.setdefault(path, acct)  # mapped onto it: not created (#704)
+    used_numbers = {
+        n for (n,) in db.query(Account.account_number).all() if n is not None
+    }
+    new_index: dict[str, int] = {}
+    for i, spec in enumerate(accounts):
+        key = spec_path(spec).lower()
+        if key not in in_books and key not in new_index:
+            new_index[key] = i
+
+    order: list[int] = []
+    state: dict[int, str] = {}
+
+    def visit(i: int) -> None:
+        if i in state:
+            return  # done, or a loop back to a row still being visited
+        state[i] = "visiting"
+        pname = (accounts[i].get("parent") or "").lower()
+        j = new_index.get(pname) if pname not in in_books else None
+        if j is not None and j != i:
+            visit(j)
+        state[i] = "done"
+        order.append(i)
+
+    for i in sorted(new_index.values()):
+        visit(i)
+
+    planned: dict[int, SimpleNamespace] = {}
+    decisions: list[dict] = []
+    numbered = use_account_numbers(db)
+    for i in order:
+        spec = accounts[i]
+        pname = (spec.get("parent") or "").lower()
+        parent = parent_ref = None
+        if pname in in_books:
+            parent = in_books[pname]
+            parent_ref = ("books", parent)
+        elif new_index.get(pname) in planned:
+            parent = planned[new_index[pname]]
+            parent_ref = ("new", new_index[pname])
+        link, warning, inherited = _parent_decision(parent, spec, numbered)
+        # source-system codes can collide with the books' numbers (or an
+        # earlier row's): the name stays authoritative, the code is dropped
+        code = spec.get("code")
+        number = code if code and code not in used_numbers else None
+        if number:
+            used_numbers.add(number)
+        detail = _effective_detail(spec, number, parent, link, inherited)
+        planned[i] = SimpleNamespace(
+            name=spec["name"],
+            account_number=number,
+            account_type=spec["type"],
+            detail_type=detail,
+            is_active=True,
+        )
+        decisions.append(
+            {
+                "index": i,
+                "spec": spec,
+                "number": number,
+                "parent": parent_ref if link else None,
+                "warning": warning,
+                "inherited": inherited,
+                "detail_type": detail,
+            }
+        )
+    return decisions
+
+
+def missing_files(bundle: dict) -> list[str]:
+    """The dry run's refusals for the chart or the ledger not being in the
+    upload, in the words of a source whose files are called that. A source
+    that reads something else (QuickBooks Online's Export data zip) hands
+    dry_run_bundle its own sentences (#910)."""
     errors: list[str] = []
-    warnings: list[str] = []
-
     if "coa" not in bundle:
         errors.append(
             "Missing chart of accounts file (filename containing 'chart' or 'accounts')"
@@ -133,6 +501,23 @@ def dry_run_bundle(
             "Missing general ledger / journal file (filename containing "
             "'general', 'ledger', or 'journal')"
         )
+    return errors
+
+
+def dry_run_bundle(
+    db: Session,
+    bundle: dict,
+    parsers: dict,
+    source_label: str,
+    source_type: str | None = None,
+    missing: Callable[[dict], list[str]] = missing_files,
+) -> dict:
+    """Validate a bundle {kind: csv_text}. Nothing is written. ``missing``
+    says, in the source's own words, what a bundle without the chart or
+    the ledger lacks."""
+    errors: list[str] = list(missing(bundle))
+    warnings: list[str] = []
+
     if errors:
         return {
             "ok": False,
@@ -163,9 +548,13 @@ def dry_run_bundle(
                 f"The file's header row is: {header[:300]}"
             )
 
-    known = {a["name"].lower() for a in accounts}
-    known |= {strip_code_suffix(a["name"]) for a in accounts}
-    known |= {a.name.lower() for a in db.query(Account).all()}
+    known = {spec_path(a).lower() for a in accounts}
+    known |= {strip_code_suffix(spec_path(a)) for a in accounts}
+    for acct, path in account_paths(db):
+        known |= {acct.name.lower(), strip_code_suffix(acct.name)}
+        known |= {path.lower(), strip_code_suffix(path)}
+    for _, _, alias in numbered_aliases(account_paths(db)):
+        known |= {alias.lower(), strip_code_suffix(alias)}
 
     # A journal whose every line is 0.00 "balances" — and then posts nothing.
     # That is what an unrecognised amount column looks like from here: the
@@ -230,8 +619,16 @@ def dry_run_bundle(
 
     opening_balances: list[dict] = []
     if "tb" in bundle and "tb" in parsers:
-        tb, tb_errors = parsers["tb"](bundle["tb"])
+        tb_read, tb_errors = parsers["tb"](bundle["tb"])
         errors.extend(tb_errors)
+        # the trial balance keyed the way the journal is (#690); a name as
+        # the file wrote it is kept for an account the chart lacks
+        tb: dict[str, Decimal] = {}
+        tb_names: dict[str, str] = {}
+        for raw_name, net in tb_read.items():
+            key = strip_code_suffix(raw_name)
+            tb[key] = tb.get(key, Decimal("0")) + net
+            tb_names.setdefault(key, raw_name)
         if not tb:
             header = (bundle["tb"].lstrip("\ufeff").splitlines() or [""])[0]
             errors.append(
@@ -259,7 +656,8 @@ def dry_run_bundle(
             # to exactly zero or that post fails mid-import.
             if _q(abs(sum(d for _, d in residuals))) == 0:
                 opening_balances = [
-                    {"account": name, "amount": float(diff)} for name, diff in residuals
+                    {"account": name, "name": tb_names[name], "amount": float(diff)}
+                    for name, diff in residuals
                 ]
                 warnings.append(
                     f"Trial balance differs from the journals on "
@@ -278,58 +676,175 @@ def dry_run_bundle(
         # beside an accrual journal) has said so in a note of its own.
         warnings.append("No trial balance file supplied — balance verification skipped")
 
-    existing = {a.name.lower() for a in db.query(Account).all()}
+    # Every account an opening balance lands on is in the planned chart, or
+    # is planned now, or the import is refused with its name (#690): the
+    # apply used to skip one it could not find and post a short entry.
+    extra, notes, missing = _opening_accounts(db, accounts, opening_balances)
+    accounts = accounts + extra
+    warnings.extend(notes)
+    if missing:
+        errors.append(_missing_problem(missing))
+
+    # Preview the parent rules the import applies (#416): the same plan the
+    # apply follows, so the inheritance and refusal warnings — identical
+    # words — are what the import will do with the links.
+    for decision in sorted(_plan_accounts(db, accounts), key=lambda d: d["index"]):
+        if decision["warning"]:
+            warnings.append(decision["warning"])
+
+    # A value longer than its column is cut to fit on import, and said so
+    # (PostgreSQL refuses it; SQLite took it): the same sentences here.
+    warnings.extend(_column_fit_notes(db, accounts, journals, seen))
+
+    existing = set(books_by_name(db)) | set(onto_accounts(db, accounts))
     return {
         "ok": not errors,
         "errors": errors,
         "warnings": warnings,
         "accounts": len(accounts),
         # the chart's accounts not in the books yet: what an import would make
-        "new_accounts": len([a for a in accounts if a["name"].lower() not in existing]),
+        "new_accounts": len(
+            [a for a in accounts if spec_path(a).lower() not in existing]
+        ),
         "journals": len(journals),
         "duplicate_journals": len(duplicates),
         "opening_balances": opening_balances,
     }
 
 
+def _column_fit_notes(db: Session, accounts, journals, seen) -> list[str]:
+    """What the import will cut to fit a column: the planned accounts'
+    names and descriptions and each posted journal line's memo, in the words
+    the import's own cut says (column_fit)."""
+    from app.models.transactions import TransactionLine
+
+    notes: list[str] = []
+    for decision in sorted(_plan_accounts(db, accounts), key=lambda d: d["index"]):
+        spec = decision["spec"]
+        notes.extend(
+            fit_notes(Account(name=spec["name"], description=spec["description"]))
+        )
+    for group in journals:
+        if not group or _group_reference(group) in seen:
+            continue
+        journal = journal_label(_group_reference(group), group[0]["date"])
+        for row in group:
+            if row["debit"] == 0 and row["credit"] == 0:
+                continue
+            description = row.get("description") or None
+            for sentence in fit_notes(
+                TransactionLine(description=description),
+                label=line_label(journal, description),
+            ):
+                if sentence not in notes:
+                    notes.append(sentence)
+    return notes
+
+
 def run_import_bundle(
-    db: Session, bundle: dict, parsers: dict, source_type: str, source_label: str
+    db: Session,
+    bundle: dict,
+    parsers: dict,
+    source_type: str,
+    source_label: str,
+    missing: Callable[[dict], list[str]] = missing_files,
 ) -> dict:
-    """Execute the import. Refuses when the dry-run fails."""
-    verdict = dry_run_bundle(db, bundle, parsers, source_label, source_type)
+    """Execute the import. Refuses when the dry-run fails. A value longer
+    than its column is cut to the column's length and the answer says so
+    (column_fit): PostgreSQL refuses it otherwise, and nothing is saved."""
+    cut: list[str] = []
+    with fit_to_columns(db, cut):
+        result = _run_import_bundle(
+            db, bundle, parsers, source_type, source_label, missing
+        )
+    return add_notes(result, cut)
+
+
+def _run_import_bundle(
+    db: Session,
+    bundle: dict,
+    parsers: dict,
+    source_type: str,
+    source_label: str,
+    missing: Callable[[dict], list[str]] = missing_files,
+) -> dict:
+    verdict = dry_run_bundle(db, bundle, parsers, source_label, source_type, missing)
     if not verdict["ok"]:
         return {**verdict, "imported_accounts": 0, "imported_journals": 0}
 
     accounts, _ = parsers["coa"](bundle["coa"])
+    # the accounts the dry run planned for the opening balances (#690),
+    # created with the chart; one it could not plan refuses before writing
+    extra, _, missing = _opening_accounts(
+        db, accounts, verdict.get("opening_balances") or []
+    )
+    if missing:
+        return {
+            **verdict,
+            "ok": False,
+            "errors": list(verdict["errors"]) + [_missing_problem(missing)],
+            "imported_accounts": 0,
+            "imported_journals": 0,
+        }
+    accounts = accounts + extra
     created = 0
-    by_name: dict[str, Account] = {a.name.lower(): a for a in db.query(Account).all()}
-    for spec in accounts:
-        key = spec["name"].lower()
-        if key in by_name:
-            continue
+    warnings = list(verdict.get("warnings") or [])
+    # the books' accounts by path, then by name (NEW-203)
+    by_name: dict[str, Account] = books_by_name(db)
+    onto = onto_accounts(db, accounts)
+    for path, acct in onto.items():
+        by_name.setdefault(path, acct)
+    new_paths: list[tuple[str, Account]] = []
+    # The dry run's plan, parents first. Its parent warnings are already in
+    # `warnings` (carried from the verdict), so they are not added twice.
+    made: dict[int, Account] = {}
+    for decision in _plan_accounts(db, accounts):
+        spec = decision["spec"]
         acct = Account(
             name=spec["name"],
-            account_number=spec["code"],
+            account_number=decision["number"],
             account_type=spec["type"],
             description=spec["description"],
+            # the dialect's finer type (#390), the parent's when it hands one
+            # down, else the default where the file's does not fit
+            detail_type=decision["detail_type"],
         )
         # A dialect may say what kind of account it is (a bank, a card) and
-        # whose sub-account it is ("Parent:Child", the parent listed first).
+        # whose sub-account it is ("Parent:Child").
         if spec.get("bank_kind"):
             acct.bank_kind = spec["bank_kind"]
-        parent_name = (spec.get("parent") or "").lower()
-        if parent_name and parent_name in by_name:
-            acct.parent_id = by_name[parent_name].id
-        # Source-system codes can collide with the seeded chart's numbers —
-        # the name stays authoritative; drop the code rather than fail.
-        if spec["code"] and (
-            db.query(Account).filter(Account.account_number == spec["code"]).first()
-        ):
-            acct.account_number = None
+        if decision["parent"] is not None:
+            kind, ref = decision["parent"]
+            acct.parent_id = ref.id if kind == "books" else made[ref].id
         db.add(acct)
         db.flush()
-        by_name[key] = acct
+        declared = getattr(spec.get("detail_type"), "value", spec.get("detail_type"))
+        if declared and acct.detail_type != declared and not decision["inherited"]:
+            # an AR away from 1100, a Bank with no bank kind: the model gave
+            # the default (#390); say so rather than drop the file's word
+            # (a type that gave way to the parent's is already noted above)
+            warnings.append(
+                f"'{acct.name}' is {detail_label(declared)} in the file and came in "
+                f"as {detail_label(acct.detail_type)}"
+            )
+        made[decision["index"]] = acct
+        by_name[spec_path(spec).lower()] = acct
+        new_paths.append((spec_path(spec), acct))
         created += 1
+    for _, acct in new_paths:
+        by_name.setdefault(acct.name.lower(), acct)
+    # the matching key of every account, books' and new (#690): what the
+    # trial balance and the journal's "Name (Code)" forms resolve through,
+    # paths before leaf names (NEW-203)
+    by_key: dict[str, Account] = {}
+    for acct, path in account_paths(db):
+        by_key.setdefault(strip_code_suffix(path), acct)
+    for path, acct in onto.items():
+        by_key.setdefault(strip_code_suffix(path), acct)
+    for acct in by_name.values():
+        by_key.setdefault(strip_code_suffix(acct.name), acct)
+    for acct, _, alias in numbered_aliases(account_paths(db)):
+        by_key.setdefault(strip_code_suffix(alias), acct)
 
     journals, _ = parsers["gl"](bundle["gl"])
 
@@ -340,10 +855,14 @@ def run_import_bundle(
 
         first_date = min(group[0]["date"] for group in journals if group)
         ob_lines = []
+        unresolved = []
         for entry in verdict["opening_balances"]:
             amount = _q(Decimal(str(entry["amount"])))
-            acct = by_name.get(entry["account"])
-            if acct is None or amount == 0:
+            acct = by_name.get(entry["account"]) or by_key.get(entry["account"])
+            if acct is None:
+                unresolved.append(entry.get("name") or entry["account"])
+                continue
+            if amount == 0:
                 continue
             ob_lines.append(
                 {
@@ -353,6 +872,10 @@ def run_import_bundle(
                     "description": f"Opening balance — {acct.name}",
                 }
             )
+        if unresolved:
+            # never a short opening entry (#690); nothing is committed yet
+            db.rollback()
+            raise DataProblem(_missing_problem(unresolved))
         opening_desc = f"{source_label} migration — opening balances"
         already_opened = (
             db.query(Transaction.id)
@@ -373,17 +896,27 @@ def run_import_bundle(
     posted = 0
     duplicates = 0
     seen = already_imported(db, source_type)
+    # A row that names its party (QuickBooks Online's Journal puts the
+    # block's name on every line it builds) and sits on Accounts Payable or
+    # Accounts Receivable is remembered with its posting, for the source to
+    # name once its contact lists are in (#915): a vendor-named A/P entry
+    # and a customer-named A/R line age as that party's (#897).
+    from app.services.control_journal_lines import _account as _control
+
+    ar_id, ap_id = _control(db, "1100"), _control(db, "2000")
+    named_control_lines: list[dict] = []
     for group in journals:
         if group and _group_reference(group) in seen:
             duplicates += 1
             continue
         lines = []
+        named_here: list[tuple[str, str]] = []
         for row in group:
             # Exact name first (disambiguated duplicates keep their code
             # suffix); the stripped form covers "Name (Code)" GL exports.
             acct = (
                 by_name.get(row["account"].lower())
-                or by_name[strip_code_suffix(row["account"])]
+                or by_key[strip_code_suffix(row["account"])]
             )
             debit = _q(row["debit"])
             credit = _q(row["credit"])
@@ -406,11 +939,18 @@ def run_import_bundle(
                     "description": row.get("description") or None,
                 }
             )
+            name = str(row.get("name") or "").strip()
+            if name and acct.id in (ar_id, ap_id):
+                named_here.append(
+                    ("payable" if acct.id == ap_id else "receivable", name)
+                )
         if not lines:
             continue
         first = group[0]
-        reference = first.get("journal") or first.get("reference") or None
-        create_journal_entry(
+        # Store the same value the dedupe key uses (cut to the column width),
+        # so a re-import recognises this journal (#498).
+        reference = _group_reference(group)
+        txn = create_journal_entry(
             db,
             first["date"],
             first.get("description")
@@ -420,12 +960,21 @@ def run_import_bundle(
             reference=reference,
         )
         posted += 1
+        for kind, name in dict.fromkeys(named_here):
+            named_control_lines.append(
+                {"kind": kind, "transaction_id": txn.id, "name": name}
+            )
 
     db.commit()
     return {
         **verdict,
+        "warnings": warnings,
         "imported_accounts": created,
         "imported_journals": posted,
+        # the A/P and A/R lines that named their party, for the source to
+        # resolve (#915); only when there are any, so the answer of a source
+        # whose rows carry no name reads as before
+        **({"named_control_lines": named_control_lines} if named_control_lines else {}),
         # journals the file held that posted nothing (all-zero lines)
         "skipped_journals": len([g for g in journals if g]) - posted - duplicates,
         # journals an earlier import already posted (same reference)

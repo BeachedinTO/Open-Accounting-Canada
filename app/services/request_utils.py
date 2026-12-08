@@ -9,16 +9,13 @@ from fastapi import Request
 
 
 def client_ip(request: Request) -> str:
-    """Best-effort client IP. Honors X-Forwarded-For ONLY when the deployment
-    declares it runs behind a trusted proxy (TRUST_PROXY_HEADERS) — otherwise
-    XFF is client-spoofable and would let an attacker forge the audited IP.
-    Direct deploys fall back to the socket peer."""
-    from app.config import TRUST_PROXY_HEADERS
+    """The client address as uvicorn reports it, for the audit tables.
 
-    fwd = request.headers.get("x-forwarded-for", "") if TRUST_PROXY_HEADERS else ""
-    if fwd:
-        # Take the first hop — that's the client (proxies append to the right).
-        return fwd.split(",")[0].strip()[:45]
+    Deliberately reads request.client only. uvicorn already rewrites it from
+    X-Forwarded-For when the socket peer is in FORWARDED_ALLOW_IPS, and
+    ignores the header otherwise, so trust is decided in one place; reading
+    the header here again would let a client forge the audited address on
+    any deploy that is reachable without a proxy. 45 chars fits IPv6."""
     client = request.client
     return (client.host if client else "")[:45]
 
@@ -71,6 +68,26 @@ def _ascii_file_name(name: str) -> str:
     return "".join(out)
 
 
+# Longest stem (the name before its extension) a download is given. A name
+# built from something a person typed (a 300-character vendor name) would
+# otherwise run as long as they typed it; the old per-route slugs stopped at
+# 40, and 80 keeps a full name and date range readable (#423).
+FILE_NAME_STEM_MAX = 80
+
+
+def _capped_file_name(name: str) -> str:
+    """The name with its stem cut to FILE_NAME_STEM_MAX characters and the
+    extension (".csv", ".pdf", ".ach") kept whole."""
+    stem, dot, ext = name.rpartition(".")
+    if not dot or not stem or not ext or len(ext) > 10 or not ext.isalnum():
+        stem, ext = name, ""
+    else:
+        ext = "." + ext
+    if len(stem) <= FILE_NAME_STEM_MAX:
+        return name
+    return stem[:FILE_NAME_STEM_MAX].rstrip(" -_.") + ext
+
+
 def file_name(*parts) -> str:
     """A file name from what the file is and who it is for, "_" between the
     parts and "-" between a name's words: ("W-2", 2026, "Lena Ortiz") ->
@@ -92,8 +109,10 @@ def content_disposition(filename: str, disposition: str = "inline") -> str:
     encoded, and every current browser uses it; ``filename="…"`` is a
     plain-ASCII stand-in for any reader that doesn't (and it is what the
     desktop shell reads)."""
-    name = _file_name_text(filename)
+    name = _capped_file_name(_file_name_text(filename))
+    # Transliteration can lengthen the ASCII name ("Æ" -> "AE"); cap it too.
+    fallback = _capped_file_name(_ascii_file_name(name))
     return (
-        f'{disposition}; filename="{_ascii_file_name(name)}"; '
+        f'{disposition}; filename="{fallback}"; '
         f"filename*=UTF-8''{quote(name, safe='')}"
     )

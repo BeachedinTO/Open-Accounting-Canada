@@ -28,9 +28,46 @@ DEFAULT_SETTINGS = {
     # Company type drives the vocabulary (Customer/Donor, Invoice/Pledge,
     # Class/Fund ...), the nonprofit nav items and reports, the default
     # dashboard layout and the on-demand net-asset accounts. Data never
-    # changes name; only what is rendered. business | nonprofit
+    # changes name; only what is rendered. business | nonprofit | construction
     "company_type": "business",
     "company_name": "My Company",
+    # Display name, a trade name or DBA (#679): printed in place of the company
+    # name on the customer's documents (invoice, sales receipt, estimate,
+    # statement, credit memo), the invoice and statement emails and the public
+    # pay page. Tax and payroll forms keep company_name, the legal name. Empty
+    # prints the company name, as before.
+    "display_name": "",
+    # First month of the fiscal year, "1"-"12" (#444). "1" = the calendar
+    # year (the default) and changes nothing. Moves reports' fiscal-year
+    # presets and default periods, the dashboard's profit card and nonprofit
+    # FY-to-date; payroll forms (W-2, 941) stay on the calendar year by law.
+    "fiscal_year_start_month": "1",
+    # Which basis the Profit & Loss and Balance Sheet run on unless the
+    # report says otherwise (#483, docs/design/cash-basis.md): accrual |
+    # cash. Every other report reads accrual until it takes the switch.
+    "report_basis": "accrual",
+    # Legal entity type (#488) — separate from company_type, and placed away
+    # from it so a sibling PR editing that line merges cleanly. Drives which
+    # federal return the company files (Schedule C only for a sole proprietor
+    # or a single-member LLC taxed as one). "" = unset, so existing companies
+    # see no change until they choose. llc_tax_election is only meaningful
+    # when entity_type == "llc". Books never change; this is tax form only.
+    # entity_type: sole_proprietor | general_partnership | limited_partnership
+    #              | llp | llc | c_corp | s_corp
+    # llc_tax_election: disregarded | partnership | s_corp | c_corp
+    "entity_type": "",
+    "llc_tax_election": "",
+    # Account numbers on the chart (#567). "true" (the default) is how it
+    # always was: a label reads "6100 - Name", the chart has a Number
+    # column, accounts list by number, and the chart import hands a
+    # numberless row the next free number. "false" is for a company that
+    # does not number its accounts: every label, picker, report and PDF
+    # prints the name alone, accounts list by name within their type, the
+    # chart hides the column, and an imported row with no number stays
+    # unnumbered. A number is optional on the form either way; an account
+    # with one keeps it. The seeded chart keeps its numbers, and the
+    # control accounts are still found by theirs (control_accounts.py).
+    "use_account_numbers": "true",
     "company_address1": "",
     "company_address2": "",
     "company_city": "",
@@ -40,12 +77,26 @@ DEFAULT_SETTINGS = {
     "company_email": "",
     "company_website": "",
     "company_tax_id": "",
+    # Construction mode: the contractor's license number, printed in the
+    # estimate PDF's header, and the default terms / inclusions / exclusions
+    # text a new construction estimate starts with (editable on each one).
+    "company_license": "",
+    "estimate_terms": "",
+    # How a construction estimate is priced (#774): "line_markup", each line
+    # its cost plus its own markup, or "commercial_bid", lines at cost with
+    # packages, allowances, alternates and four markups under the subtotal.
+    # Commercial bid is the default, so a construction company keeps the bid
+    # sheet it has unless it picks markup per line. The default markup percent
+    # (0 to 1000, blank is 0) prefills a new line in the markup per line form.
+    "estimate_style": "commercial_bid",
+    "estimate_default_markup_pct": "",
     "operator_name": "",
     "operator_email": "",
     # Desktop: "true" signs the company out whenever the app is quit, so the
     # next start asks for the password (services/auth.py). Off by default.
     "ask_password_on_start": "false",
     "default_terms": "Net 30",
+<<<<<<< HEAD
     "default_tax_rate": "13",  # bsq: Ontario HST
     # bsq (Canada): "true" posts tax on bills and vendor credits to 1350 HST
     # Recoverable (ITCs) instead of adding it to what the purchase cost.
@@ -57,12 +108,33 @@ DEFAULT_SETTINGS = {
     "invoice_customer_job": "false",
     # bsq: WSIB premium per $100 of insurable earnings (bsq's rate: 4.31)
     "wsib_rate": "0",
+=======
+    "default_tax_rate": "0.0",
+    # Construction: the use tax a contractor self-assesses on materials it
+    # buys untaxed for a "contractor pays" job, a PERCENT like
+    # default_tax_rate. Empty is the default tax rate.
+    "use_tax_rate": "",
+    # "false" starts every new sales line (invoice, estimate, sales receipt,
+    # credit memo, recurring, Quick Entry) and every new item untaxed (#486):
+    # a service company that charges no sales tax stops unticking the Tax box
+    # line by line. "true" (the default) is how it always was. A line or an
+    # item that says is_taxable keeps what it says; a tax-exempt customer
+    # still makes every line untaxed.
+    "new_lines_taxable": "true",
+>>>>>>> v2.32.3
     "invoice_prefix": "",
     "invoice_next_number": "1001",
     "estimate_prefix": "E-",
     "estimate_next_number": "1001",
     "invoice_notes": "Thank you for your business.",
     "invoice_footer": "",
+    # Giving statements (#415, nonprofit mode): the ministry's own footer on
+    # the year-end statement (its address, website, EIN, a verse) replaces the
+    # old product footer. Plain text with line breaks, escaped on the page;
+    # empty prints what printed before, minus the product name. The opening
+    # message is a saved giving-statement message (invoice_messages table), not
+    # a settings key. The IRS sentence is always printed and is not editable.
+    "giving_statement_footer": "",
     # Feature 10: Closing Date Enforcement
     "closing_date": "",
     "closing_date_password": "",
@@ -74,11 +146,83 @@ DEFAULT_SETTINGS = {
     "smtp_from_email": "",
     "smtp_from_name": "",
     "smtp_use_tls": "true",
+    # Copied on every email the program sends (#611): comma-separated
+    # addresses; Cc shows to the recipient, Bcc does not.
+    "smtp_always_cc": "",
+    "smtp_always_bcc": "",
     # Feature 15: Company Logo
     "company_logo_path": "",
     "invoice_show_logo": "true",
+    # Logo only (#682): "true" prints the logo without the company-name
+    # heading on the customer's documents (invoice, sales receipt, estimate,
+    # statement, credit memo), for a logo that already carries the name. Only
+    # when a logo prints: without one the heading stays, so a document never
+    # goes out nameless. The address block prints either way.
+    "invoice_logo_only": "false",
+    # the Amount Due box beside Bill To on invoices and pledges (#680)
+    "invoice_show_amount_due": "true",
+    # The company's own logo in SlowBooks Pro (2.32.0): "true" shows the logo
+    # above in the top bar while signed in, on the sign-in screen and beside
+    # the company in the lists of companies (app/services/company_logo.py).
+    # Off by default; an administrator's, offered only once a logo is set.
+    "company_logo_in_app": "false",
     # Report PDF paper size: letter | a4
     "pdf_paper_size": "letter",
+    # Pre-printed check stock (#440, from discussion #354). "plain" prints
+    # the full voucher — labels, lines, borders and the two stubs — as it
+    # always has. "preprinted" prints only the values (payee, amount, amount
+    # in words, date, memo) onto stock that already carries "PAY TO THE ORDER
+    # OF", the MEMO and signature lines and the borders; the stubs are
+    # unchanged. The nudge shifts the check portion only (not the stubs) to
+    # line the values up with the pre-printed boxes, in inches from -0.5 to
+    # +0.5. Stored as a decimal string.
+    "check_stock": "plain",
+    # Check position (#727): "bottom" prints stub / stub / check as it
+    # always has; "top" prints the check face in the top third and two
+    # vouchers below it, for QuickBooks Desktop's standard voucher stock.
+    # The stock and the nudges apply to the face in either position.
+    "check_position": "bottom",
+    # Check memo (#800): what a bill payment's check memo carries when
+    # none is typed on the payment: "reference" (the bill's invoice number,
+    # "Invoice 196132"), "memo" (the bill's whole memo, as before) or "none".
+    "check_memo": "reference",
+    "check_nudge_x_in": "0",
+    "check_nudge_y_in": "0",
+    # Blank check stock (#739): "true" prints what pre-printed stock would
+    # carry — the logo, the bank's name and city, the fractional routing
+    # number and the MICR line from the bank account's check details — on
+    # the plain layout, with every field where it already prints. The MICR
+    # amount field is left for the bank of first deposit unless
+    # check_micr_amount is "true".
+    "check_blank_stock": "false",
+    "check_micr_amount": "false",
+    # The dollar sign on the amount in figures (#799): "true" prints the
+    # amount box as "1,234.56", for check stock that prints its own "$"
+    # beside the box. The amount in words, the stubs and the vouchers keep
+    # theirs; plain, pre-printed and blank stock and the test check alike.
+    "check_amount_no_dollar_sign": "false",
+    # Asterisks before the amount in figures (#1239): "true" prints the
+    # amount box as "$**1,234.56" ("**1,234.56" with the sign left off), so
+    # nothing can be written in front of it.
+    "check_amount_asterisk_fill": "false",
+    # Per-field check layout (#749): each value on the check face (payee,
+    # payee address, date, amount in figures, amount in words, memo) moved,
+    # sized and bolded on its own, on top of the nudges, as JSON of what
+    # differs from today's face (settings_service._clean_check_field_layout).
+    # "" is today's layout, so a company that never sets it sees no change.
+    "check_field_layout": "",
+    # Deposit slip stock (#798): "plain" prints SlowBooks' own deposit slip
+    # (#260) on plain paper, as it always has. "preprinted" prints only the
+    # figures — the date, the account, the cash, each check's number and
+    # amount, the checks subtotal and the total — onto the bank's
+    # pre-printed slip, each where deposit_slip_layout puts it (JSON of what
+    # differs from settings_service.DEPOSIT_SLIP_DEFAULTS, "" for none), with
+    # no labels, no MICR line and no routing or account digits. The nudges
+    # shift the whole slip, in inches from -0.5 to +0.5.
+    "deposit_slip_stock": "plain",
+    "deposit_slip_layout": "",
+    "deposit_slip_nudge_x_in": "0",
+    "deposit_slip_nudge_y_in": "0",
     # Opening-balance wizard readiness metadata
     "chart_setup_source": "",
     "chart_setup_ready_at": "",
@@ -104,6 +248,20 @@ DEFAULT_SETTINGS = {
     # Square signs webhooks over the EXACT notification URL registered in
     # its dashboard; set this to that URL (required for webhook verification)
     "square_notification_url": "",
+    # Per-provider clearing account (#583). Off by default: a captured
+    # payment keeps posting to Undeposited Funds. When on, it posts to the
+    # provider's clearing account and the fee to the fee account. The account
+    # id settings are "" to use the on-demand defaults ("Stripe Clearing",
+    # "Merchant Account Fees", …); a chosen id overrides.
+    "stripe_clearing_enabled": "false",
+    "stripe_clearing_account_id": "",
+    "stripe_fee_account_id": "",
+    "paypal_clearing_enabled": "false",
+    "paypal_clearing_account_id": "",
+    "paypal_fee_account_id": "",
+    "square_clearing_enabled": "false",
+    "square_clearing_account_id": "",
+    "square_fee_account_id": "",
     # SimpleFIN bank feeds (user-held bridge.simplefin.org credential).
     # access_url embeds basic-auth creds — listed in SECRET_KEYS.
     "simplefin_access_url": "",
@@ -113,18 +271,110 @@ DEFAULT_SETTINGS = {
     "simplefin_reversed": "[]",
     "simplefin_accounts_cache": "[]",  # last-seen bridge accounts, for the UI
     "simplefin_last_sync": "",
+    # JSON {simplefin id: ISO time} (#905): each feed's own last sync, so a
+    # feed mapped later gets the first-sync window rather than the overlap
+    # after the others' last sync. "" = not kept yet (a connection from
+    # before 2.32.0): its mapped feeds are seeded from simplefin_last_sync.
+    "simplefin_feed_last_sync": "",
+    # Mercury read-only feed; mapping and sync state are managed by its routes.
+    "mercury_api_token": "",
+    "mercury_webhook_secret": "",
+    # Make Deposits (#734): the bank account id the Deposits page opens on,
+    # and the one listed first under Undeposited Funds in a payment's or a
+    # sales receipt's Deposit To. "" = none, the list's own order as before.
+    # A deposit or a payment already saved keeps its own account.
+    "default_deposit_account_id": "",
+    # Make Deposits (#735): a JSON list of the bank account ids the
+    # destination list offers (Make Deposits, and the bank accounts in a
+    # payment's or a sales receipt's Deposit To); "[]" = every bank account,
+    # as before. An account off the list is hidden nowhere else (chart,
+    # registers, reports), and a deposit already in it keeps it. The default
+    # deposit account above must be on the list, or the list empty.
+    "deposit_account_ids": "[]",
+    # Customer deposits and retainers (#1237): a JSON list of liability
+    # account ids (active, not a bank or credit card, not a control account)
+    # that Record Payment offers in Deposit To, in a group of their own, to
+    # apply money held for a customer to its invoices (DR the liability / CR
+    # A/R, no money moves). Only Record Payment offers them; a payment to one
+    # is applied to invoices in full. "[]" = none, the form as before.
+    "customer_deposit_account_ids": "[]",
     # Class tracking (#243): "true" starts every entry form with no class
     # chosen and asks before a transaction is saved without one (it would
     # be reported under Uncategorized); "false" starts the picker on
     # Uncategorized and asks nothing.
     "class_warn_blank": "false",
+    # QuickBooks Desktop's warnings (#481), off until a company turns them
+    # on under Settings → Transaction Warnings: a transaction dated more
+    # than N days before today or after it asks before it saves (the closing date keeps its own lock); a check,
+    # register payment or bill payment whose number the bank account
+    # already has is a 409 the person answers (keep the number or edit it);
+    # saving changes to a transaction already saved asks first.
+    "warn_date_past": "false",
+    "warn_date_past_days": "90",
+    "warn_date_future": "false",
+    "warn_date_future_days": "30",
+    "warn_duplicate_check_number": "false",
+    "warn_edit_transaction": "false",
+    # A sale of more of a stock item than is on hand (#642): "false" posts
+    # it, as always, and the response says so (a `warnings` list the forms
+    # show; the count goes below zero until the receiving bill is entered).
+    # "true" refuses it with a 422 naming the item and how many short.
+    "inventory_refuse_oversell": "false",
     # Sidebar items a company doesn't use, hidden from the menu (#334): a
     # JSON list of nav-link pages ("payroll", "hr-onboarding", …) and nav
     # sections ("section:Payroll & HR"). The pages stay reachable by
     # address. Empty = everything shows.
     "hidden_menu": "[]",
+    # Direct deposit (discussion #211): what the bank needs at the top of
+    # an ACH file, saved once so a processed pay run downloads its file
+    # from the page. The bank's routing number is the file's destination
+    # and the originating DFI; the two 10-character identifiers are the
+    # bank's to assign (usually "1" + EIN) and fall back to the EIN; the
+    # company account funds the credits and is encrypted at rest.
+    "ach_bank_routing": "",
+    "ach_bank_name": "",
+    "ach_immediate_origin": "",
+    "ach_company_id": "",
+    "ach_company_account": "",
+    # Where a pay run posts (#620): the account id for each piece, "" for the
+    # seeded account it always used (services/payroll_accounts.py holds the
+    # table). Net pay takes a bank account or a liability such as 2300
+    # Payroll Liabilities, for wages paid later; the two expenses take an
+    # expense or cost of goods sold account; each payable a liability.
+    "payroll_net_pay_account_id": "",
+    "payroll_wages_account_id": "",
+    "payroll_employer_tax_account_id": "",
+    "payroll_federal_withholding_account_id": "",
+    "payroll_state_withholding_account_id": "",
+    "payroll_social_security_account_id": "",
+    "payroll_medicare_account_id": "",
+    "payroll_futa_account_id": "",
+    "payroll_suta_account_id": "",
+    "payroll_other_deductions_account_id": "",
+    # The paid-leave employer share as the agency determined it (#825):
+    # "yes" (ESD / OED determined it applies), "no" (it does not), or
+    # "headcount", the pay run's own count (Washington PFML from 50
+    # employees working in Washington, Paid Leave Oregon from 25), the
+    # behaviour before the setting. services/state_tax/employer_share.py.
+    "payroll_wa_pfml_employer_share": "headcount",
+    "payroll_or_paid_leave_employer_share": "headcount",
+    # Memorized transactions and recurring invoices (#605): "true" (the
+    # default) enters every due auto-enter schedule when the app opens and
+    # once a day while it runs, every missed occurrence in order
+    # (services/scheduler.py). "false" leaves them to Enter All Due, Enter
+    # now, or a server's cron run of scripts/run_recurring.py.
+    "auto_enter_on_open": "true",
     # Phase 10: Late Fee Automation
     "late_fee_enabled": "false",
     "late_fee_rate": "1.5",
     "late_fee_grace_days": "15",
+    # Collections (#653): "true" lets the app send the due payment reminders
+    # itself, once a day, when someone opens it. last_run is the ISO date of
+    # that automatic run, so it happens once however often the app loads.
+    "invoice_reminders_auto": "false",
+    "invoice_reminders_last_run": "",
+    # Who is reminded about a sub-customer billed with its parent (a tenant
+    # billed with its property): property, tenant or both. The property,
+    # whose A/R the invoice sits on, unless chosen otherwise.
+    "invoice_reminders_billed_sub_to": "property",
 }

@@ -7,18 +7,33 @@ from datetime import date
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.services.settings_service import default_sales_tax_rate
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.routes.invoices.helpers import refuse_zero_total, resolve_line_taxable
+from app.models.invoices import Invoice
 from app.models.recurring import RecurringInvoice, RecurringInvoiceLine
 from app.models.contacts import Customer
-from app.schemas.recurring import RecurringCreate, RecurringUpdate, RecurringResponse
+from app.schemas.recurring import (
+    GenerateRequest,
+    RecurringCreate,
+    RecurringResponse,
+    RecurringUpdate,
+)
 from app.services.accounting import compute_line_totals
 from app.services.jobs_service import (
     refuse_other_customers_jobs,
     refuse_other_customers_jobs_on_edit,
 )
-from app.services.recurring_service import generate_due_invoices
+from app.services.recurring_service import (
+    InstallmentTaken,
+    anchor_day_of,
+    generate_due_invoices,
+    roll_next_due_forward,
+)
+from app.services.payment_terms import picked_term_id, retie
 from app.services.terminology import terms_from_db
+from app.services.tax_exemption import note_certificate
 
 router = APIRouter(prefix="/api/recurring", tags=["recurring"])
 
@@ -63,6 +78,30 @@ def _refuse_end_before_start(start: date, end: date | None) -> None:
         )
 
 
+def _ended_on_resume(stored: date | None, sent: date, resumes: date) -> str:
+    """Why ticking Active again is refused: the schedule would be past its
+    end date on its first installment. The request is refused and rolled
+    back, so the end date named is the one the schedule has, not the one
+    the request sent (2.31.1 gate W-81(c) quoted the request's); an end date
+    sent that is still too early is named as such, with the date the
+    schedule would resume on."""
+    tail = "; move or clear the end date first."
+    if sent == stored:
+        return f"This schedule has ended: its end date was {stored.isoformat()}" + tail
+    sent_too_early = (
+        f"the end date sent, {sent.isoformat()}, is before "
+        f"{resumes.isoformat()}, the next due date it would resume on, so "
+        "nothing was changed"
+    )
+    if stored is None:
+        return "This schedule would end as soon as it resumed: " + sent_too_early + tail
+    return (
+        f"This schedule has ended: its end date was {stored.isoformat()}, and "
+        + sent_too_early
+        + tail
+    )
+
+
 def _schedule_noun(db: Session) -> str:
     """The schedule as the company's vocabulary names it: "recurring
     invoice", or "recurring pledge" for a nonprofit."""
@@ -81,6 +120,10 @@ def create_recurring(data: RecurringCreate, db: Session = Depends(get_db)):
     # Refused here rather than skipped at every run: a template that adds up
     # to nothing generated $0.00 invoices that then showed as overdue.
     resolve_line_taxable(db, data.lines, customer)
+    # No rate sent: the company's Default Tax Rate, as the form starts a
+    # schedule (#1129); a rate sent, 0 included, is kept.
+    if data.tax_rate is None:
+        data.tax_rate = float(default_sales_tax_rate(db))
     refuse_zero_total(
         compute_line_totals(data.lines, data.tax_rate)[2], _schedule_noun(db)
     )
@@ -92,6 +135,9 @@ def create_recurring(data: RecurringCreate, db: Session = Depends(get_db)):
         end_date=data.end_date,
         next_due=data.start_date,
         terms=data.terms,
+        # its invoices follow the term these terms name now, or the entry
+        # the person explicitly picked (#664)
+        payment_term_id=picked_term_id(db, data.terms, data.payment_term_id),
         tax_rate=data.tax_rate,
         notes=data.notes,
         class_id=data.class_id,
@@ -111,7 +157,7 @@ def create_recurring(data: RecurringCreate, db: Session = Depends(get_db)):
                 is_taxable=(
                     line_data.is_taxable if line_data.is_taxable is not None else True
                 ),
-                line_order=line_data.line_order or i,
+                line_order=i,
             )
         )
 
@@ -119,6 +165,7 @@ def create_recurring(data: RecurringCreate, db: Session = Depends(get_db)):
     db.refresh(rec)
     resp = RecurringResponse.model_validate(rec)
     resp.customer_name = customer.name
+    note_certificate(db, resp, customer, rec.next_due, rec.job_id)
     return resp
 
 
@@ -129,7 +176,9 @@ def update_recurring(rec_id: int, data: RecurringUpdate, db: Session = Depends(g
         raise HTTPException(status_code=404, detail="Recurring invoice not found")
     if "end_date" in data.model_fields_set:
         _refuse_end_before_start(rec.start_date, data.end_date)
-    changes = data.model_dump(exclude_unset=True, exclude={"lines"})
+    changes = reject_null_updates(
+        RecurringInvoice, data.model_dump(exclude_unset=True, exclude={"lines"})
+    )
     # A changed job must be the schedule's customer's (NEW-36); a job sent
     # unchanged, or left alone, is not judged (the lines carry none).
     refuse_other_customers_jobs_on_edit(db, rec, changes, None, _schedule_noun(db))
@@ -141,8 +190,40 @@ def update_recurring(rec_id: int, data: RecurringUpdate, db: Session = Depends(g
             compute_line_totals(data.lines, tax_rate)[2], _schedule_noun(db)
         )
 
+    was_active = rec.is_active
+    stored_end = rec.end_date
+    terms_before = rec.terms
+    # An explicit pick goes through picked_term_id, not straight onto the
+    # column, so a bad one is refused (#664).
+    pick = changes.pop("payment_term_id", None)
     for key, val in changes.items():
         setattr(rec, key, val)
+    # terms the person changed tie the schedule anew; the same terms sent
+    # back leave it as it was saved (#664)
+    retie(db, rec, terms_before)
+    # an explicit pick ties it even when its text is the entry's own name,
+    # so a legacy schedule can finally follow a term added since (#664)
+    if pick is not None:
+        rec.payment_term_id = picked_term_id(db, rec.terms, pick)
+
+    # Re-activating a paused template resumed from a stale next_due and
+    # back-dated an invoice for every missed period (and a date inside the
+    # closing date made generate refuse every schedule). When Active goes
+    # from off to on, roll next_due forward by whole periods to the first
+    # occurrence on or after today; missed periods are skipped, not billed.
+    # The roll holds to the schedule's start day (2.31.1 gate W-85).
+    if changes.get("is_active") and not was_active:
+        rec.next_due = roll_next_due_forward(
+            rec.next_due, rec.frequency, date.today(), 1, anchor_day_of(rec)
+        )
+        # Ticking Active on a schedule past its end date did nothing but
+        # answer 200 (2.31.1 gate W-81): it can never bill again until the
+        # end date moves, so say so. An end date cleared or moved past the
+        # next due date in the same request is what makes it active again.
+        if rec.end_date and rec.next_due > rec.end_date:
+            detail = _ended_on_resume(stored_end, rec.end_date, rec.next_due)
+            db.rollback()
+            raise HTTPException(status_code=409, detail=detail)
 
     if data.lines is not None:
         db.query(RecurringInvoiceLine).filter(
@@ -161,7 +242,7 @@ def update_recurring(rec_id: int, data: RecurringUpdate, db: Session = Depends(g
                         if line_data.is_taxable is not None
                         else True
                     ),
-                    line_order=line_data.line_order or i,
+                    line_order=i,
                 )
             )
 
@@ -170,6 +251,7 @@ def update_recurring(rec_id: int, data: RecurringUpdate, db: Session = Depends(g
     resp = RecurringResponse.model_validate(rec)
     if rec.customer:
         resp.customer_name = rec.customer.name
+    note_certificate(db, resp, rec.customer, rec.next_due, rec.job_id)
     return resp
 
 
@@ -178,16 +260,129 @@ def delete_recurring(rec_id: int, db: Session = Depends(get_db)):
     rec = db.query(RecurringInvoice).filter(RecurringInvoice.id == rec_id).first()
     if not rec:
         raise HTTPException(status_code=404, detail="Recurring invoice not found")
+    # A template that has made invoices cannot be deleted: deleting it left
+    # those invoices pointing at a template that no longer existed
+    # (SlowBooks-Pro-Testing#101). It keeps billing until the user acts.
+    made = db.query(Invoice).filter(Invoice.recurring_invoice_id == rec.id).count()
+    if made:
+        t = terms_from_db(db)
+        noun = t("invoice") if made == 1 else t("invoices")
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This {_schedule_noun(db)} has made {made} {noun}, so it "
+                "cannot be deleted, and it keeps billing until you act. Set an "
+                "End Date to stop it for good, or clear Active to pause it."
+            ),
+        )
     db.delete(rec)
     db.commit()
     return {"message": "Recurring invoice deleted"}
+
+
+def _query_or_body(name: str, in_query, data):
+    """A generate parameter from the query or the body (#810). Sent both
+    ways, they must agree: two different dates are a 422, since either one
+    could be the installment the caller meant."""
+    in_body = getattr(data, name, None) if data is not None else None
+    if in_query is not None and in_body is not None and in_query != in_body:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"The {name} date was sent twice, as {in_query.isoformat()} in "
+                f"the query and {in_body.isoformat()} in the body. Send it "
+                "once, or the same date both ways."
+            ),
+        )
+    return in_body if in_body is not None else in_query
+
+
+@router.post("/{rec_id}/generate")
+def generate_one(
+    rec_id: int,
+    dated: date = Query(default=None),
+    occurrence: date = Query(default=None),
+    data: GenerateRequest | None = None,
+    db: Session = Depends(get_db),
+):
+    """Enter this one schedule's installment now (#605, the Memorized
+    transactions page's Enter now), due or not: `occurrence`, the
+    installment the page showed (the next due date when not sent), dated
+    its scheduled date or `dated`; the schedule moves on from the scheduled
+    date. Each is read from the query or from a JSON body
+    (`{"occurrence": ..., "dated": ...}`, as Enter now on a memorized
+    schedule takes it); one sent both ways with two different dates is a
+    422 naming both, and nothing is created (#810). The installment is
+    claimed before anything posts, so one that is no longer the next
+    (generated meanwhile by another window, Generate or Enter All Due, or
+    the schedule edited) is a 409, "That installment was just generated",
+    and nothing is created (2.31.1 gate W-71); one after the next due date
+    is a 409 saying it is not the next one."""
+    occurrence = _query_or_body("occurrence", occurrence, data)
+    dated = _query_or_body("dated", dated, data)
+    rec = db.query(RecurringInvoice).filter(RecurringInvoice.id == rec_id).first()
+    if not rec:
+        raise HTTPException(status_code=404, detail="Recurring invoice not found")
+    asked = occurrence or rec.next_due
+    if asked != rec.next_due:
+        raise InstallmentTaken(rec, asked)
+    # Ended before paused (2.31.1 gate W-64): the generator marks a schedule
+    # past its end date inactive, so the paused sentence fired for one that
+    # had ended, and resuming it would not have helped.
+    if rec.end_date and rec.next_due > rec.end_date:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This schedule has ended: its end date was "
+                f"{rec.end_date.isoformat()}, so nothing was created. Move or "
+                "clear the end date to bill it again."
+            ),
+        )
+    if not rec.is_active:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This schedule is paused. Resume it to enter the invoice, "
+                "or enter one by hand."
+            ),
+        )
+    skipped: list = []
+    created_ids = generate_due_invoices(
+        db,
+        rec.next_due,
+        skipped=skipped,
+        only_id=rec.id,
+        dated=dated,
+        occurrence=asked,
+    )
+    if skipped:
+        raise HTTPException(status_code=409, detail=skipped[0]["message"])
+    if not created_ids:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"This {_schedule_noun(db)} is past its end date, so nothing "
+                "was created. Move or clear the end date to bill it again."
+            ),
+        )
+    db.refresh(rec)
+    return {
+        "invoices_created": len(created_ids),
+        "invoice_ids": created_ids,
+        "occurrence": asked,
+        "next_due": rec.next_due,
+        "skipped": skipped,
+    }
 
 
 @router.post("/generate")
 def generate_now(as_of: date = Query(default=None), db: Session = Depends(get_db)):
     """Manually trigger generation of all due recurring invoices — one
     installment per template per call. `as_of` (default today) lets a
-    catch-up or a test run generate a past installment deterministically."""
+    catch-up or a test run generate a past installment deterministically.
+    Each installment is claimed before it posts, so two at once never
+    invoice one period twice; a schedule another generation holds is
+    skipped and named."""
     skipped: list = []
     created_ids = generate_due_invoices(db, as_of, skipped=skipped)
     return {

@@ -20,6 +20,18 @@ from tests.test_theme_contrast import (  # noqa: E402,F401  (the fixtures)
 )
 
 
+@pytest.fixture(autouse=True)
+def _no_edit_question(company):
+    """These are about what an edit saves: the "Warn when editing a
+    transaction" question before it, and the date question the books' fixed
+    dates will draw as they age (#481, tests/test_browser_transaction_warnings.py),
+    are turned off for them."""
+    company.put(
+        "/api/settings",
+        json={"warn_edit_transaction": "false", "warn_date_past": "false"},
+    )
+
+
 def test_edit_opens_the_bill_filled_in_and_save_changes_the_total(
     browser, company, books, client
 ):
@@ -30,6 +42,8 @@ def test_edit_opens_the_bill_filled_in_and_save_changes_the_total(
         row = page.locator(
             f"#page-content tbody tr:has-text('{bill['bill_number']}')"
         ).first
+        # the list's row for that bill, once drawn: read what is there
+        row.wait_for(state="attached", timeout=5000)
         assert row.locator("button:has-text('Edit')").count() == 1
         page.evaluate(f"async () => {{ await BillsPage.showForm({bill['id']}); }}")
         page.wait_for_function(OPEN, timeout=5000)
@@ -130,14 +144,14 @@ def test_edit_shows_a_taxed_bills_tax_and_its_own_total(
         page.wait_for_function(OPEN, timeout=5000)
         settle(page, handled)
         shown = page.evaluate("""() => ({
-                amounts: [...document.querySelectorAll('#bill-lines .line-amount')].map(c => c.textContent),
+                amounts: [...document.querySelectorAll('#bill-lines .line-amt')].map(c => c.value),
                 subtotal: document.getElementById('bill-subtotal').textContent,
                 taxLabel: document.getElementById('bill-tax').previousElementSibling.textContent,
                 tax: document.getElementById('bill-tax').textContent,
                 total: document.getElementById('bill-total').textContent,
             })""")
         assert shown == {
-            "amounts": ["$33.43", "$0.30"],
+            "amounts": ["33.43", "0.30"],
             "subtotal": "$33.73",
             "taxLabel": "Total Taxes",  # bsq: as QuickBooks labels it
             "tax": "$1.69",
@@ -161,10 +175,67 @@ def test_a_read_only_sign_in_sees_no_edit_on_a_bill(
     page, handled = _signed_in(browser, reader, "readonly")
     try:
         _visit(page, handled, "#/bills")
+        # the list's rows, once drawn (an empty page has no Edit either)
+        page.locator("#page-content tbody tr").first.wait_for(
+            state="attached", timeout=5000
+        )
         shown = page.evaluate(
             """() => [...document.querySelectorAll('#page-content tbody tr button')]
                 .filter(b => b.offsetParent !== null).map(b => b.textContent.trim())"""
         )
         assert "Edit" not in shown and "View" in shown, shown
+    finally:
+        page.close()
+
+
+def _toasts(page):
+    return page.evaluate(
+        "() => [...document.querySelectorAll('.toast')].map(t => t.textContent)"
+    )
+
+
+def test_memorize_bill_from_the_screen_saves_the_template(
+    browser, company, books, client
+):
+    """Memorize Bill draws the bill's lines in the bill grid, which keeps
+    each stored line's id for Save Changes; the template is saved without
+    them (a line id is not a template's), so Memorize saves."""
+    bill = client.get(f"/api/bills/{books['bill']}").json()
+    before = len(client.get("/api/memorized").json())
+    page, handled = _open(browser, company)
+    try:
+        _visit(page, handled, "#/bills")
+        page.evaluate(
+            f"async () => {{ await MemorizedPage.memorizeBill({bill['id']}); }}"
+        )
+        page.wait_for_function(OPEN, timeout=5000)
+        settle(page, handled)
+        ids = page.evaluate(
+            "() => BillsPage.collectLines().lines.map(l => l.id ?? null)"
+        )
+        assert ids == [ln["id"] for ln in bill["lines"]]  # the grid has them
+        page.evaluate("() => document.getElementById('mem-form').requestSubmit()")
+        settle(page, handled)
+        after = client.get("/api/memorized").json()
+        assert len(after) == before + 1, _toasts(page)
+        page.wait_for_function(f"() => !({OPEN})()", timeout=5000)
+        mem = max(after, key=lambda m: m["id"])
+        got = client.get(f"/api/memorized/{mem['id']}").json()
+        assert [ln["description"] for ln in got["lines"]] == [
+            ln["description"] for ln in bill["lines"]
+        ]
+
+        # and Save Changes on the template it made, whose own lines the
+        # grid draws with their ids too
+        page.evaluate(
+            f"async () => {{ await MemorizedPage.showBillForm({mem['id']}); }}"
+        )
+        page.wait_for_function(OPEN, timeout=5000)
+        settle(page, handled)
+        page.fill("#mem-form [name=notes]", "Saved again")
+        page.evaluate("() => document.getElementById('mem-form').requestSubmit()")
+        settle(page, handled)
+        got = client.get(f"/api/memorized/{mem['id']}").json()
+        assert got["notes"] == "Saved again", _toasts(page)
     finally:
         page.close()

@@ -1,15 +1,16 @@
-# Slowbooks Pro 2026 — Cloudflare Worker AI Gateway
+# SlowBooks Pro 2026 — Cloudflare Worker AI Gateway
 #
 # Per-installation deploy config. Each LAN owner gets their own Worker,
 # their own secret, their own quota.
 #
-# Deploy:
+# Deploy (plain `wrangler deploy`: there is no [env.production] here, so
+# `--env production` would make a second, unconfigured Worker):
 #   wrangler secret put AUTH_TOKEN     # paste output of `openssl rand -hex 32`
 #   wrangler deploy
 #
 # Rotate the shared secret:
 #   wrangler secret put AUTH_TOKEN     # paste a new one
-#   (then update Slowbooks → ⚙ AI → API key)
+#   (then paste it into SlowBooks → Settings → AI Insights → API key)
 #
 # Tail live logs:
 #   wrangler tail
@@ -24,16 +25,17 @@ compatibility_date = "2026-04-01"
 binding = "AI"
 
 # Secrets (set via `wrangler secret put`, NOT committed here):
-#   AUTH_TOKEN — shared-secret string Slowbooks sends as Bearer token.
+#   AUTH_TOKEN — shared-secret string SlowBooks sends as Bearer token.
 #                Generate with: openssl rand -hex 32
 #                REQUIRED. Set it before deploying: wrangler secret put AUTH_TOKEN
 
 # Optional configuration variables (uncomment and customize as needed).
 # Set these via this [vars] section OR via the Cloudflare dashboard.
 [vars]
-# Comma-separated list of allowed model IDs.
-# If not set, defaults to:
-#   @cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/meta/llama-3.1-8b-instruct,@cf/mistral/mistral-7b-instruct-v0.2-lora
+# Comma-separated list of allowed model IDs, which GET /v1/models answers
+# (SlowBooks' model picker). If not set, defaults to:
+#   @cf/meta/llama-3.3-70b-instruct-fp8-fast,@cf/mistral/mistral-7b-instruct-v0.2-lora
+# Cloudflare's current list: https://developers.cloudflare.com/workers-ai/models/
 # ALLOWED_MODELS = ""
 
 # Default model to use if request doesn't specify one.

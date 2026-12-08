@@ -3,7 +3,9 @@
  * fetch() layer.
  */
 const API = {
-    async request(method, path, body = null, headers = null) {
+    // readOnly: a POST or PUT that changes nothing in the books (a preview,
+    // a dry run) — it is not announced, so no open report runs again.
+    async request(method, path, body = null, headers = null, readOnly = false) {
         // Set when a change refused for the closing date is sent again with
         // the override password the person typed. Used for that one change
         // only: never kept, never logged.
@@ -16,7 +18,10 @@ const API = {
                 // so a retry after a lost response books it once (#292)
                 headers: Object.assign({ 'Content-Type': 'application/json' }, headers || {}),
             };
-            const companyId = localStorage.getItem('slowbooks_company');
+            // null-safe: a window with no storage (WebKitGTK in pywebview's
+            // private mode has a null localStorage) still makes every request
+            let companyId = null;
+            try { companyId = window.localStorage ? window.localStorage.getItem('slowbooks_company') : null; } catch (e) { companyId = null; }
             if (companyId) opts.headers['X-Company-Id'] = companyId;
             // Percent-encoded: a header value cannot carry every character
             // a password can.
@@ -75,8 +80,66 @@ const API = {
                 err.body = errBody;
                 throw err;
             }
-            return res.json();
+            const out = await res.json();
+            if (API.changesBooks(method, path, body, readOnly)) API.changed(path);
+            return out;
         }
+    },
+    // Whether a request that went through may have changed the books. A
+    // GET never does; neither does a request marked read-only, nor a dry
+    // run (`dry_run: true` in the body, or dry_run=true / 1 on the
+    // address), which answers with the plan and writes nothing. Announcing
+    // one reran the open report, and a report that holds the plan (Reports
+    // → Reclassify Transactions) drew itself again without it.
+    changesBooks(method, path, body, readOnly) {
+        if (method === 'GET' || readOnly) return false;
+        if (body && typeof body === 'object' && body.dry_run === true) return false;
+        if (/[?&]dry_run=(1|true)(&|$)/i.test(path || '')) return false;
+        return true;
+    },
+    // A GET that asks whether its answer changed (#828): `tag` is the ETag
+    // of the copy held, sent as If-None-Match. Resolves to {status, etag,
+    // body}: a 304 has no body and keeps the tag, a 200 carries the new
+    // body and its tag. Quiet by design: a refusal (a 401 before sign-in,
+    // a lost server) resolves with its status and no body, asks nothing
+    // and shows nothing; the caller keeps what it has. no-store, so the
+    // browser hands the 304 to the page rather than answering from its
+    // own cache.
+    async revalidate(path, tag) {
+        const headers = {};
+        let companyId = null;
+        try { companyId = window.localStorage ? window.localStorage.getItem('slowbooks_company') : null; } catch (e) { companyId = null; }
+        if (companyId) headers['X-Company-Id'] = companyId;
+        if (tag) headers['If-None-Match'] = tag;
+        let res;
+        try {
+            res = await fetch(`/api${path}`, { method: 'GET', credentials: 'same-origin', cache: 'no-store', headers });
+        } catch (err) {
+            return { status: 0, etag: null, body: null };
+        }
+        const etag = res.headers && typeof res.headers.get === 'function' ? res.headers.get('ETag') : null;
+        if (res.status === 304) return { status: 304, etag: etag || tag || null, body: null };
+        if (!res.ok) return { status: res.status, etag: null, body: null };
+        const body = await res.json().catch(() => null);
+        return { status: res.status, etag: body ? etag : null, body };
+    },
+    // This window's own name on the slowbooks-books channel. A message
+    // reaches every channel object of that name, the ones in the sending
+    // window included, so a listener skips the ones carrying this name:
+    // this window already heard its change through the event below.
+    _windowId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`,
+    // A write went through: a report open on this page, or in another
+    // window or tab of the same books, can run again (#482). Preferences
+    // and signing in change nothing in the books.
+    changed(path) {
+        if (/^\/(preferences|auth)(\/|$)/.test(path)) return;
+        try { window.dispatchEvent(new CustomEvent('slowbooks:books-changed', { detail: { path } })); } catch (e) { /* old browser */ }
+        try {
+            if (typeof BroadcastChannel === 'function') {
+                if (!API._channel) API._channel = new BroadcastChannel('slowbooks-books');
+                API._channel.postMessage({ company: (window.localStorage && window.localStorage.getItem('slowbooks_company')) || '', path, from: API._windowId });
+            }
+        } catch (e) { /* no channel: this window still hears its own */ }
     },
     // One dialog at a time: a second refused change waits for the first.
     _closingPromptChain: Promise.resolve(),
@@ -191,10 +254,11 @@ const API = {
     },
     // post/put accept an optional opts.query → appended as a query string.
     // Used e.g. by vendors/customers to retry with ?force=true after a
-    // duplicate-warning 409.
+    // duplicate-warning 409. opts.readOnly marks a call that changes
+    // nothing in the books (a preview): see changesBooks.
     get(path)       { return this.request('GET', path); },
-    post(path, data, opts, headers) { return this.request('POST', path + _qs(opts), data, headers); },
-    put(path, data, opts)  { return this.request('PUT', path + _qs(opts), data); },
+    post(path, data, opts, headers) { return this.request('POST', path + _qs(opts), data, headers, !!(opts && opts.readOnly)); },
+    put(path, data, opts)  { return this.request('PUT', path + _qs(opts), data, null, !!(opts && opts.readOnly)); },
     del(path)       { return this.request('DELETE', path); },
 };
 

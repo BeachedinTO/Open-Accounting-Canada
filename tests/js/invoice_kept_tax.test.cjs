@@ -35,17 +35,22 @@ function fixture(invoice) {
     const context = {
         API: { get: async url => url === '/settings' ? {} : url === '/invoices/42' ? invoice : [] },
         App: { settings: {} }, window: {},
-        T: value => value, Terms: { text: value => value, isNonprofit: () => false },
+        T: value => value, Terms: { text: value => value, isNonprofit: () => false, isConstruction: () => false },
         escapeHtml: value => String(value ?? ''),
         formatDate: value => value, statusBadge: value => value,
         formatCurrency: value => `$${Number(value || 0).toFixed(2)}`,
         todayISO: () => '2026-09-26', classFormGroupHtml: async () => '', jobFormGroupHtml: async () => '',
         currencyFormGroupsHtml: () => '', openModal: (title, html) => dialogs.push({ title, html }),
-        TaxExempt: { enforce() {} },
+        TaxExempt: { enforce() {}, switchHtml: () => '', watchJob() {}, value: () => undefined },
         document: { getElementById: id => form.cells[id] || null },
         $, $$: selector => selector === '#inv-lines tr' ? form.rows : [],
     };
     vm.createContext(context);
+    // the files a new document holds before its first save (#881): not this test's
+    context.PendingFiles = { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} };
+    // the line's item picker (#445)
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/item_quick_add.js'), 'utf8'), context);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/payment_terms.js'), 'utf8'), context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/invoices.js'), 'utf8'), context);
     const page = context.window.InvoicesPage;
     page.loadAttachments = () => {};

@@ -4,13 +4,15 @@ from datetime import date, timedelta
 from decimal import Decimal
 from typing import Optional
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import Depends, HTTPException, Path, Query, Request
 from fastapi.responses import Response
-from app.schemas.common import StrictModel
+from app.schemas.common import BIGINT_MAX, BIGINT_MIN, StrictModel
 from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from app.database import get_db
+from app.services.accounting import _q
+from app.services.fiscal_year import fiscal_year_start
 from app.models.invoices import Invoice, InvoiceStatus
 from app.models.payments import Payment
 from app.models.contacts import Customer
@@ -20,7 +22,15 @@ from app.services.pdf_service import (
 )
 from app.services.settings_service import get_all_settings as get_settings
 from app.services.request_utils import content_disposition
+from app.services.local_templates import LocalTemplateError
 from app.routes.reports._router import router
+from app.routes._roles import reads_mail_server_words
+from app.services.email_errors import (
+    note_for_last_send,
+    failed_send_line,
+    with_notes,
+)
+from app.routes._helpers import refuse_unknown_filters
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +39,9 @@ class CollectionLetterRequest(StrictModel):
     letter_type: str = "30"
     customer_ids: Optional[list[int]] = None
     send_email: bool = False
+
+
+_AGING_COLS = ("current", "over_30", "over_60", "over_90", "total", "unapplied_credits")
 
 
 def _aging_row(customer_names: dict, cid: int) -> dict:
@@ -44,7 +57,18 @@ def _aging_row(customer_names: dict, cid: int) -> dict:
     }
 
 
-@router.get("/ar-aging")
+def _customer_labels(db: Session) -> dict[int, str]:
+    """Every customer's name for a report row: "Parent: Sub" for a
+    sub-customer (#638), so a tenant's row reads under its property."""
+    rows = db.query(Customer.id, Customer.name, Customer.parent_customer_id).all()
+    names = {cid: name for cid, name, _ in rows}
+    return {
+        cid: f"{names[pid]}: {name}" if pid in names else name
+        for cid, name, pid in rows
+    }
+
+
+@router.get("/ar-aging", dependencies=[Depends(refuse_unknown_filters)])
 def ar_aging(as_of_date: date = Query(default=None), db: Session = Depends(get_db)):
     """What each customer owes, by age, in home currency — and net of the
     credits they hold, so the total is what account 1100 says.
@@ -57,43 +81,94 @@ def ar_aging(as_of_date: date = Query(default=None), db: Session = Depends(get_d
     return ar_aging_report(db, as_of_date or date.today())
 
 
+@router.get("/ar-aging/csv", dependencies=[Depends(refuse_unknown_filters)])
+def ar_aging_csv_route(
+    request: Request,
+    as_of_date: date = Query(default=None),
+    db: Session = Depends(get_db),
+):
+    """The A/R Aging as a spreadsheet (#393): the file the Accountant's
+    Package carries, on its own. Always the whole company, as the screen
+    is (opened from a customer's page it only highlights their row)."""
+    from app.routes.csv import _csv_response
+    from app.routes.reports.financial import _company_name
+    from app.services.ledger_exports import aging_csv
+
+    data = ar_aging_report(db, as_of_date or date.today())
+    name = f"ar-aging_{data['as_of_date']}"
+    return _csv_response(
+        aging_csv(data, _company_name(db), "ar"), f"{name}.csv", request
+    )
+
+
+@router.get("/ar-aging/pdf", dependencies=[Depends(refuse_unknown_filters)])
+def ar_aging_pdf(as_of_date: date = Query(default=None), db: Session = Depends(get_db)):
+    """The A/R Aging in the report PDF theme (#808): the as-of date, the
+    buckets, a row per customer and the totals, as the screen shows them.
+    Always the whole company, as the screen and Save CSV are."""
+    from app.routes.reports.financial import _pdf_response
+    from app.services.ledger_exports import aging_section
+    from app.services.terminology import terms_from_db
+
+    data = ar_aging_report(db, as_of_date or date.today())
+    return _pdf_response(
+        [aging_section(data, "ar", terms_from_db(db))],
+        db,
+        f"ar-aging_{data['as_of_date']}.pdf",
+    )
+
+
 def ar_aging_report(db: Session, as_of_date: date) -> dict:
     """The A/R Aging report's figures (see ar_aging). The analytics page's
     aging chart reads these too, so the two cannot disagree."""
-    from app.services.contact_balances import home_amount, unapplied_payments
+    from app.services.contact_balances import home_amount
+    from app.services.open_balances import open_invoices_as_of
 
-    invoices = (
-        db.query(Invoice)
-        .filter(
-            Invoice.status.in_(
-                [InvoiceStatus.DRAFT, InvoiceStatus.SENT, InvoiceStatus.PARTIAL]
-            )
-        )
-        .filter(Invoice.date <= as_of_date)
-        .filter(Invoice.balance_due > 0)
-        .all()
-    )
+    # What was open on the date, not what is open today: an invoice paid
+    # since still counts, so the total is account 1100 on that date.
+    invoices = open_invoices_as_of(db, as_of_date)
 
-    customer_names = {c.id: c.name for c in db.query(Customer.id, Customer.name).all()}
+    customer_names = _customer_labels(db)
+    # A sub-customer billed with its parent (#638) is on the parent's A/R:
+    # its open items age on the parent's row, and the row keeps, under
+    # "subs", what each such sub contributed, so the screen can show the
+    # sub's balance under the parent without counting it twice. A sub
+    # billed on its own has its own row, "Parent: Sub".
+    from app.services.sub_customers import billed_with_parent
+
+    routed = billed_with_parent(db)
 
     aging = {}
-    for inv in invoices:
-        cid = inv.customer_id
-        if cid not in aging:
-            aging[cid] = _aging_row(customer_names, cid)
+    detail: dict[int, dict[int, dict]] = {}
 
+    def rows_for(cid: int) -> list[dict]:
+        """The report row the customer's money lands on, and the detail
+        row under the parent when it is a sub billed with it."""
+        owner = routed.get(cid, cid)
+        if owner not in aging:
+            aging[owner] = _aging_row(customer_names, owner)
+        out = [aging[owner]]
+        if owner != cid:
+            sub_rows = detail.setdefault(owner, {})
+            if cid not in sub_rows:
+                sub_rows[cid] = _aging_row(customer_names, cid)
+            out.append(sub_rows[cid])
+        return out
+
+    for inv, open_amount in invoices:
         days = (as_of_date - inv.due_date).days if inv.due_date else 0
         # At the rate it was booked at, as the ledger carries it.
-        bal = home_amount(inv.balance_due, inv.exchange_rate)
-        if days <= 0:
-            aging[cid]["current"] += bal
-        elif days <= 30:
-            aging[cid]["over_30"] += bal
-        elif days <= 60:
-            aging[cid]["over_60"] += bal
-        else:
-            aging[cid]["over_90"] += bal
-        aging[cid]["total"] += bal
+        bal = home_amount(open_amount, inv.exchange_rate)
+        for row in rows_for(inv.customer_id):
+            if days <= 0:
+                row["current"] += bal
+            elif days <= 30:
+                row["over_30"] += bal
+            elif days <= 60:
+                row["over_60"] += bal
+            else:
+                row["over_90"] += bal
+            row["total"] += bal
 
     # Unapplied credit memos. A credit memo credits A/R the moment it is
     # issued, so summing only invoice balances reads HIGHER than account
@@ -101,31 +176,51 @@ def ar_aging_report(db: Session, as_of_date: date) -> dict:
     # account disagree, and the report overstates what customers owe. Found
     # while building the payable-side twin (issue #129); fixed on both sides
     # together so they cannot drift apart again.
-    from app.models.credit_memos import CreditMemo, CreditMemoStatus
-
-    credits = (
-        db.query(CreditMemo)
-        .filter(CreditMemo.status != CreditMemoStatus.VOID)
-        .filter(CreditMemo.date <= as_of_date)
-        .filter(CreditMemo.balance_remaining > 0)
-        .all()
+    from app.services.open_balances import (
+        unapplied_credit_memos_as_of,
+        unapplied_payments_as_of,
     )
-    held = [(cm.customer_id, Decimal(str(cm.balance_remaining))) for cm in credits]
+
+    held = [
+        (cm.customer_id, _q(left))
+        for cm, left in unapplied_credit_memos_as_of(db, as_of_date)
+    ]
     # ...and payments, or the part of one, not applied to any invoice: they
     # credited A/R in full when received, at the payment's rate.
     held += [
-        (p.customer_id, p.unapplied_home)
-        for p in unapplied_payments(db, end=as_of_date)
+        (p.customer_id, home_amount(left, p.exchange_rate))
+        for p, left in unapplied_payments_as_of(db, as_of_date)
     ]
     for cid, amt in held:
-        if cid not in aging:
-            aging[cid] = _aging_row(customer_names, cid)
-        aging[cid]["unapplied_credits"] += amt
-        # A credit has no due date: it offsets the newest bucket.
-        aging[cid]["current"] -= amt
-        aging[cid]["total"] -= amt
+        for row in rows_for(cid):
+            row["unapplied_credits"] += amt
+            # A credit has no due date: it offsets the newest bucket.
+            row["current"] -= amt
+            row["total"] -= amt
 
-    _COLS = ("current", "over_30", "over_60", "over_90", "total", "unapplied_credits")
+    # A journal line on A/R that names the customer (#897): QuickBooks keeps
+    # it as the customer's receivable and an import carries it. The
+    # customer's lines that lower what is owed pay its oldest raising ones
+    # first (#917), so what is still owed ages from the line it is owed on,
+    # and only a payment with nothing left to pay is a credit (offsetting the
+    # newest bucket, as a credit memo does).
+    from app.services.control_journal_lines import (
+        aging_bucket,
+        applied,
+        receivable_lines,
+    )
+
+    for cid, aged in applied(receivable_lines(db, as_of_date, named_only=True)).items():
+        for row in rows_for(cid):
+            for on, left in aged.open_items:
+                row[aging_bucket(as_of_date, on)] += left
+                row["total"] += left
+            if aged.credit:
+                row["unapplied_credits"] += aged.credit
+                row["current"] -= aged.credit
+                row["total"] -= aged.credit
+
+    _COLS = _AGING_COLS
     items = sorted(aging.values(), key=lambda i: (i["customer_name"] or "").lower())
     totals = {"customer_name": "TOTAL", "customer_id": 0}
     for k in _COLS:
@@ -134,10 +229,24 @@ def ar_aging_report(db: Session, as_of_date: date) -> dict:
     for item in items:
         for k in _COLS:
             item[k] = float(item[k])
+        subs = sorted(
+            detail.get(item["customer_id"], {}).values(),
+            key=lambda i: (i["customer_name"] or "").lower(),
+        )
+        for sub in subs:
+            for k in _COLS:
+                sub[k] = float(sub[k])
+        item["subs"] = subs
     for k in _COLS:
         totals[k] = float(totals[k])
 
     return {"as_of_date": as_of_date.isoformat(), "items": items, "totals": totals}
+
+
+_BASIS_QUERY = Query(
+    default=None,
+    description="accrual or cash; omitted, the company's default report basis",
+)
 
 
 @router.get("/income-by-customer")
@@ -145,20 +254,106 @@ def income_by_customer(
     start_date: date = Query(default=None),
     end_date: date = Query(default=None),
     db: Session = Depends(get_db),
+    basis: str = _BASIS_QUERY,
 ):
-    """Income by Customer: invoices dated in the period, in home currency.
+    """Income by Customer: what each customer bought in the period, in home
+    currency (`income_by_customer_report`)."""
+    return income_by_customer_report(db, start_date, end_date, basis)
 
-    Sales is the pre-tax subtotal — sales tax is money collected for the
-    state, not income — with the tax beside it (explore 2.17.3, W-L11).
-    Paid includes money the customer paid in the period that is not
-    applied to an invoice yet, and Balance is net of it, so
-    Sales + Tax − Paid = Balance (W-H9: $612.30 shown paid of $682.30)."""
+
+@router.get("/income-by-customer/pdf")
+def income_by_customer_pdf(
+    start_date: date = Query(default=None),
+    end_date: date = Query(default=None),
+    db: Session = Depends(get_db),
+    basis: str = _BASIS_QUERY,
+):
+    """Income by Customer in the report PDF theme (W-197), portrait as the
+    A/R Aging beside it: the columns and figures the screen shows, the
+    period saying the basis. Print is this page (#683)."""
+    from app.routes.reports.financial import _pdf_response
+    from app.services.ledger_exports import income_by_customer_sections
+    from app.services.terminology import terms_from_db
+
+    data = income_by_customer_report(db, start_date, end_date, basis)
+    return _pdf_response(
+        income_by_customer_sections(data, terms_from_db(db)),
+        db,
+        f"Income-by-Customer_{data['start_date']}_{data['end_date']}.pdf",
+    )
+
+
+@router.get("/income-by-customer/csv")
+def income_by_customer_csv_route(
+    request: Request,
+    start_date: date = Query(default=None),
+    end_date: date = Query(default=None),
+    db: Session = Depends(get_db),
+    basis: str = _BASIS_QUERY,
+):
+    """Income by Customer as a spreadsheet (W-197), the screen's columns."""
+    from app.routes.csv import _csv_response
+    from app.routes.reports.financial import _company_name
+    from app.services.ledger_exports import income_by_customer_csv
+    from app.services.terminology import terms_from_db
+
+    data = income_by_customer_report(db, start_date, end_date, basis)
+    return _csv_response(
+        income_by_customer_csv(data, _company_name(db), terms_from_db(db)),
+        f"Income-by-Customer_{data['start_date']}_{data['end_date']}.csv",
+        request,
+    )
+
+
+def income_by_customer_report(db: Session, start_date, end_date, basis=None) -> dict:
+    """Income by Customer's figures, for the screen, the PDF and the CSV.
+
+    Sales is income only: the pre-tax lines that post to an income account
+    (sales tax is money collected for the state, explore 2.17.3, W-L11, and
+    a line on an item that posts to a balance-sheet account, a security
+    deposit, is billed but not a sale, W-195), so Sales ties to the Profit
+    and Loss's income for the same dates. What such a line billed is Not
+    income, beside it. Paid includes money the customer paid in the period
+    that is not applied to an invoice yet, and Balance is net of it, so
+    Sales + Not income + Tax − Paid = Balance (W-H9).
+
+    On the accrual basis a credit memo dated in the period reduces that
+    customer's Sales, Not income and Tax by what it credited (W-198), as it
+    reduces the P&L's income on its date; what of it was applied comes off
+    Paid (an invoice's Paid counts the credits applied to it) and what is
+    still open comes off Balance. A write-off (bad debt, not a sale
+    reversed) and an early-payment discount stay what they were: part of
+    what settled the invoice.
+
+    On the cash basis (the company default, or `basis=cash`, #1062) a sale
+    counts when it is paid and in the proportion paid, as on the cash
+    Profit and Loss: Sales and Sales Tax are what the period's payments
+    recognized of each invoice, read from their cash lines, and money not
+    yet applied to an invoice is income (Unapplied Cash Payment Income).
+    Not income is what the period's payments paid of a line that posts to
+    no income account (a security deposit, W-205). Paid is the money that
+    came in for those, so on the cash basis a row reads Sales + Not income
+    + Tax = Paid: the money received in the dates, every part of it in one
+    column. Balance there is not part of that sum (W-204): it is what is
+    still owed today on the invoices listed, less the money not yet
+    applied, and its heading and the report's note say so. A credit memo
+    counts for nothing there, as on the cash P&L: no cash came for the
+    part it credited.
+
+    The answer carries `row_rule`, the sentence saying which sum a row
+    holds on its basis, and `balance_heading`, for the screen, the PDF and
+    the CSV."""
+    from app.services import cash_basis
     from app.services.contact_balances import home_amount, unapplied_payments
+    from app.services.sales_income import non_income_by_invoice
 
+    basis = cash_basis.resolve_basis(db, basis if isinstance(basis, str) else None)
     if not start_date:
-        start_date = date(date.today().year, 1, 1)
+        start_date = fiscal_year_start(db, date.today())
     if not end_date:
         end_date = date.today()
+    if basis == "cash":
+        return _income_by_customer_cash(db, start_date, end_date)
 
     invoices = (
         db.query(Invoice)
@@ -167,46 +362,146 @@ def income_by_customer(
         .filter(Invoice.status != InvoiceStatus.VOID)
         .all()
     )
+    other = non_income_by_invoice(db, [inv.id for inv in invoices])
 
-    by_customer = {}
-
-    def row(cid, name):
-        if cid not in by_customer:
-            by_customer[cid] = {
-                "customer_id": cid,
-                "customer_name": name,
-                "invoice_count": 0,
-                "total_sales": Decimal(0),
-                "total_tax": Decimal(0),
-                "total_paid": Decimal(0),
-                "total_balance": Decimal(0),
-            }
-        return by_customer[cid]
-
+    by_customer: dict = {}
     for inv in invoices:
-        r = row(inv.customer_id, inv.customer.name if inv.customer else "Unknown")
+        r = _income_row(
+            by_customer,
+            inv.customer_id,
+            inv.customer.full_name if inv.customer else "Unknown",
+        )
         rate = inv.exchange_rate
+        billed = home_amount(inv.subtotal, rate)
+        not_income = other.get(inv.id, Decimal(0))
         r["invoice_count"] += 1
-        r["total_sales"] += home_amount(inv.subtotal, rate)
+        r["total_sales"] += billed - not_income
+        r["total_other"] += not_income
         r["total_tax"] += home_amount(inv.tax_amount, rate)
         r["total_paid"] += home_amount(inv.amount_paid, rate)
         r["total_balance"] += home_amount(inv.balance_due, rate)
 
+    _add_credit_memos(db, by_customer, start_date, end_date)
+
     unapplied = unapplied_payments(db, start=start_date, end=end_date)
     if unapplied:
         names = {
-            c.id: c.name
-            for c in db.query(Customer.id, Customer.name).filter(
+            c.id: c.full_name
+            for c in db.query(Customer).filter(
                 Customer.id.in_({p.customer_id for p in unapplied})
             )
         }
         for p in unapplied:
-            r = row(p.customer_id, names.get(p.customer_id, "Unknown"))
+            r = _income_row(
+                by_customer, p.customer_id, names.get(p.customer_id, "Unknown")
+            )
             r["total_paid"] += p.unapplied_home
             r["total_balance"] -= p.unapplied_home
 
+    _add_direct_income(db, by_customer, start_date, end_date)
+    return _income_by_customer_answer(by_customer, start_date, end_date, "accrual")
+
+
+def _add_credit_memos(db: Session, by_customer: dict, start_date, end_date):
+    """The accrual basis's credit memos (W-198): each memo dated in the
+    period, not voided, takes its credit off its customer's row: its income
+    lines off Sales, its other lines off Not income, its tax off Tax, what
+    was applied off Paid and what is still open off Balance. Write-offs and
+    early-payment discounts are left out, as Sales by Item leaves them."""
+    from app.models.credit_memos import CreditMemo, CreditMemoStatus
+    from app.services.sales_income import posts_to_income
+
+    memos = (
+        db.query(CreditMemo)
+        .options(joinedload(CreditMemo.customer), joinedload(CreditMemo.lines))
+        .filter(CreditMemo.date >= start_date, CreditMemo.date <= end_date)
+        .filter(CreditMemo.status != CreditMemoStatus.VOID)
+        .filter(CreditMemo.is_write_off.isnot(True))
+        .filter(CreditMemo.discount_payment_id.is_(None))
+        .all()
+    )
+    if not memos:
+        return
+    to_income = posts_to_income(db)
+    for cm in memos:
+        r = _income_row(
+            by_customer,
+            cm.customer_id,
+            cm.customer.full_name if cm.customer else "Unknown",
+        )
+        # the lines its journal debited to income: above zero, on an
+        # income account; the rest of its subtotal is Not income
+        income = sum(
+            (
+                _q(Decimal(str(ln.amount or 0)))
+                for ln in cm.lines
+                if Decimal(str(ln.amount or 0)) > 0 and to_income(ln.item_id)
+            ),
+            Decimal(0),
+        )
+        r["total_sales"] -= income
+        r["total_other"] -= _q(Decimal(str(cm.subtotal or 0))) - income
+        r["total_tax"] -= _q(Decimal(str(cm.tax_amount or 0)))
+        r["total_paid"] -= _q(Decimal(str(cm.amount_applied or 0)))
+        r["total_balance"] -= _q(Decimal(str(cm.balance_remaining or 0)))
+
+
+# Money recorded straight to or from a bank or card account, whose lines on
+# an income account the P&L reads on both bases: a register entry or a
+# bank-feed line added (#1065), Make Deposits' lines for money never
+# invoiced (#792, NEW-272), a card charge and an expense.
+DIRECT_INCOME_SOURCES = ("bank_entry", "deposit", "cc_charge", "expense")
+NO_CUSTOMER = "No customer"
+
+
+def _add_direct_income(db: Session, by_customer: dict, start_date, end_date):
+    """Income recorded with no invoice, straight from the bank (#1065,
+    NEW-272): each line of DIRECT_INCOME_SOURCES on an income account, dated
+    in the period, is Sales and, being money in the bank already, Paid, on
+    either basis: under the customer the line names, else on one row for
+    income with no customer, so Sales ties to the P&L's income. A voided
+    entry counts for nothing, and money out of the account (a refund) lowers
+    both."""
+    from app.models.accounts import Account, AccountType
+    from app.models.transactions import Transaction, TransactionLine
+    from app.services.bank_register import voided_transaction_ids
+    from app.services.terminology import terms_from_db
+
+    lines = (
+        db.query(TransactionLine, Transaction.id)
+        .join(Transaction, TransactionLine.transaction_id == Transaction.id)
+        .join(Account, TransactionLine.account_id == Account.id)
+        .filter(Transaction.source_type.in_(DIRECT_INCOME_SOURCES))
+        .filter(Transaction.date >= start_date, Transaction.date <= end_date)
+        .filter(Account.account_type == AccountType.INCOME)
+        .all()
+    )
+    if not lines:
+        return
+    voided = voided_transaction_ids(db, [txn_id for _, txn_id in lines])
+    live = [(line, txn_id) for line, txn_id in lines if txn_id not in voided]
+    names = {
+        c.id: c.full_name
+        for c in db.query(Customer).filter(
+            Customer.id.in_({line.customer_id for line, _ in live} - {None})
+        )
+    }
+    nobody = terms_from_db(db).text(NO_CUSTOMER)
+    for line, _ in live:
+        amount = Decimal(str(line.credit or 0)) - Decimal(str(line.debit or 0))
+        if line.customer_id is None:
+            r = _income_row(by_customer, None, nobody)
+        else:
+            r = _income_row(
+                by_customer, line.customer_id, names.get(line.customer_id, "Unknown")
+            )
+        r["total_sales"] += amount
+        r["total_paid"] += amount
+
+
+def _income_by_customer_answer(by_customer: dict, start_date, end_date, basis: str):
     items = sorted(by_customer.values(), key=lambda x: x["total_sales"], reverse=True)
-    money = ("total_sales", "total_tax", "total_paid", "total_balance")
+    money = ("total_sales", "total_other", "total_tax", "total_paid", "total_balance")
     grand = {k: sum((i[k] for i in items), Decimal(0)) for k in money}
     for item in items:
         for k in money:
@@ -215,9 +510,108 @@ def income_by_customer(
     return {
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
+        "basis": basis,
         "items": items,
         **{k: float(v) for k, v in grand.items()},
+        **income_by_customer_rule(
+            basis, any(i["total_other"] for i in items) or bool(grand["total_other"])
+        ),
     }
+
+
+def income_by_customer_rule(basis: str, with_other: bool = True) -> dict:
+    """What a row of Income by Customer adds up to on its basis (W-204), and
+    the Balance column's heading. On accrual the row runs from what was
+    billed to what is left: Sales + Not income + Sales Tax − Paid =
+    Balance. On cash it is the money received in the dates: Sales + Not
+    income + Sales Tax = Paid, and Balance, what is still owed today on
+    the invoices listed less the money not yet applied, stands apart.
+    `with_other`: the report has a Not income column (only when the
+    period has some), so the sentence names it.
+
+    The sentences say "the documents counted", the count column: it
+    counts invoices and sales receipts alike (on a nonprofit pledges,
+    program-fee invoices and donations), so no one kind's name is true of
+    every row, and "invoices" would read "pledges" on a nonprofit."""
+    parts = "Sales + Not income + Sales Tax" if with_other else "Sales + Sales Tax"
+    if basis == "cash":
+        return {
+            "balance_heading": "Balance owed now",
+            "row_rule": (
+                f"Cash basis: on every row {parts} = Paid, the money received "
+                "in these dates. Balance owed now is what is still owed today "
+                "on the documents counted, less money received and not yet "
+                "applied; it is not part of that sum."
+            ),
+        }
+    return {
+        "balance_heading": "Balance",
+        "row_rule": (
+            f"On every row {parts} − Paid = Balance: what the documents "
+            "counted and the credit memos in these dates billed and credited, "
+            "less what has been paid or credited on them and money not yet "
+            "applied."
+        ),
+    }
+
+
+def _income_row(by_customer: dict, cid, name) -> dict:
+    if cid not in by_customer:
+        by_customer[cid] = {
+            "customer_id": cid,
+            "customer_name": name,
+            "invoice_count": 0,
+            "total_sales": Decimal(0),
+            "total_other": Decimal(0),
+            "total_tax": Decimal(0),
+            "total_paid": Decimal(0),
+            "total_balance": Decimal(0),
+        }
+    return by_customer[cid]
+
+
+def _income_by_customer_cash(db: Session, start_date: date, end_date: date) -> dict:
+    """Income by Customer on the cash basis (#1062): see income_by_customer."""
+    from app.services import cash_basis
+    from app.services.contact_balances import home_amount
+
+    recognized = cash_basis.recognized_sales(db, start_date, end_date)
+    by_customer: dict = {}
+    if recognized:
+        invoices = (
+            db.query(Invoice)
+            .options(joinedload(Invoice.customer))
+            .filter(Invoice.id.in_(list(recognized)))
+            .all()
+        )
+        for inv in invoices:
+            got = recognized[inv.id]
+            other = got.get("other", Decimal(0))
+            if got["income"] == 0 and got["tax"] == 0 and other == 0:
+                continue
+            name = inv.customer.full_name if inv.customer else "Unknown"
+            r = _income_row(by_customer, inv.customer_id, name)
+            r["invoice_count"] += 1
+            r["total_sales"] += got["income"]
+            # the paid part of a line on an item that posts to no income
+            # account (a security deposit, W-205): received, not income
+            r["total_other"] += other
+            r["total_tax"] += got["tax"]
+            r["total_paid"] += got["income"] + other + got["tax"]
+            r["total_balance"] += home_amount(inv.balance_due, inv.exchange_rate)
+    unapplied = cash_basis.unapplied_cash_income(db, start_date, end_date)
+    if unapplied:
+        names = {
+            c.id: c.full_name
+            for c in db.query(Customer).filter(Customer.id.in_(list(unapplied)))
+        }
+        for cid, amount in unapplied.items():
+            r = _income_row(by_customer, cid, names.get(cid, "Unknown"))
+            r["total_sales"] += amount
+            r["total_paid"] += amount
+            r["total_balance"] -= amount
+    _add_direct_income(db, by_customer, start_date, end_date)
+    return _income_by_customer_answer(by_customer, start_date, end_date, "cash")
 
 
 def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dict:
@@ -241,15 +635,40 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
     that invoice's rate, the rest at the payment's own). A EUR 850.00
     invoice was summed as 850 dollars beside the dollar ones (explore
     2.17.3, A11). A foreign line names its own amount ("EUR 850.00")."""
-    from app.models.credit_memos import CreditMemo, CreditMemoStatus
+    from app.models.credit_memos import CreditApplication, CreditMemo, CreditMemoStatus
     from app.models.payments import PaymentAllocation
     from app.services.contact_balances import home_amount
     from app.services.currency import home_currency
     from app.services.donor_documents import document_label
     from app.services.terminology import terms_from_db
 
+    from app.services.sub_customers import billed_subs
+
     words = terms_from_db(db)
     home = home_currency(db)
+
+    # A parent's statement carries the documents of the sub-customers
+    # billed with it (#638), each line naming the sub; a sub's own
+    # statement is its own activity.
+    subs = {s.id: s.name for s in billed_subs(db, customer.id)}
+    on_statement = [customer.id] + list(subs)
+    ours = set(on_statement)
+
+    def who(doc) -> list[str]:
+        """The sub's name opens the line's description on the parent's
+        statement; a line of the customer's own says nothing; a payment
+        or credit of someone else that relieved an invoice of the
+        customer's own (the parent's, on a sub-customer's own statement)
+        says whose it is."""
+        name = subs.get(doc.customer_id)
+        if name:
+            return [name]
+        if doc.customer_id not in ours:
+            payer = doc.customer
+            return [
+                f"from {payer.full_name if payer is not None else 'another customer'}"
+            ]
+        return []
 
     def foreign(doc) -> str:
         """The document's currency code when it is not the home currency."""
@@ -258,24 +677,69 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
 
     invoices = (
         db.query(Invoice)
-        .filter(Invoice.customer_id == customer.id)
+        .filter(Invoice.customer_id.in_(on_statement))
         .filter(Invoice.status != InvoiceStatus.VOID)
         .filter(Invoice.date <= as_of_date)
         .all()
+    )
+    # The payment and credit lines are built from what relieved the
+    # statement's invoices (#638 review): the allocations and credit
+    # applications on the invoices of the customers on the statement,
+    # whoever paid (a parent's payment, on a sub-customer's own statement),
+    # plus the statement customers' own payments and credit memos, applied
+    # elsewhere or not at all. The balance follows what relieved these
+    # invoices, as the customer's balance and A/R Aging do. For a customer
+    # with no sub-customers every allocation of its payments is on its own
+    # invoices, and the statement reads as it always did.
+    #
+    # Two rules keep the history where it belongs once a tenant has moved
+    # (2.31.1 gate, W-58; a sub-customer is moved, or billed on its own,
+    # only when none of its parent's money sits on an open invoice):
+    #
+    # * The customer's own payment or credit memo applied to an invoice
+    #   not on this statement (a former tenant's, or a tenant billed on
+    #   its own, the shape the IIF import makes when it allocates a
+    #   payment by invoice number) is listed as a pair: the payment, and
+    #   the invoice it paid, named "for Unit 1: #1001", at what this
+    #   customer's money relieved on it. The former parent's statement
+    #   keeps what it paid, and its balance is unchanged.
+    # * A billed sub-customer's invoice is carried net of what a customer
+    #   off the statement (its former parent) relieved on it, and not at
+    #   all once that money covered it; that customer's payments and
+    #   credits are not lines. The new parent's statement does not carry
+    #   the old parent's payments or the invoices they relieved. The
+    #   customer's own invoices show every payer, as they always did.
+    paid_here = (
+        db.query(PaymentAllocation.payment_id)
+        .join(Invoice, Invoice.id == PaymentAllocation.invoice_id)
+        .filter(Invoice.customer_id.in_(on_statement))
     )
     payments = (
         db.query(Payment)
         .options(
             selectinload(Payment.allocations).joinedload(PaymentAllocation.invoice)
         )
-        .filter(Payment.customer_id == customer.id)
+        .filter(or_(Payment.customer_id.in_(on_statement), Payment.id.in_(paid_here)))
         .filter(or_(Payment.is_voided.is_(False), Payment.is_voided.is_(None)))
         .filter(Payment.date <= as_of_date)
         .all()
     )
+    credited_here = (
+        db.query(CreditApplication.credit_memo_id)
+        .join(Invoice, Invoice.id == CreditApplication.invoice_id)
+        .filter(Invoice.customer_id.in_(on_statement))
+    )
     memos = (
         db.query(CreditMemo)
-        .filter(CreditMemo.customer_id == customer.id)
+        .options(
+            selectinload(CreditMemo.applications).joinedload(CreditApplication.invoice)
+        )
+        .filter(
+            or_(
+                CreditMemo.customer_id.in_(on_statement),
+                CreditMemo.id.in_(credited_here),
+            )
+        )
         .filter(CreditMemo.status != CreditMemoStatus.VOID)
         .filter(CreditMemo.date <= as_of_date)
         .all()
@@ -284,16 +748,77 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
     def numbers(docs):
         return ", ".join(f"#{d.invoice_number}" for d in docs if d is not None)
 
+    def relief(application) -> Decimal:
+        """What the allocation (or credit application) took off A/R, in
+        home currency: at the invoice's rate, as its journal did."""
+        return home_amount(application.amount, application.invoice.exchange_rate)
+
+    def listed(doc, applications) -> list:
+        """The allocations (or credit applications) of ``doc`` this
+        statement lists: every one of the statement customers' own
+        (those on invoices not here are paired with the invoice), and of
+        anyone else's only those on the customer's own invoices."""
+        if doc.customer_id in ours:
+            return [a for a in applications if a.invoice is not None]
+        return [
+            a
+            for a in applications
+            if a.invoice is not None and a.invoice.customer_id == customer.id
+        ]
+
+    # what a customer off the statement relieved on a billed sub's invoice
+    outside_relief: dict[int, Decimal] = {}
+    for doc, applications in [(p, p.allocations) for p in payments] + [
+        (cm, cm.applications) for cm in memos
+    ]:
+        if doc.customer_id in ours:
+            continue
+        for a in applications:
+            if a.invoice is not None and a.invoice.customer_id in subs:
+                outside_relief[a.invoice.id] = outside_relief.get(
+                    a.invoice.id, Decimal(0)
+                ) + relief(a)
+    # the invoices not on the statement that the statement customers' own
+    # money relieved, with how much of it: the pairs
+    paired: dict[int, tuple] = {}
+
+    def pair(application) -> None:
+        inv = application.invoice
+        if inv.customer_id in ours or inv.status == InvoiceStatus.VOID:
+            return
+        _, so_far = paired.get(inv.id, (inv, Decimal(0)))
+        paired[inv.id] = (inv, so_far + relief(application))
+
     events = []
     invoiced = Decimal(0)
+    # Retainage the customer's invoices hold back (a pay application's, #555),
+    # less what later invoices released: owed, but not yet due, so it sits
+    # apart from the amount due and the amount due is what A/R Aging says.
+    retainage = Decimal(0)
     for inv in invoices:
+        held = home_amount(inv.retainage_held, inv.exchange_rate)
+        released = home_amount(inv.retainage_released, inv.exchange_rate)
+        retainage += held - released
+        # billed now: the invoice's total less the retainage it holds back,
+        # plus any it releases (what its journal entry put on A/R)
+        amount = home_amount(inv.total, inv.exchange_rate) - held + released
+        outside = outside_relief.get(inv.id, Decimal(0))
+        if outside:
+            amount -= outside
+            if amount <= 0:
+                continue  # covered by money off this statement: not its business
         code = foreign(inv)
-        parts = [f"{code} {Decimal(str(inv.total or 0)):,.2f}"] if code else []
+        parts = who(inv)
+        if code:
+            parts.append(f"{code} {Decimal(str(inv.total or 0)):,.2f}")
         if inv.po_number:
             parts.append(f"PO {inv.po_number}")
         if inv.due_date:
             parts.append(f"Due {inv.due_date.strftime('%b %d, %Y')}")
-        amount = home_amount(inv.total, inv.exchange_rate)
+        if held:
+            parts.append(f"${held:,.2f} retainage held")
+        if released:
+            parts.append(f"${released:,.2f} retainage released")
         invoiced += amount
         events.append(
             (
@@ -313,26 +838,29 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
     received = Decimal(0)
     for p in payments:
         code = foreign(p)
+        own = p.customer_id in ours
+        here = listed(p, p.allocations)
         applied = sum((Decimal(str(a.amount)) for a in p.allocations), Decimal(0))
-        left = Decimal(str(p.amount)) - applied
-        # What the payment took off A/R, in home currency, as its journal
-        # entry and any later apply did.
-        relieved = sum(
-            (
-                home_amount(
-                    a.amount, a.invoice.exchange_rate if a.invoice else p.exchange_rate
-                )
-                for a in p.allocations
-            ),
-            Decimal(0),
-        )
+        left = Decimal(str(p.amount)) - applied if own else Decimal(0)
+        if not here and left <= 0:
+            # relieved nothing on this statement
+            continue
+        # What the payment took off this statement's A/R, in home
+        # currency, as its journal entry and any later apply did: each
+        # part applied to an invoice at that invoice's rate, the
+        # customer's own unapplied remainder at the payment's rate.
+        relieved = sum((relief(a) for a in here), Decimal(0))
         if left > 0:
             relieved += home_amount(left, p.exchange_rate)
         received += relieved
-        parts = [f"{code} {Decimal(str(p.amount)):,.2f}"] if code else []
+        for a in here:
+            pair(a)
+        parts = who(p)
+        if code:
+            parts.append(f"{code} {Decimal(str(p.amount)):,.2f}")
         if p.method:
             parts.append(p.method)
-        paid = numbers(a.invoice for a in p.allocations)
+        paid = numbers(a.invoice for a in here)
         if paid:
             parts.append(f"applied to {paid}")
         if left > 0:
@@ -357,8 +885,21 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
                 },
             )
         )
+    credited = Decimal(0)
     for cm in memos:
-        applied_to = numbers(a.invoice for a in cm.applications)
+        here = listed(cm, cm.applications)
+        if cm.customer_id in ours:
+            # the customer's own credit, whole: what it took off invoices,
+            # here or paired, plus what is still unapplied
+            amount = Decimal(str(cm.total or 0))
+        else:
+            amount = sum((Decimal(str(a.amount)) for a in here), Decimal(0))
+        if amount == 0:
+            continue
+        credited += amount
+        for a in here:
+            pair(a)
+        applied_to = numbers(a.invoice for a in here)
         events.append(
             (
                 cm.date,
@@ -368,11 +909,36 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
                     "date": cm.date,
                     "type": "Credit Memo",
                     "number": cm.memo_number,
-                    "description": (
-                        f"applied to {applied_to}" if applied_to else "credit"
+                    "description": " · ".join(
+                        who(cm)
+                        + [f"applied to {applied_to}" if applied_to else "credit"]
                     ),
-                    "amount": -Decimal(str(cm.total or 0)),
+                    "amount": -amount,
                     "currency": None,
+                },
+            )
+        )
+    for inv, amount in paired.values():
+        # the other half of the pair: the invoice this statement's money
+        # paid, at what it paid, named for whose it is
+        code = foreign(inv)
+        payee = inv.customer
+        invoiced += amount
+        events.append(
+            (
+                inv.date,
+                0,
+                inv.id,
+                {
+                    "date": inv.date,
+                    "type": document_label(inv, words),
+                    "number": inv.invoice_number,
+                    "description": (
+                        f"for {payee.name if payee is not None else 'another customer'}: "
+                        f"#{inv.invoice_number}"
+                    ),
+                    "amount": amount,
+                    "currency": code or None,
                 },
             )
         )
@@ -388,8 +954,9 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
         "lines": lines,
         "total_invoiced": invoiced,
         "total_payments": received,
-        "total_credits": sum((Decimal(str(m.total or 0)) for m in memos), Decimal(0)),
+        "total_credits": credited,
         "balance_due": running,
+        "retainage_held": retainage,
         "home_currency": home,
         "has_foreign": any(line["currency"] for line in lines),
     }
@@ -397,7 +964,7 @@ def statement_activity(db: Session, customer: Customer, as_of_date: date) -> dic
 
 @router.get("/customer-statement/{customer_id}/pdf")
 def customer_statement_pdf(
-    customer_id: int,
+    customer_id: int = Path(ge=BIGINT_MIN, le=BIGINT_MAX),
     as_of_date: date = Query(default=None),
     db: Session = Depends(get_db),
 ):
@@ -423,7 +990,7 @@ def customer_statement_pdf(
 
 
 @router.post("/batch-email-statements")
-def batch_email_statements(db: Session = Depends(get_db)):
+def batch_email_statements(request: Request, db: Session = Depends(get_db)):
     """Email a statement to every customer with an overdue invoice.
 
     Reports what actually went out. send_email() returns False rather than
@@ -443,7 +1010,12 @@ def batch_email_statements(db: Session = Depends(get_db)):
         .filter(Invoice.due_date < as_of_date)
         .all()
     )
-    customer_ids = sorted({inv.customer_id for inv in overdue_invoices})
+    # A sub-customer billed with its parent (#638) is on the parent's
+    # statement: the parent gets one statement carrying it, the sub none.
+    from app.services.sub_customers import billed_to
+
+    owners = billed_to(db, {inv.customer_id for inv in overdue_invoices})
+    customer_ids = sorted(set(owners.values()))
     if not customer_ids:
         return {"sent": 0, "failed": 0, "errors": []}
     if not (settings.get("smtp_host") or "").strip():
@@ -458,7 +1030,10 @@ def batch_email_statements(db: Session = Depends(get_db)):
     sent = 0
     failed = 0
     errors = []
-    company_name = settings.get("company_name", "") or ""
+    notes = []
+    # the display name (DBA, #679) when one is set: the statement goes to
+    # the customer, who knows the company by it
+    company_name = settings.get("display_name") or settings.get("company_name") or ""
 
     for cid in customer_ids:
         customer = db.query(Customer).filter(Customer.id == cid).first()
@@ -470,6 +1045,8 @@ def batch_email_statements(db: Session = Depends(get_db)):
             continue
 
         ok = False
+        ran = False
+        refused = None
         try:
             pdf_bytes = generate_statement_pdf(
                 customer,
@@ -478,6 +1055,7 @@ def batch_email_statements(db: Session = Depends(get_db)):
                 as_of_date,
             )
 
+            ran = True
             ok = send_email(
                 db=db,
                 to_email=customer.email,
@@ -492,22 +1070,42 @@ def batch_email_statements(db: Session = Depends(get_db)):
                 entity_type="statement",
                 entity_id=cid,
             )
-        except Exception:
+        except Exception as exc:
             logger.exception("Failed to send statement to customer %s", customer.id)
+            if isinstance(exc, LocalTemplateError):
+                refused = exc.user_text  # names the local template (#1235)
         if ok:
             sent += 1
+            note = note_for_last_send(db, "statement", cid)
+            if note:
+                notes.append(f"{customer.name}: {note}")
         else:
             failed += 1
+            if refused:
+                errors.append(f"{customer.name}: {refused}")
+                continue
+            # the reply's sentence when the send ran and the server said
+            # why (#811); the raw text stays in the email log
             errors.append(
-                f"{customer.name}: the statement could not be sent (the email "
-                "log has the reason)"
+                failed_send_line(
+                    db,
+                    "statement",
+                    cid,
+                    reads_mail_server_words(request),
+                    f"{customer.name}: the statement",
+                    ran,
+                )
             )
 
-    return {"sent": sent, "failed": failed, "errors": errors}
+    return with_notes({"sent": sent, "failed": failed, "errors": errors}, notes)
 
 
 @router.post("/collection-letters")
-def collection_letters(data: CollectionLetterRequest, db: Session = Depends(get_db)):
+def collection_letters(
+    data: CollectionLetterRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
     """Generate and optionally email collection letters."""
     from app.services.email_service import send_email
 
@@ -528,18 +1126,29 @@ def collection_letters(data: CollectionLetterRequest, db: Session = Depends(get_
         .filter(Invoice.due_date <= today - timedelta(days=min_days))
     )
     if customer_ids:
-        q = q.filter(Invoice.customer_id.in_(customer_ids))
+        from app.services.sub_customers import billed_subs
+
+        # a parent picked covers the sub-customers billed with it (#638)
+        wanted = set(customer_ids)
+        for cid in customer_ids:
+            wanted.update(s.id for s in billed_subs(db, cid))
+        q = q.filter(Invoice.customer_id.in_(wanted))
 
     overdue_invoices = q.all()
 
-    # Group by customer
+    # Group by the customer the invoice is billed to: the parent's letter
+    # lists the invoices of the sub-customers billed with it (#638).
+    from app.services.sub_customers import billed_to
+
+    owners = billed_to(db, {inv.customer_id for inv in overdue_invoices})
     by_customer = {}
     for inv in overdue_invoices:
-        by_customer.setdefault(inv.customer_id, []).append(inv)
+        by_customer.setdefault(owners[inv.customer_id], []).append(inv)
 
     generated = 0
     emailed = 0
     errors = []
+    notes = []
 
     for cid, invs in by_customer.items():
         customer = db.query(Customer).filter(Customer.id == cid).first()
@@ -571,7 +1180,7 @@ def collection_letters(data: CollectionLetterRequest, db: Session = Depends(get_
                 if send_email(
                     db=db,
                     to_email=customer.email,
-                    subject=f"{type_labels.get(letter_type, 'Collection Notice')} — {settings.get('company_name', '')}",
+                    subject=f"{type_labels.get(letter_type, 'Collection Notice')} — {settings.get('display_name') or settings.get('company_name', '')}",
                     html_body=f"<p>Dear {html.escape(customer.name)},</p><p>Please see the attached collection notice regarding your outstanding balance of ${total_due:,.2f}.</p>",
                     attachment_bytes=pdf_bytes,
                     attachment_name=f"Collection_{letter_type}day_{customer.name}.pdf",
@@ -579,10 +1188,19 @@ def collection_letters(data: CollectionLetterRequest, db: Session = Depends(get_
                     entity_id=cid,
                 ):
                     emailed += 1
+                    note = note_for_last_send(db, "collection", cid)
+                    if note:
+                        notes.append(f"{customer.name}: {note}")
                 else:
+                    # the same words as the other batch sends (W-218)
                     errors.append(
-                        f"{customer.name}: the letter could not be emailed (the "
-                        "email log has the reason)"
+                        failed_send_line(
+                            db,
+                            "collection",
+                            cid,
+                            reads_mail_server_words(request),
+                            f"{customer.name}: the letter",
+                        )
                     )
         except Exception:
             logger.exception(
@@ -590,4 +1208,6 @@ def collection_letters(data: CollectionLetterRequest, db: Session = Depends(get_
             )
             errors.append(f"{customer.name}: unable to generate collection letter")
 
-    return {"generated": generated, "emailed": emailed, "errors": errors}
+    return with_notes(
+        {"generated": generated, "emailed": emailed, "errors": errors}, notes
+    )

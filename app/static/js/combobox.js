@@ -191,6 +191,9 @@ class ComboBox {
             const v = sel.getAttribute(a);
             if (v) box.setAttribute(a, v);
         }
+        // the label's own words, set apart from its tortoise (Hints.nameFields,
+        // NEW-263), name the box alone: the select is out of sight
+        if (/^hint-name-/.test(sel.getAttribute('aria-labelledby') || '')) sel.removeAttribute('aria-labelledby');
         // and its marks: a sign-in that can't write (or isn't the
         // administrator) gets the box locked, as it got the select
         for (const a of ['data-write', 'data-admin', 'data-readonly-ok']) {
@@ -246,7 +249,17 @@ class ComboBox {
                 words: text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean),
                 group: group ? group.label : '',
                 action: /^__/.test(opt.value),  // "+ New Vendor" and the like
+                // an action taken only when chosen (an arrow and Enter, or a
+                // click), never as what an unmatched name falls to: "+ Add
+                // item" (#445), whose form would take the focus from a
+                // keyboard user tabbing past the cell
+                explicit: opt.hasAttribute('data-explicit'),
                 blank: opt.value === '',        // "Select...": no choice
+                // ...unless its words are a choice: a report's "All" or
+                // "All classes" is the whole list, and Deposit To's
+                // "Undeposited Funds (deposit later)" (data-choice) is an
+                // account; each is found by typing it (#813)
+                every: opt.value === '' && (/^all\b/i.test(text) || opt.hasAttribute('data-choice')),
             });
         }
         this._items = out;
@@ -266,7 +279,7 @@ class ComboBox {
         const words = q.split(' ');
         const hits = [];
         items.forEach((it, i) => {
-            if (it.action || it.blank) return;
+            if (it.action || (it.blank && !it.every)) return;
             if (!words.every(w => it.lower.includes(w))) return;
             const rank = it.lower.startsWith(q) ? 0
                 : words.every(w => it.words.some(x => x.startsWith(w))) ? 1 : 2;
@@ -279,12 +292,17 @@ class ComboBox {
         return { list, more, total: hits.length };
     }
 
+    // An empty-valued option marked data-choice is a choice, not a
+    // prompt: its words are the box's value, never its placeholder, which
+    // VoiceOver read Deposit To's "Undeposited Funds (deposit later)" as
+    // (2.31.7 gate, #813).
     sync() {
         const sel = this.sel, box = this.box;
         const opt = sel.selectedIndex >= 0 ? sel.options[sel.selectedIndex] : null;
         const blank = Array.from(sel.options).find(o => o.value === '');
-        box.placeholder = blank ? _cbxText(blank) : '';
-        if (!this.editing) box.value = opt && opt.value !== '' ? _cbxText(opt) : '';
+        const chosen = o => !!o && (o.value !== '' || o.hasAttribute('data-choice'));
+        box.placeholder = blank && !chosen(blank) ? _cbxText(blank) : '';
+        if (!this.editing) box.value = chosen(opt) ? _cbxText(opt) : '';
         box.setCustomValidity(sel.required && !sel.value ? 'Choose one from the list.' : '');
     }
 
@@ -295,6 +313,7 @@ class ComboBox {
         Combobox._open = this;
         const pop = Combobox.popup();
         pop.hidden = false;
+        if (was !== this) this._layer();
         this.box.setAttribute('aria-expanded', 'true');
         const list = pop.querySelector('#cbx-listbox');
         const name = this.box.labels && this.box.labels.length ? _cbxText(this.box.labels[0]).replace(/\s*\*$/, '')
@@ -314,6 +333,7 @@ class ComboBox {
             Combobox._open = null;
             const pop = Combobox.popup();
             pop.hidden = true;
+            pop.style.zIndex = '';
             pop.querySelector('#cbx-listbox').innerHTML = '';
         }
         this.box.setAttribute('aria-expanded', 'false');
@@ -352,9 +372,10 @@ class ComboBox {
         note.hidden = !note.textContent;
         this._say(q ? (total ? `${total} match${total === 1 ? '' : 'es'}` : 'No match') : '');
         // Typing: the top match is highlighted, so Enter or Tab takes it (or,
-        // with nothing found, "+ New Vendor"). Opening: the current choice.
+        // with nothing found, "+ New Vendor"; an explicit action such as
+        // "+ Add item" waits to be chosen). Opening: the current choice.
         let i = q ? shown.findIndex(it => !it.action) : shown.findIndex(it => it.opt.selected && !it.blank);
-        if (i < 0 && q) i = shown.findIndex(it => it.action);
+        if (i < 0 && q) i = shown.findIndex(it => it.action && !it.explicit);
         if (i < 0 && !q && shown.length) i = 0;
         this._setActive(i, true);
         this._place();
@@ -385,19 +406,46 @@ class ComboBox {
         this._sayLater = setTimeout(() => { status.textContent = text; }, 300);
     }
 
+    // The list's layer follows its box. The stylesheet's (over a dialog,
+    // under the splash) holds for a box on a page or in a dialog; a box in
+    // something layered higher (the setup and sign-in screen, the splash)
+    // has its list one above that while it shows, or the list opened
+    // behind the very screen its box is on. Only the outermost layered
+    // ancestor counts: the list sits on <body>, beside that ancestor, and
+    // a layer inside it is ordered only within it. Layers made without
+    // `position` (a z-index on a flex or grid item) are not looked for, so
+    // such a box keeps the stylesheet's layer.
+    _layer() {
+        const pop = Combobox.popup();
+        pop.style.zIndex = '';
+        const own = parseInt(getComputedStyle(pop).zIndex, 10) || 0;
+        let outer = NaN;
+        for (let el = this.box.parentElement; el && el !== document.body; el = el.parentElement) {
+            const cs = getComputedStyle(el);
+            const z = parseInt(cs.zIndex, 10);
+            if (cs.position !== 'static' && !Number.isNaN(z)) outer = z;
+        }
+        if (outer >= own) pop.style.zIndex = String(Math.min(outer + 1, 2147483647));
+    }
+
     // Under the box (or over it, near the bottom of the window), fixed to
     // the window, so no table or dialog clips it.
     _place() {
         const box = this.box, pop = Combobox.popup();
         if (!box.isConnected || box.offsetParent === null) { this._revert(); return; }
-        const r = box.getBoundingClientRect();
-        const below = window.innerHeight - r.bottom - 8, above = r.top - 8;
+        // measured in the window's pixels, set in the page's: at a text
+        // size above 100% (text_size.js) one of the page's covers more
+        const z = typeof SlowbooksTextSize !== 'undefined' ? SlowbooksTextSize.ratio() : 1;
+        const raw = box.getBoundingClientRect();
+        const r = { left: raw.left / z, top: raw.top / z, bottom: raw.bottom / z, width: raw.width / z };
+        const winW = window.innerWidth / z, winH = window.innerHeight / z;
+        const below = winH - r.bottom - 8, above = r.top - 8;
         const up = below < 160 && above > below;
-        pop.style.left = `${Math.max(4, Math.min(r.left, window.innerWidth - Math.max(r.width, 200) - 4))}px`;
+        pop.style.left = `${Math.max(4, Math.min(r.left, winW - Math.max(r.width, 200) - 4))}px`;
         pop.style.minWidth = `${r.width}px`;
-        pop.style.maxWidth = `${Math.max(r.width, Math.min(480, window.innerWidth - 8))}px`;
+        pop.style.maxWidth = `${Math.max(r.width, Math.min(480, winW - 8))}px`;
         pop.style.maxHeight = `${Math.max(120, Math.min(280, up ? above : below))}px`;
-        if (up) { pop.style.top = ''; pop.style.bottom = `${window.innerHeight - r.top + 1}px`; }
+        if (up) { pop.style.top = ''; pop.style.bottom = `${winH - r.top + 1}px`; }
         else { pop.style.bottom = ''; pop.style.top = `${r.bottom + 1}px`; }
     }
 
@@ -444,6 +492,13 @@ class ComboBox {
             if (open) { e.preventDefault(); this._move(e.key === 'PageDown' ? 10 : -10); }
             return;
         case 'Enter':
+            // With "Enter key moves between fields" on, a closed box with
+            // nothing half-typed (a name chosen, or empty) leaves Enter to the
+            // form, which moves on (utils.js _ownsEnter); an open list keeps
+            // it to take the highlighted name. A line's Item and Account
+            // pickers stopped the walk otherwise.
+            if (!open && !this.editing && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey
+                && typeof DataEntryPrefs !== 'undefined' && DataEntryPrefs.enter_moves) return;
             // A select never sent its form on Enter, and the box doesn't either.
             e.preventDefault();
             if (!open) this.open('');

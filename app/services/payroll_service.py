@@ -5,9 +5,24 @@
 # Method for Automated Payroll Systems) using the 2020+ redesigned Form W-4 —
 # there are no "allowances" anymore. Supplemental wages use Worksheet 4 (flat).
 #
-# DISCLAIMER: Bracket figures are 2026-approximate, modelled on the published
-# Pub 15-T schedule structure. Verify against the current IRS Pub 15-T before
-# relying on these for actual tax filing.
+# Sources for the figures below (verified against the publications 2026-10-31):
+#   * IRS Publication 15-T (2026), Federal Income Tax Withholding Methods,
+#     Dec. 2025 (Cat. No. 32112B) — Worksheet 1A and the "2026 Percentage
+#     Method Tables for Automated Payroll Systems", pages 11-12.
+#     https://www.irs.gov/pub/irs-pdf/p15t.pdf
+#   * IRS Publication 15 (2026), (Circular E) Employer's Tax Guide, Dec. 15,
+#     2025 (Cat. No. 10000W) — Social Security wage base, supplemental-wage
+#     rates (section 7), FUTA rate and credit (section 14).
+#     https://www.irs.gov/pub/irs-pdf/p15.pdf
+#   * SSA, "Contribution and Benefit Base" (2027 base announced 2026-10-14).
+#     https://www.ssa.gov/oact/cola/cbb.html
+#   * IRS Publication 15-T (2025), Dec. 2024 — the "2025 Percentage Method
+#     Tables for Automated Payroll Systems", page 10, for a run dated 2025.
+#     https://www.irs.gov/pub/irs-prior/p15t--2025.pdf
+#
+# Every year's schedules are kept (FEDERAL_TABLES) and a pay run is figured
+# with those of its pay date's year (#818); a pay date in a year with none
+# is refused (check_tables_year).
 # ============================================================================
 
 from decimal import Decimal
@@ -18,17 +33,42 @@ from app.services.state_tax import get_engine
 
 # --- FICA -------------------------------------------------------------------
 SS_RATE = Decimal("0.062")  # Social Security 6.2% (employee & employer each)
-SS_WAGE_BASE = Decimal("184500")  # 2026 SS wage base (approximate)
+# The Social Security wage base changes every year (SSA announces the next
+# year's in October). A pay run, an opening balance and a form use the base
+# for their own year: ss_wage_base(year).
+# 2026: Pub 15 (2026) "What's New" — "The social security wage base limit is
+# $184,500." 2027: SSA Contribution and Benefit Base page, $192,300
+# (https://www.ssa.gov/oact/cola/cbb.html, announced with the 2027 COLA on
+# 2026-10-14).
+SS_WAGE_BASES = {
+    2023: Decimal("160200"),
+    2024: Decimal("168600"),
+    2025: Decimal("176100"),
+    2026: Decimal("184500"),
+    2027: Decimal("192300"),
+}
+# The current year's base: the fallback when a caller gives no year, and the
+# single base every form used before per-year bases (2.29.0), which the
+# Form history "legacy" check still measures against. Next year's base
+# lives only in the table above until the year turns.
+SS_WAGE_BASE = SS_WAGE_BASES[2026]
 MEDICARE_RATE = Decimal("0.0145")  # Medicare 1.45% (employee & employer each)
 MEDICARE_ADDITIONAL_RATE = Decimal("0.009")  # extra 0.9% (employee only)
 MEDICARE_ADDITIONAL_THRESHOLD = Decimal("200000")  # withhold the extra above this
 
 # --- Federal unemployment (FUTA) -------------------------------------------
+# $7,000 by statute (26 U.S.C. 3306(b)(1)) since 1983: the same every year.
+# Pub 15 (2026) section 14: "For 2026, the FUTA tax rate is 6.0%" and the
+# credit for state unemployment tax "may be as much as 5.4%", so 0.6% net.
+# A credit-reduction state's extra FUTA is figured on the annual Form 940
+# (tax_forms/form_940.py), not on the paycheck.
 FUTA_WAGE_BASE = Decimal("7000")
 FUTA_EFFECTIVE_RATE = Decimal("0.006")  # 6.0% gross less the standard 5.4% state credit
 
 # --- Pub 15-T Worksheet 1A -------------------------------------------------
 # Line 1g standard-deduction add-back (skipped when the Step 2 box is checked).
+# Pub 15-T (2026) Worksheet 1A line 1g: "enter $12,900 if the taxpayer is
+# married filing jointly or $8,600 otherwise" — unchanged for 2026.
 STD_DEDUCTION_ADDBACK = {
     "married": Decimal("12900"),
     "single": Decimal("8600"),
@@ -37,77 +77,203 @@ STD_DEDUCTION_ADDBACK = {
 
 # Percentage Method annual schedules as (lower_bound, marginal_rate) pairs,
 # ascending. Cumulative tax is derived in _tax_from_brackets so the schedules
-# stay internally consistent regardless of transcription.
+# stay internally consistent regardless of transcription; the derived
+# cumulative amounts equal column C of the published tables to the cent.
+#
+# "2026 Percentage Method Tables for Automated Payroll Systems and
+# Withholding on Periodic Payments of Pensions and Annuities" — STANDARD
+# Withholding Rate Schedules (Form W-4 from 2019 or earlier, or 2020+ with
+# the Step 2 box NOT checked), Pub 15-T (2026) page 12.
 _STANDARD = {
+    "single": [  # Single or Married Filing Separately
+        (Decimal("0"), Decimal("0")),
+        (Decimal("7500"), Decimal("0.10")),
+        (Decimal("19900"), Decimal("0.12")),
+        (Decimal("57900"), Decimal("0.22")),
+        (Decimal("113200"), Decimal("0.24")),
+        (Decimal("209275"), Decimal("0.32")),
+        (Decimal("263725"), Decimal("0.35")),
+        (Decimal("648100"), Decimal("0.37")),
+    ],
+    "married": [  # Married Filing Jointly
+        (Decimal("0"), Decimal("0")),
+        (Decimal("19300"), Decimal("0.10")),
+        (Decimal("44100"), Decimal("0.12")),
+        (Decimal("120100"), Decimal("0.22")),
+        (Decimal("230700"), Decimal("0.24")),
+        (Decimal("422850"), Decimal("0.32")),
+        (Decimal("531750"), Decimal("0.35")),
+        (Decimal("788000"), Decimal("0.37")),
+    ],
+    "head_of_household": [
+        (Decimal("0"), Decimal("0")),
+        (Decimal("15550"), Decimal("0.10")),
+        (Decimal("33250"), Decimal("0.12")),
+        (Decimal("83000"), Decimal("0.22")),
+        (Decimal("121250"), Decimal("0.24")),
+        (Decimal("217300"), Decimal("0.32")),
+        (Decimal("271750"), Decimal("0.35")),
+        (Decimal("656150"), Decimal("0.37")),
+    ],
+}
+
+# "Form W-4, Step 2, Checkbox, Withholding Rate Schedules" — used when the
+# employee checked the multiple-jobs box (Pub 15-T (2026) page 12, right
+# half). Roughly the standard schedule with the brackets halved.
+_CHECKBOX = {
+    "single": [  # Single or Married Filing Separately
+        (Decimal("0"), Decimal("0")),
+        (Decimal("8050"), Decimal("0.10")),
+        (Decimal("14250"), Decimal("0.12")),
+        (Decimal("33250"), Decimal("0.22")),
+        (Decimal("60900"), Decimal("0.24")),
+        (Decimal("108938"), Decimal("0.32")),
+        (Decimal("136163"), Decimal("0.35")),
+        (Decimal("328350"), Decimal("0.37")),
+    ],
+    "married": [  # Married Filing Jointly
+        (Decimal("0"), Decimal("0")),
+        (Decimal("16100"), Decimal("0.10")),
+        (Decimal("28500"), Decimal("0.12")),
+        (Decimal("66500"), Decimal("0.22")),
+        (Decimal("121800"), Decimal("0.24")),
+        (Decimal("217875"), Decimal("0.32")),
+        (Decimal("272325"), Decimal("0.35")),
+        (Decimal("400450"), Decimal("0.37")),
+    ],
+    "head_of_household": [
+        (Decimal("0"), Decimal("0")),
+        (Decimal("12075"), Decimal("0.10")),
+        (Decimal("20925"), Decimal("0.12")),
+        (Decimal("45800"), Decimal("0.22")),
+        (Decimal("64925"), Decimal("0.24")),
+        (Decimal("112950"), Decimal("0.32")),
+        (Decimal("140175"), Decimal("0.35")),
+        (Decimal("332375"), Decimal("0.37")),
+    ],
+}
+
+# The 2025 schedules, Pub 15-T (2025) page 10 (Worksheet 1A line 1g was
+# the same $12,900 / $8,600). Transcribed from the publication; the derived
+# cumulative amounts equal its column C to the cent.
+_STANDARD_2025 = {
     "single": [
         (Decimal("0"), Decimal("0")),
-        (Decimal("6000"), Decimal("0.10")),
-        (Decimal("17600"), Decimal("0.12")),
-        (Decimal("53150"), Decimal("0.22")),
-        (Decimal("106525"), Decimal("0.24")),
-        (Decimal("197950"), Decimal("0.32")),
-        (Decimal("249725"), Decimal("0.35")),
-        (Decimal("615350"), Decimal("0.37")),
+        (Decimal("6400"), Decimal("0.10")),
+        (Decimal("18325"), Decimal("0.12")),
+        (Decimal("54875"), Decimal("0.22")),
+        (Decimal("109750"), Decimal("0.24")),
+        (Decimal("203700"), Decimal("0.32")),
+        (Decimal("256925"), Decimal("0.35")),
+        (Decimal("632750"), Decimal("0.37")),
     ],
     "married": [
         (Decimal("0"), Decimal("0")),
         (Decimal("17100"), Decimal("0.10")),
-        (Decimal("40300"), Decimal("0.12")),
-        (Decimal("111400"), Decimal("0.22")),
-        (Decimal("218150"), Decimal("0.24")),
-        (Decimal("400000"), Decimal("0.32")),
-        (Decimal("503550"), Decimal("0.35")),
-        (Decimal("747200"), Decimal("0.37")),
+        (Decimal("40950"), Decimal("0.12")),
+        (Decimal("114050"), Decimal("0.22")),
+        (Decimal("223800"), Decimal("0.24")),
+        (Decimal("411700"), Decimal("0.32")),
+        (Decimal("518150"), Decimal("0.35")),
+        (Decimal("768700"), Decimal("0.37")),
     ],
     "head_of_household": [
         (Decimal("0"), Decimal("0")),
-        (Decimal("13300"), Decimal("0.10")),
-        (Decimal("29850"), Decimal("0.12")),
-        (Decimal("76400"), Decimal("0.22")),
-        (Decimal("113800"), Decimal("0.24")),
-        (Decimal("205250"), Decimal("0.32")),
-        (Decimal("257000"), Decimal("0.35")),
-        (Decimal("622650"), Decimal("0.37")),
+        (Decimal("13900"), Decimal("0.10")),
+        (Decimal("30900"), Decimal("0.12")),
+        (Decimal("78750"), Decimal("0.22")),
+        (Decimal("117250"), Decimal("0.24")),
+        (Decimal("211200"), Decimal("0.32")),
+        (Decimal("264400"), Decimal("0.35")),
+        (Decimal("640250"), Decimal("0.37")),
     ],
 }
-
-# "Form W-4, Step 2, Checkbox" schedules — used when the employee checked the
-# multiple-jobs box. Roughly the standard schedule with the brackets halved.
-_CHECKBOX = {
+_CHECKBOX_2025 = {
     "single": [
         (Decimal("0"), Decimal("0")),
-        (Decimal("7300"), Decimal("0.10")),
-        (Decimal("13100"), Decimal("0.12")),
-        (Decimal("30875"), Decimal("0.22")),
-        (Decimal("57563"), Decimal("0.24")),
-        (Decimal("103275"), Decimal("0.32")),
-        (Decimal("129163"), Decimal("0.35")),
-        (Decimal("311975"), Decimal("0.37")),
+        (Decimal("7500"), Decimal("0.10")),
+        (Decimal("13463"), Decimal("0.12")),
+        (Decimal("31738"), Decimal("0.22")),
+        (Decimal("59175"), Decimal("0.24")),
+        (Decimal("106150"), Decimal("0.32")),
+        (Decimal("132763"), Decimal("0.35")),
+        (Decimal("320675"), Decimal("0.37")),
     ],
     "married": [
         (Decimal("0"), Decimal("0")),
-        (Decimal("14600"), Decimal("0.10")),
-        (Decimal("26200"), Decimal("0.12")),
-        (Decimal("61750"), Decimal("0.22")),
-        (Decimal("115125"), Decimal("0.24")),
-        (Decimal("206550"), Decimal("0.32")),
-        (Decimal("258325"), Decimal("0.35")),
-        (Decimal("380200"), Decimal("0.37")),
+        (Decimal("15000"), Decimal("0.10")),
+        (Decimal("26925"), Decimal("0.12")),
+        (Decimal("63475"), Decimal("0.22")),
+        (Decimal("118350"), Decimal("0.24")),
+        (Decimal("212300"), Decimal("0.32")),
+        (Decimal("265525"), Decimal("0.35")),
+        (Decimal("390800"), Decimal("0.37")),
     ],
     "head_of_household": [
         (Decimal("0"), Decimal("0")),
-        (Decimal("10800"), Decimal("0.10")),
-        (Decimal("19075"), Decimal("0.12")),
-        (Decimal("42350"), Decimal("0.22")),
-        (Decimal("61050"), Decimal("0.24")),
-        (Decimal("106775"), Decimal("0.32")),
-        (Decimal("132650"), Decimal("0.35")),
-        (Decimal("224100"), Decimal("0.37")),
+        (Decimal("11250"), Decimal("0.10")),
+        (Decimal("19750"), Decimal("0.12")),
+        (Decimal("43675"), Decimal("0.22")),
+        (Decimal("62925"), Decimal("0.24")),
+        (Decimal("109900"), Decimal("0.32")),
+        (Decimal("136500"), Decimal("0.35")),
+        (Decimal("324425"), Decimal("0.37")),
     ],
 }
 
-# Supplemental wage withholding (Pub 15 / Worksheet 4): flat 22%, or 37% on
-# cumulative supplemental wages above $1M for the year.
+# Each year's federal schedules: the standard and Step 2 checkbox rate
+# schedules and the line 1g add-back. A pay run uses its pay date's year.
+FEDERAL_TABLES = {
+    2025: {
+        "standard": _STANDARD_2025,
+        "checkbox": _CHECKBOX_2025,
+        "addback": STD_DEDUCTION_ADDBACK,
+    },
+    2026: {
+        "standard": _STANDARD,
+        "checkbox": _CHECKBOX,
+        "addback": STD_DEDUCTION_ADDBACK,
+    },
+}
+TABLE_YEARS = tuple(sorted(FEDERAL_TABLES))
+# The newest year's tables: what a caller that names no year is figured with.
+TABLES_YEAR = max(TABLE_YEARS)
+
+
+class PayrollYearError(ValueError):
+    """A pay date in a year SlowBooks keeps no payroll tables for."""
+
+
+def has_tables(year: int | None) -> bool:
+    """Whether SlowBooks keeps the federal schedules for `year`."""
+    return year in FEDERAL_TABLES
+
+
+def tables_year_refusal(year: int) -> str:
+    """The sentence a pay run dated in a year with no tables is refused with."""
+    years = " and ".join(str(y) for y in TABLE_YEARS)
+    return (
+        f"SlowBooks keeps payroll tables for {years}, not for {year}, so a "
+        f"pay run dated {year} cannot be figured. Date the run in "
+        f"{' or '.join(str(y) for y in TABLE_YEARS)}."
+    )
+
+
+def check_tables_year(year: int | None) -> None:
+    """Raise PayrollYearError with the sentence when `year` has no tables."""
+    if year is not None and not has_tables(year):
+        raise PayrollYearError(tables_year_refusal(year))
+
+
+def _federal_tables(year: int | None) -> dict:
+    check_tables_year(year)
+    return FEDERAL_TABLES[TABLES_YEAR if year is None else year]
+
+
+# Supplemental wage withholding (Pub 15 (2026) section 7 / Pub 15-T
+# Worksheet 4): "The withholding rate on supplemental wages remains 22% (37%
+# if supplemental wages paid to an employee during the calendar year exceed
+# $1 million)".
 SUPPLEMENTAL_RATE = Decimal("0.22")
 SUPPLEMENTAL_HIGH_RATE = Decimal("0.37")
 SUPPLEMENTAL_HIGH_THRESHOLD = Decimal("1000000")
@@ -138,12 +304,15 @@ def federal_income_tax(
     other_income_annual: Decimal = Decimal("0"),
     deductions_annual: Decimal = Decimal("0"),
     extra_withholding: Decimal = Decimal("0"),
+    year: int | None = None,
 ) -> Decimal:
     """Federal income tax to withhold for one pay period — Pub 15-T Worksheet 1A.
 
     `taxable_wages` is gross for the period already net of any pre-tax
-    deductions that reduce federal taxable wages.
+    deductions that reduce federal taxable wages. `year` is the pay date's:
+    the schedules are that year's (the newest SlowBooks keeps when None).
     """
+    tables = _federal_tables(year)
     taxable_wages = Decimal(str(taxable_wages))
     if taxable_wages <= 0:
         return Decimal("0")
@@ -152,14 +321,14 @@ def federal_income_tax(
     # Step 1 — adjusted annual wage amount
     annual_wage = taxable_wages * pay_periods
     line_1e = annual_wage + Decimal(str(other_income_annual))
-    addback = Decimal("0") if multiple_jobs else STD_DEDUCTION_ADDBACK[fs]
+    addback = Decimal("0") if multiple_jobs else tables["addback"][fs]
     line_1h = Decimal(str(deductions_annual)) + addback
     adjusted_annual = line_1e - line_1h
     if adjusted_annual < 0:
         adjusted_annual = Decimal("0")
 
     # Step 2 — tentative withholding from the percentage-method schedule
-    table = _CHECKBOX[fs] if multiple_jobs else _STANDARD[fs]
+    table = tables["checkbox"][fs] if multiple_jobs else tables["standard"][fs]
     tentative_annual = _tax_from_brackets(adjusted_annual, table)
     tentative_period = tentative_annual / pay_periods
 
@@ -202,6 +371,7 @@ def supplemental_aggregate_tax(
     dependents_amount: Decimal = Decimal("0"),
     other_income_annual: Decimal = Decimal("0"),
     deductions_annual: Decimal = Decimal("0"),
+    year: int | None = None,
 ) -> Decimal:
     """Aggregate-method federal withholding on supplemental wages.
 
@@ -220,6 +390,7 @@ def supplemental_aggregate_tax(
         dependents_amount,
         other_income_annual,
         deductions_annual,
+        year=year,
     )
     base = federal_income_tax(
         regular_wages,
@@ -229,8 +400,131 @@ def supplemental_aggregate_tax(
         dependents_amount,
         other_income_annual,
         deductions_annual,
+        year=year,
     )
     return _q(max(Decimal("0"), combined - base))
+
+
+def has_wage_base_table(year: int | None) -> bool:
+    """Whether SlowBooks has the year's Social Security wage base."""
+    return year in SS_WAGE_BASES
+
+
+def ss_wage_base(year: int | None = None) -> Decimal:
+    """The Social Security wage base for `year`. A year SlowBooks has no
+    base for uses the nearest one it has (a pay run in January, before the
+    release with the new year's base, still runs); wage_base_note says so."""
+    if year is None or year in SS_WAGE_BASES:
+        return SS_WAGE_BASES.get(year, SS_WAGE_BASE)
+    nearest = max(SS_WAGE_BASES) if year > max(SS_WAGE_BASES) else min(SS_WAGE_BASES)
+    return SS_WAGE_BASES[nearest]
+
+
+# Pay stubs figured with per-year tables carry the year they were figured
+# with in their detail (META_TABLES_YEAR); a stub without it was figured by
+# a version before 2.32.0, which kept only 2026's federal schedules, state
+# tables and leave rates and used them whatever the pay date.
+META_TABLES_YEAR = "meta:tables_year"
+LEGACY_TABLES_YEAR = 2026
+
+
+def tables_year_note(year: int | None, states=()) -> str | None:
+    """The sentence a pay run carries when a state it was figured in has no
+    tables of the pay date's own year here (its nearest year's were used);
+    None when every table was the year's own. `states` are the work and
+    withholding states of the run's stubs."""
+    from app.services.state_tax import state_name, state_tables_year
+
+    if year is None or not has_tables(year):
+        return None
+    used: dict[int, list[str]] = {}
+    for code in sorted({(c or "").strip().upper() for c in states} - {""}):
+        got = state_tables_year(code, year)
+        if got != year:
+            used.setdefault(got, []).append(state_name(code))
+    if not used:
+        return None
+    parts = " and ".join(
+        f"{got}'s tables for {_and(names)}" for got, names in sorted(used.items())
+    )
+    return (
+        f"This run is dated {year}. SlowBooks keeps {year}'s federal schedules "
+        f"but not every state's {year} tables: this run used {parts}. Check "
+        f"those figures against the state's {year} publications before "
+        f"relying on them."
+    )
+
+
+def legacy_tables_note(year: int | None) -> str | None:
+    """The sentence a run figured before per-year tables (2.32.0) carries
+    when its pay date is not in 2026: that version figured it with 2026's
+    tables whatever its date. None for a 2026 run."""
+    if year is None or year == LEGACY_TABLES_YEAR:
+        return None
+    return (
+        f"This run is dated {year} and was figured by an earlier version of "
+        f"SlowBooks, which kept one year's federal schedules, state tables "
+        f"and leave rates ({LEGACY_TABLES_YEAR}'s) and used them whatever "
+        f"the pay date; only the Social Security wage base is {year}'s own. "
+        f"Check the figures against {year}'s publications before relying on "
+        f"them."
+    )
+
+
+def _and(names: list[str]) -> str:
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def wage_base_note(year: int | None) -> str | None:
+    """The sentence a pay run or an opening balance carries when its year
+    has no Social Security wage base here; None when it has one."""
+    if year is None or has_wage_base_table(year):
+        return None
+    nearest = max(SS_WAGE_BASES) if year > max(SS_WAGE_BASES) else min(SS_WAGE_BASES)
+    return (
+        f"SlowBooks has the Social Security wage base for {min(SS_WAGE_BASES)} "
+        f"through {max(SS_WAGE_BASES)}, not for {year}: {year} was measured "
+        f"against {nearest}'s (${SS_WAGE_BASES[nearest]:,}). Update SlowBooks "
+        f"before filing {year}'s forms."
+    )
+
+
+def stub_taxable_wages(stub) -> dict:
+    """A pay stub's wages as each tax measured them, from what the stub
+    recorded: its gross less the pre-tax amounts that reduce that tax.
+
+    "federal" (income-tax wages, W-2 box 1) and "state" (state income-tax
+    wages, box 16) drop every pre-tax benefit code that reduces them plus
+    the ad-hoc pre-tax amount typed on the run (which reduces both).
+    "fica" (Social Security, Medicare, FUTA and SUTA wages) drops only the
+    codes that reduce FICA (Section 125, HSA): a 401(k) does not. This is
+    the same arithmetic calculate_withholdings did when the stub was
+    figured, so the caps, the paychecks and the forms agree."""
+    gross = Decimal(str(stub.gross_pay or 0))
+    pretax = Decimal(str(stub.pretax_deductions or 0))
+    codes = [
+        b
+        for b in (getattr(stub, "benefits", None) or [])
+        if b.category == "pretax" and b.employee_amount
+    ]
+    coded = sum((Decimal(str(b.employee_amount)) for b in codes), Decimal("0"))
+    adhoc = max(Decimal("0"), pretax - coded)
+
+    def less(flag: str, extra: Decimal) -> Decimal:
+        reduced = sum(
+            (Decimal(str(b.employee_amount)) for b in codes if getattr(b, flag)),
+            Decimal("0"),
+        )
+        return max(Decimal("0"), gross - reduced - extra)
+
+    return {
+        "gross": gross,
+        "federal": less("reduces_federal", adhoc),
+        "state": less("reduces_state", adhoc),
+        "fica": less("reduces_fica", Decimal("0")),
+    }
 
 
 def _capped_wages(gross: Decimal, ytd_gross: Decimal, wage_base: Decimal) -> Decimal:
@@ -242,9 +536,14 @@ def _capped_wages(gross: Decimal, ytd_gross: Decimal, wage_base: Decimal) -> Dec
     return gross
 
 
-def social_security(gross: Decimal, ytd_gross: Decimal = Decimal("0")) -> tuple:
-    """Return (employee_ss, employer_ss) honouring the annual wage-base cap."""
-    taxable = _capped_wages(Decimal(str(gross)), Decimal(str(ytd_gross)), SS_WAGE_BASE)
+def social_security(
+    gross: Decimal, ytd_gross: Decimal = Decimal("0"), year: int | None = None
+) -> tuple:
+    """Return (employee_ss, employer_ss) honouring the annual wage-base cap
+    for `year` (the newest SlowBooks has when None)."""
+    taxable = _capped_wages(
+        Decimal(str(gross)), Decimal(str(ytd_gross)), ss_wage_base(year)
+    )
     amt = _q(taxable * SS_RATE)
     return amt, amt
 
@@ -314,8 +613,24 @@ def calculate_withholdings(
     state_extra_withholding=Decimal("0"),
     state_rate_override=None,
     local_tax_rate=None,
+    ytd_bases: dict | None = None,
+    year: int | None = None,
+    employee_count: int | None = None,
+    state_employee_count: int | None = None,
+    employer_share_applies: bool | None = None,
 ) -> dict:
     """Compute a full set of payroll taxes for one employee for one pay period.
+
+    ``ytd_bases`` is what already counts toward each annual wage base
+    (routes.payroll.ytd.wage_base_ytd): "ss", "medicare" (the Additional
+    Medicare threshold), "futa", "suta" (the work state's own) and "state"
+    (the work state's capped taxes). Any key left out is measured by
+    ``ytd_gross``, as before. ``year`` is the pay date's: the Social
+    Security wage base is that year's (ss_wage_base), and so are the
+    federal schedules and the state tables (#818); a year SlowBooks keeps
+    no tables for raises PayrollYearError with the sentence. A blank
+    ``work_state`` figures no state taxes at all: no income tax, leave
+    premiums, L&I or state unemployment (the run says the state is missing).
 
     ``pretax_deductions`` is the total of pre-tax deductions that reduce
     federal income-tax wages; ``pretax_fica`` is the subset of those that
@@ -325,11 +640,17 @@ def calculate_withholdings(
     income-tax wages (None = same as federal); the benefits engine tracks
     the three bases separately because a code can reduce any combination.
 
+    ``employer_share_applies`` is the work state's paid-leave employer
+    share as the agency determined it (Settings → Payroll, #825): True or
+    False outranks ``employee_count`` / ``state_employee_count``; None (the
+    default) follows them.
+
     Returns employee-side withholding, employer-side taxes, the per-state
     results, and an itemized ``detail`` map for pay-stub / form rendering.
     """
     from app.config import SUTA_RATE
 
+    check_tables_year(year)
     gross = _q(gross_pay)
     ytd = Decimal(str(ytd_gross))
     pretax = Decimal(str(pretax_deductions))
@@ -375,6 +696,7 @@ def calculate_withholdings(
                 dependents_amount,
                 other_income_annual,
                 deductions_annual,
+                year=year,
             )
         else:
             # YTD supplemental wages drive the $1M/37% mandatory-flat-rate
@@ -390,14 +712,20 @@ def calculate_withholdings(
             other_income_annual,
             deductions_annual,
             extra_withholding,
+            year=year,
         )
 
+    bases = {k: ytd for k in ("ss", "medicare", "futa", "suta", "state")}
+    for k, v in (ytd_bases or {}).items():
+        if k in bases and v is not None:
+            bases[k] = Decimal(str(v))
+
     # --- FICA (on FICA wages — Section 125 / HSA reduce these) ---
-    ss_emp, ss_empr = social_security(fica_wages, ytd)
-    med_emp, med_empr = medicare(fica_wages, ytd)
+    ss_emp, ss_empr = social_security(fica_wages, bases["ss"], year)
+    med_emp, med_empr = medicare(fica_wages, bases["medicare"])
 
     # --- Employer unemployment taxes ---
-    futa_tax = futa(fica_wages, ytd)
+    futa_tax = futa(fica_wages, bases["futa"])
 
     # --- State engine ---
     # The work-state engine drives SUTA situs and state disability/leave
@@ -408,12 +736,24 @@ def calculate_withholdings(
         state_extra_withholding=state_extra_withholding,
         state_rate_override=state_rate_override,
         local_tax_rate=local_tax_rate,
+        # Oregon subtracts the period's federal withholding from wages
+        # before its rates (150-206-436); the other engines ignore it.
+        federal_withholding=federal,
+        # headcounts for the leave programs' employer share: Paid Leave
+        # Oregon sizes an employer by every employee (25+), WA PFML by the
+        # employees working in Washington (50+)
+        employee_count=employee_count,
+        state_employee_count=state_employee_count,
+        # the work state's leave-program employer share as the agency
+        # determined it (#825): True or False outranks the headcounts,
+        # None follows them
+        employer_share_applies=employer_share_applies,
     )
-    engine = get_engine(work_state)
+    engine = get_engine(work_state, year)
     state = engine.calculate(
         gross=gross,
         taxable=state_taxable,
-        ytd_gross=ytd,
+        ytd_gross=bases["state"],
         pay_periods=pay_periods,
         hours=Decimal(str(hours)),
         filing_status=filing_status,
@@ -426,10 +766,10 @@ def calculate_withholdings(
         withholding_state
         and (work_state or "").strip().upper() != withholding_state.strip().upper()
     ):
-        wh = get_engine(withholding_state).calculate(
+        wh = get_engine(withholding_state, year).calculate(
             gross=gross,
             taxable=state_taxable,
-            ytd_gross=ytd,
+            ytd_gross=bases["state"],
             pay_periods=pay_periods,
             hours=Decimal(str(hours)),
             filing_status=filing_status,
@@ -447,7 +787,11 @@ def calculate_withholdings(
                 state.detail[k] = v
 
     rate = Decimal(str(suta_rate)) if suta_rate is not None else Decimal(str(SUTA_RATE))
-    suta_tax = suta(fica_wages, ytd, rate, engine.suta_wage_base)
+    if (work_state or "").strip():
+        suta_tax = suta(fica_wages, bases["suta"], rate, engine.suta_wage_base)
+    else:
+        # no work state, no SUTA situs: nothing is charged until it is set
+        suta_tax = Decimal("0.00")
 
     total_employee = federal + state_income + state.employee_other + ss_emp + med_emp
     total_employer = ss_empr + med_empr + futa_tax + suta_tax + state.employer_other

@@ -371,6 +371,8 @@ const PayLiabilities = {
 
 const ExpensesPage = {
     _vendors: [],
+    // the vendor-list choice standing for a payee with no vendor (W-101)
+    PAYEE: '__payee__',
     _accounts: [],
 
     async render() {
@@ -386,8 +388,12 @@ const ExpensesPage = {
             </div>`;
 
         if (expenses.length === 0) {
+<<<<<<< HEAD
             html += `<div class="empty-state"><p>No expenses recorded yet</p>
                 <p style="font-size:12px; color:var(--gray-600);">Enter a receipt you've already paid — by card, cheque, e-transfer or cash. Scan it to fill the form.</p></div>`;
+=======
+            html += `<div class="empty-state"><p>No expenses recorded yet ${hint("Enter a receipt you've already paid — by card, cash, or check. Scan it to fill the form.", 'Expenses')}</p></div>`;
+>>>>>>> v2.32.3
         } else {
             html += `<div class="table-container"><table>
                 <thead><tr><th scope="col">Date</th><th scope="col">Cheque # / Ref</th><th scope="col">Payee</th><th scope="col">Expense Account</th><th scope="col">Paid From</th>
@@ -398,14 +404,18 @@ const ExpensesPage = {
                     <td>${formatDate(x.date)}</td>
                     <td>${escapeHtml(x.reference || '')}</td>
                     <td>${escapeHtml(x.payee || '')}</td>
-                    <td>${escapeHtml(x.expense_account_name || '')}</td>
+                    <td>${ExpensesPage.accountsText(x)}</td>
                     <td>${escapeHtml(x.paid_from_account_name || '')}</td>
                     <td style="text-decoration:none;">${statusBadge(x.status)}</td>
                     <td class="amount">${x.tax_amount ? formatCurrency(x.tax_amount) : ''}</td>
                     <td class="amount">${formatCurrency(x.amount)}</td>
                     <td class="actions" style="text-decoration:none;">
                         <button class="btn btn-sm btn-secondary" onclick="ExpensesPage.showDetail(${x.id})">View</button>
+<<<<<<< HEAD
                         ${isVoid || x.kind === 'payroll_liabilities' ? '' : `<button class="btn btn-sm btn-secondary" onclick="ExpensesPage.showForm(${x.id})">Edit</button>`}
+=======
+                        ${isVoid ? '' : `<button class="btn btn-sm btn-secondary" data-write title="Edit this expense: saving voids it and posts the new one in its place" onclick="ExpensesPage.replace(${x.id})">Edit</button>`}
+>>>>>>> v2.32.3
                         ${isVoid ? '' : `<button data-destructive class="btn btn-sm btn-danger" onclick="ExpensesPage.void(${x.id})">Void</button>`}
                     </td>
                 </tr>`;
@@ -415,14 +425,37 @@ const ExpensesPage = {
         return html;
     },
 
-    // Accounts money can leave from: the chart's bank and credit-card
-    // accounts (bank_kind), nothing else.
-    paidFromAccounts(accounts) {
-        return accounts.filter(a => a.bank_kind);
+    // The account column: the one account, or how many a split spreads over.
+    accountsText(x) {
+        const n = (x.lines || []).length;
+        return n > 1 ? `Split (${n} accounts)` : escapeHtml(x.expense_account_name || '');
     },
 
+<<<<<<< HEAD
     async showForm(id = null) {
         const [vendors, accounts, x] = await Promise.all([
+=======
+    // Accounts money can leave from: the chart's active bank and credit-card
+    // accounts (bank_kind), nothing else; an inactive one stays off the
+    // list (#1005) unless it is the account an expense being edited was paid
+    // from (`keepId`), shown and marked so the record still reads.
+    paidFromAccounts(accounts, keepId) {
+        return accounts.filter(a => a.bank_kind && (a.is_active !== false || String(a.id) === String(keepId)));
+    },
+
+    // Where a new expense opens (#1005): the default deposit account from
+    // Settings when it is set and active, else the first active checking
+    // account, else the first account on the list.
+    startPaidFrom(paidFrom, settings) {
+        const d = (typeof DepositAccounts !== 'undefined') ? DepositAccounts.startId(paidFrom, settings) : '';
+        return paidFrom.find(a => String(a.id) === d)
+            || paidFrom.find(a => /checking/i.test(a.name || ''))
+            || paidFrom[0];
+    },
+
+    async showForm(keepPaidFromId) {
+        const [vendors, accounts] = await Promise.all([
+>>>>>>> v2.32.3
             API.get('/vendors?active_only=true'),
             API.get('/accounts'),
             id ? API.get(`/expenses/${id}`) : Promise.resolve(null),
@@ -431,6 +464,7 @@ const ExpensesPage = {
         if (x && x.vendor_id && !vendors.some(v => v.id === x.vendor_id)) vendors.push({ id: x.vendor_id, name: x.payee });
         ExpensesPage._vendors = vendors;
         ExpensesPage._accounts = accounts;
+<<<<<<< HEAD
         const classGroup = await classFormGroupHtml(x ? x.class_id : undefined);
         // bsq: the type of expense and the customer go on each line
         await CustomerJob.load();
@@ -468,11 +502,62 @@ const ExpensesPage = {
                 </div>
                 ${SplitPurchase.tableHtml(expenseAccts, '')}
                 <div class="form-grid" style="margin-top:8px;">${HstField.html(hstOn).replace('<label>HST included</label>', '<label>Total Taxes (HST)</label>')}</div>
+=======
+        const classGroup = await classFormGroupHtml();
+        const jobGroup = await jobFormGroupHtml(null);
+        try { ExpensesPage._jobs = await API.get('/jobs'); } catch (e) { ExpensesPage._jobs = []; }
+        await CostCodes.load();
+        await CostTypes.load();
+        await Nonprofit.loadFunds();
+        // Expense and cost-of-goods accounts: materials are bought against
+        // 5100 Materials Cost as often as against an expense (W-L18).
+        const expenseAccts = PurchaseAccounts.withBalanceSheet(accounts);  // and the balance-sheet accounts (#766)
+        ExpensesPage._expenseAccounts = expenseAccts;
+        const paidFrom = ExpensesPage.paidFromAccounts(accounts, keepPaidFromId);
+        const acctOpt = a => `<option value="${a.id}">${accountLabel(a)}${a.is_active === false ? ' (inactive)' : ''}</option>`;
+        const checking = ExpensesPage.startPaidFrom(paidFrom, App.settings);
+        PendingFiles.reset();  // files attached before the first save (#796)
+
+        openModal('Enter Expense', `
+            <form id="expense-form" data-skip-to="#expense-lines" data-skip-text="Skip to the lines" onsubmit="ExpensesPage.save(event)">
+                ${ScanHelper.scanRowHtml()}
+                <div class="form-grid">
+                    <div class="form-group"><label>Vendor *</label>
+                        ${VendorQuickAdd.html(vendors, { id: 'expense-vendor', onchange: 'ExpensesPage.vendorSelected(this.value)' })}</div>
+                    <div class="form-group"><label>Date *</label>
+                        <input name="date" type="date" required value="${todayISO()}"></div>
+                    <div class="form-group"><label>Paid From *</label>
+                        <select name="paid_from_account_id" required>${paidFrom.map(acctOpt).join('')}</select></div>
+                    <div class="form-group"><label title="What left the account; the lines below add up to it">Amount Paid *</label>
+                        <input name="amount" class="money" type="number" step="0.01" min="0.01" required oninput="ExpensesPage.amountChanged()"></div>
+                    <div class="form-group"><label>Reference</label>
+                        <input name="reference" placeholder="Receipt / check #"></div>
+                    ${classGroup}${jobGroup}
+                    <div class="form-group full-width"><label>Memo</label>
+                        <textarea name="memo"></textarea></div>
+                </div>
+                <h3 style="margin:12px 0 8px;font-size:14px;">Lines</h3>
+                <div class="table-container table-container--scroll"><table class="line-items-table expense-lines-table">
+                    <thead><tr><th scope="col" title="Where the line is recorded">Account *</th><th scope="col">Memo</th>${ExpensesPage.jobHeadHtml()}${CostCodes.headHtml()}${CostTypes.headHtml()}${Nonprofit.headHtml()}<th scope="col" title="${Terms.text("Billable to the job's customer")}">Bill?</th><th scope="col" class="col-amount">Amount</th><th scope="col"></th></tr></thead>
+                    <tbody id="expense-lines">${ExpensesPage.lineHtml()}</tbody>
+                </table></div>
+                <button type="button" class="btn btn-sm btn-secondary" style="margin-top:8px;" onclick="ExpensesPage.addLine()">+ Add Line</button>
+                <div class="invoice-totals">
+                    <div class="total-row"><span class="label">Lines</span><span class="value" id="expense-lines-total">$0.00</span></div>
+                    <div class="total-row grand-total"><span class="label">Amount Paid</span><span class="value" id="expense-paid-total">$0.00</span></div>
+                    <div class="total-row"><span class="label">Left to assign</span><span class="value" id="expense-left">$0.00</span></div>
+                </div>
+                ${PendingFiles.stripHtml()}
+>>>>>>> v2.32.3
                 <div class="form-actions">
                     <button type="button" class="btn btn-secondary" onclick="ScanHelper.discard(); closeModal()">Cancel</button>
                     <button type="submit" class="btn btn-primary">${x ? 'Save Changes' : 'Save Expense'}</button>
                 </div>
+<<<<<<< HEAD
             </form>`, { wide: true });
+=======
+            </form>`, { wide: true, onClose: () => PendingFiles.discard() });
+>>>>>>> v2.32.3
         const pf = document.querySelector('#expense-form [name="paid_from_account_id"]');
         if (pf && checking) pf.value = checking.id;
         const ef = document.getElementById('expense-form');
@@ -501,11 +586,57 @@ const ExpensesPage = {
         if (!x) ScanHelper.wire(ExpensesPage._applyScan, ExpensesPage._applyScanField, ExpensesPage._scanFieldTarget);
     },
 
+    // Edit from a report line (#689): the form filled in with the expense;
+    // Save voids it and posts the new one in its place.
+    async replace(id) {
+        const x = await API.get(`/expenses/${id}`);
+        if (x.status === 'void') { toast('This expense is void; there is nothing to change.', 'error'); return; }
+        await ExpensesPage.showForm(x.paid_from_account_id);  // its own account stays on the list even if inactive (#1005)
+        const form = $('#expense-form');
+        if (!form) return;
+        Replace.set(form, 'date', x.date);
+        Replace.set(form, 'paid_from_account_id', x.paid_from_account_id);
+        Replace.set(form, 'amount', Number(x.amount).toFixed(2));
+        Replace.set(form, 'reference', x.reference || '');
+        Replace.set(form, 'memo', x.memo || '');
+        Replace.set(form, 'class_id', x.class_id || '');
+        Replace.set(form, 'job_id', x.job_id || '');
+        // the payee carries over (W-101): an expense with a payee and no
+        // vendor (one that came in over the API) replaces as one, its
+        // payee standing in the vendor list as its own choice
+        form.dataset.replacePayee = x.payee || '';
+        form.dataset.replaceVendor = x.vendor_id ? String(x.vendor_id) : '';
+        const vendor = document.getElementById('expense-vendor');
+        if (vendor && x.vendor_id) vendor.value = String(x.vendor_id);
+        else if (vendor && x.payee) {
+            const after = vendor.querySelector(`option[value="${VendorQuickAdd.NEW}"]`) || vendor.options[0];
+            after.insertAdjacentHTML('afterend', `<option value="${ExpensesPage.PAYEE}">${escapeHtml(x.payee)} (payee, no vendor)</option>`);
+            vendor.value = ExpensesPage.PAYEE;
+        }
+        $('#expense-lines').innerHTML = '';
+        // Keep every saved line's account in the picker, even one outside the
+        // active Expense/COGS list (a bank, liability or equity split such as
+        // mortgage principal or escrow, or an account since made inactive),
+        // so Void and Replace preselects it (#745).
+        ExpensesPage._expenseAccounts = PurchaseAccounts.withBalanceSheet(
+            ExpensesPage._accounts, ...(x.lines || []).map(l => l.account_id));
+        (x.lines || []).forEach(l => ExpensesPage.addLine(l));
+        if (!(x.lines || []).length) ExpensesPage.addLine();
+        ExpensesPage.recalc();
+        Replace.mark(form, 'expense', id);
+    },
+
     vendorSelected(vendorId) {
         if (!vendorId || vendorId === VendorQuickAdd.NEW) return;
         const vendor = ExpensesPage._vendors.find(v => v.id == vendorId);
+<<<<<<< HEAD
         const sel = document.querySelector('#expense-form .split-lines .sp-acct');
         if (vendor && vendor.default_expense_account_id && sel && !sel.value) {
+=======
+        // the vendor's usual account goes on a line still waiting for one
+        const sel = Array.from(document.querySelectorAll('#expense-lines .line-account')).find(a => !a.value);
+        if (vendor && vendor.default_expense_account_id && sel) {
+>>>>>>> v2.32.3
             sel.value = vendor.default_expense_account_id;
         }
         const box = document.getElementById('expense-vendor-address');
@@ -514,6 +645,76 @@ const ExpensesPage = {
             const cityLine = ([v.city, v.state].filter(Boolean).join(', ') + (v.zip ? '  ' + v.zip : '')).trim();
             box.textContent = [v.address1, v.address2, cityLine].filter(Boolean).join('\n');
         }
+    },
+
+    jobHeadHtml() { return (ExpensesPage._jobs || []).length ? `<th scope="col">${T('Job')}</th>` : ''; },
+
+    // One line of the expense: where it is recorded, its words, its job,
+    // cost code, cost type, function and class, and its share.
+    lineHtml(line = null) {
+        const l = line || {};
+        const acctOpts = PurchaseAccounts.options(ExpensesPage._expenseAccounts, l.account_id);
+        const jobs = ExpensesPage._jobs || [];
+        const jobCell = jobs.length
+            ? `<td><select class="line-job"><option value="">Same as header</option>${jobs.map(j => `<option value="${j.id}"${l.job_id === j.id ? ' selected' : ''}>${escapeHtml(j.full_name || j.name)}</option>`).join('')}</select></td>`
+            : '';
+        return `<tr>
+                <td>${AccountQuickAdd.picker(`<select class="line-account" required><option value="">Choose...</option>${acctOpts}</select>`, 'expense')}</td>
+                <td><input class="line-desc" value="${escapeHtml(l.description || '')}"></td>
+                ${jobCell}${CostCodes.cellHtml('line-cost-code', l.cost_code_id)}${CostTypes.cellHtml('line-cost-type', l.cost_type)}${ExpensesPage.fundCellsHtml(l)}
+                <td style="text-align:center;"><input type="checkbox" class="line-billable" title="Billable"${l.is_billable ? ' checked' : ''}></td>
+                <td class="col-amount"><input class="line-amt money" type="number" step="0.01" min="0.01" value="${l.amount ? Number(l.amount).toFixed(2) : ''}" oninput="ExpensesPage.recalc()"></td>
+                <td><button type="button" class="btn btn-sm btn-secondary line-remove" aria-label="Remove line" title="Remove this line" onclick="ExpensesPage.removeLine(this)">&times;</button></td>
+            </tr>`;
+    },
+
+    // The class and function cells of a line (cellHtml's, without its
+    // allocation-rule Split button: an expense line has no split-by-rule).
+    fundCellsHtml(l) {
+        return Nonprofit.classCellHtml('line-function', l.class_id) + (Nonprofit.enabled()
+            ? `<td><select class="line-function">${Nonprofit.optionsHtml(l.function, '—')}</select></td>` : '');
+    },
+
+    rows() { return Array.from(document.querySelectorAll('#expense-lines tr')); },
+
+    addLine(line = null) {
+        $('#expense-lines').insertAdjacentHTML('beforeend', ExpensesPage.lineHtml(line));
+        ExpensesPage.recalc();
+    },
+
+    removeLine(btn) {
+        // the shared Remove line: names follow, and the keyboard stays on the
+        // form. The last line goes like any other; a save with none is asked
+        // about.
+        if (LineOrder.removeLine(btn, () => ExpensesPage.recalc())) return;
+        ExpensesPage.recalc();
+    },
+
+    // With one line the form is today's: the line takes the amount paid.
+    // From the second line on, the shares are typed and must add up to it.
+    amountChanged() {
+        const rows = ExpensesPage.rows();
+        const form = $('#expense-form');
+        if (rows.length === 1 && form) {
+            rows[0].querySelector('.line-amt').value = form.amount.value;
+        }
+        ExpensesPage.recalc();
+    },
+
+    // Running total of the lines against the amount paid; returns the cents
+    // still to assign.
+    recalc() {
+        const form = $('#expense-form');
+        const rows = ExpensesPage.rows();
+        const paid = PurchaseLines.cents(parseFloat(form && form.amount.value) || 0);
+        const lines = PurchaseLines.cents(rows.reduce((sum, r) => sum + (parseFloat(r.querySelector('.line-amt').value) || 0), 0));
+        const left = PurchaseLines.cents(paid - lines);
+        $('#expense-lines-total').textContent = formatCurrency(lines);
+        $('#expense-paid-total').textContent = formatCurrency(paid);
+        const leftEl = $('#expense-left');
+        leftEl.textContent = formatCurrency(left);
+        leftEl.style.color = left === 0 ? '' : 'var(--text-danger)';
+        return left;
     },
 
     // Where each canvas field lands — the canvas outlines these inputs in
@@ -550,6 +751,7 @@ const ExpensesPage = {
         } else if (fieldKey === 'total') {
             // The receipt total is what left the account — tax included.
             form.querySelector('[name="amount"]').value = parseFloat(value).toFixed(2);
+            ExpensesPage.amountChanged();
         } else if (fieldKey === 'reference') {
             const ref = form.querySelector('[name="reference"]');
             if (ref) ref.value = value;
@@ -582,18 +784,27 @@ const ExpensesPage = {
         }
 
         const total = parseFloat(result.total || '0');
+<<<<<<< HEAD
         if (total > 0) { form.amount.value = total.toFixed(2); form.amount.dataset.manual = '1'; }
         if (result.tax_detected && result.tax) {
             if (form.tax_amount) { form.tax_amount.value = parseFloat(result.tax).toFixed(2); form.tax_amount.dataset.manual = "1"; }
             else ExpensesPage._noteLine(form, 'Tax', result.tax);
         }
         SplitPurchase.recalc(form);
+=======
+        if (total > 0) {
+            form.querySelector('[name="amount"]').value = total.toFixed(2);
+            ExpensesPage.amountChanged();  // the scan fills the first line
+        }
+        if (result.tax_detected && result.tax) ExpensesPage._noteLine(form, 'Tax', result.tax);
+>>>>>>> v2.32.3
     },
 
     async save(e, id = null) {
         e.preventDefault();
         const form = e.target;
         const paidFrom = parseInt(form.paid_from_account_id.value);
+<<<<<<< HEAD
         // an edit only takes out the difference from what the cheque was
         const was = id && ExpensesPage._editing && ExpensesPage._editing.paidFrom === paidFrom ? ExpensesPage._editing.amount : 0;
         if (!(await Overdraft.confirm(paidFrom, (parseFloat(form.amount.value) || 0) - was))) return;
@@ -616,6 +827,76 @@ const ExpensesPage = {
             });
             if (!id) await ScanHelper.attachAfterSave('expense', result.id);
             toast(id ? 'Cheque updated' : 'Expense recorded');
+=======
+        // a lone line takes the amount paid, as an amount typed a moment ago
+        // has had no change event yet
+        if (ExpensesPage.rows().length === 1) ExpensesPage.amountChanged();
+        const lines = [];
+        let missing = null;
+        ExpensesPage.rows().forEach((row, i) => {
+            const acct = row.querySelector('.line-account');
+            if (!missing && !acct.value) missing = { n: i + 1, sel: acct };
+            const job = row.querySelector('.line-job');
+            lines.push({
+                account_id: acct.value ? parseInt(acct.value) : null,
+                amount: parseFloat(row.querySelector('.line-amt').value) || 0,
+                description: row.querySelector('.line-desc').value || null,
+                job_id: job && job.value ? parseInt(job.value) : null,
+                cost_code_id: CostCodes.fromRow(row, 'line-cost-code'),
+                cost_type: CostTypes.fromRow(row, 'line-cost-type'),
+                class_id: Nonprofit.fundFromRow(row, 'line-function'),
+                ...Nonprofit.linePayload(row, 'line-function'),
+                is_billable: !!row.querySelector('.line-billable')?.checked,
+            });
+        });
+        if (!ZeroTotal.ask('Expense', lines.reduce((sum, l) => sum + l.amount, 0))) return;
+        if (missing) {
+            toast(`Choose an account for line ${missing.n}: where should it be recorded?`, 'error');
+            missing.sel.focus();
+            return;
+        }
+        if (lines.some(l => !(l.amount > 0))) {
+            toast('Every line needs an amount above 0.00; remove a line that is not used.', 'error');
+            return;
+        }
+        const left = ExpensesPage.recalc();
+        if (left !== 0) {
+            toast(`The lines must add up to the amount paid: ${formatCurrency(Math.abs(left))} ${left > 0 ? 'left to assign' : 'over'}.`, 'error');
+            return;
+        }
+        if (!(await Overdraft.confirm(paidFrom, parseFloat(form.amount.value) || 0))) return;
+        if (!(await TxnWarn.ok(form))) return;
+        if (!(await ClassWarn.ok(form, { rows: '#expense-lines tr', cls: 'line-function' }))) return;
+        try {
+            const vendorSel = document.getElementById('expense-vendor');
+            const payeeOnly = !!vendorSel && vendorSel.value === ExpensesPage.PAYEE;
+            const vendorId = payeeOnly ? null : await VendorQuickAdd.ensure('expense-vendor');
+            // a replacement keeps the payee while its vendor is the one it had
+            const payee = form.dataset.replacePayee
+                && (payeeOnly || String(vendorId) === form.dataset.replaceVendor)
+                ? form.dataset.replacePayee : null;
+            const body = {
+                date: form.date.value,
+                vendor_id: vendorId,
+                payee,
+                paid_from_account_id: paidFrom,
+                amount: parseFloat(form.amount.value),
+                lines,
+                reference: form.reference.value || null,
+                memo: form.memo.value || null,
+                class_id: classIdFromForm(form),
+                job_id: jobIdFromForm(form),
+                pending_attachments: PendingFiles.ids(),
+            };
+            // a check number the bank account already has (#481)
+            const result = await CheckNumberWarn.send(
+                q => API.post('/expenses' + (typeof Replace === 'undefined' ? '' : Replace.suffix(form)), body, q ? { query: q } : undefined), form.reference);
+            if (!result) return;
+            PendingFiles.saved();
+            await ScanHelper.attachAfterSave('expense', result.id);
+            if ((typeof Replace !== 'undefined' && Replace.replacing(form))) toastPosted(`Expense voided and replaced by expense #${result.id}`);
+            else toastPosted('Expense recorded');
+>>>>>>> v2.32.3
             closeModal();
             App.navigate('#/expenses');
         } catch (err) { toast(err.message, 'error'); }
@@ -641,13 +922,19 @@ const ExpensesPage = {
                 <strong>Date:</strong> ${formatDate(x.date)}<br>
                 ${x.reference ? `<strong>Cheque # / Ref:</strong> ${escapeHtml(x.reference)}<br>` : ''}
                 <strong>Payee:</strong> ${escapeHtml(x.payee || '')}<br>
-                <strong>Expense Account:</strong> ${escapeHtml(x.expense_account_name || '')}<br>
+                ${(x.lines || []).length > 1
+                    ? `<table class="line-items-table" style="margin:4px 0;"><thead><tr><th scope="col">Account</th><th scope="col">Memo</th><th scope="col" class="amount">Amount</th></tr></thead><tbody>${x.lines.map(l => `<tr><td>${escapeHtml(l.account_name || '')}</td><td>${escapeHtml(l.description || '')}</td><td class="amount">${formatCurrency(l.amount)}</td></tr>`).join('')}</tbody></table>`
+                    : `<strong>Expense Account:</strong> ${escapeHtml(x.expense_account_name || '')}<br>`}
                 <strong>Paid From:</strong> ${escapeHtml(x.paid_from_account_name || '')}<br>
                 ${x.tax_amount ? `<strong>Before HST:</strong> ${formatCurrency(x.amount - x.tax_amount)}<br>
                 <strong>HST (input tax credit):</strong> ${formatCurrency(x.tax_amount)}<br>` : ''}
                 <strong>Amount paid:</strong> ${formatCurrency(x.amount)}<br>
                 ${x.memo ? `<strong>Memo:</strong> ${escapeHtml(x.memo).replace(/\n/g, '<br>')}<br>` : ''}
+<<<<<<< HEAD
                 ${SplitPurchase.detailHtml(x.lines)}
+=======
+                ${typeof Replace === 'undefined' ? '' : Replace.links(x, 'expense', n => `#/expenses/${n}`)}
+>>>>>>> v2.32.3
             </div>
             <div style="margin-top:12px; border-top:1px solid var(--gray-300); padding-top:8px;">
                 <div style="font-weight:700; font-size:12px; margin-bottom:4px;">Attachments</div>
@@ -657,11 +944,15 @@ const ExpensesPage = {
                     <button class="btn btn-sm btn-secondary" onclick="ExpensesPage.uploadAttachment(${x.id})">Attach</button>
                 </div>
             </div>
+            ${typeof activityPanelHtml === 'undefined' ? '' : activityPanelHtml('expense', x.id)}
             <div class="form-actions">
+                ${x.printable ? `<button type="button" class="btn btn-secondary" onclick="window.open('/api/checks/print?transaction_id=${x.id}','_blank')">Print Check</button>` : ''}
+                ${isVoid ? '' : `<button data-write type="button" class="btn btn-secondary" title="Edit this expense: saving voids it and posts the new one in its place" onclick="ExpensesPage.replace(${x.id})">Edit</button>`}
                 ${isVoid ? '' : `<button data-destructive type="button" class="btn btn-danger" onclick="ExpensesPage.void(${x.id})">Void</button>`}
                 ${isVoid || x.kind === 'payroll_liabilities' ? '' : `<button type="button" class="btn btn-primary" onclick="ExpensesPage.showForm(${x.id})">Edit</button>`}
                 <button type="button" class="btn btn-secondary" onclick="closeModal()">Close</button>
             </div>`);
+        if (App.documentAddress) App.documentAddress(`#/expenses/${Number(id)}`);  // the document's own address (NEW-164)
         ExpensesPage.loadAttachments(x.id);
         await ChequeArrows.add(x.id, x.paid_from_account_id);
     },
@@ -804,3 +1095,14 @@ const Overdraft = {
         return confirm(`${acct.name} will be overdrawn by ${formatCurrency(-after)}. ${action} anyway?`);
     },
 };
+
+// The expense's account adds an expense or cost of goods account (#485),
+// picked when it is saved; the panel opens under the picker.
+if (typeof AccountQuickAdd !== 'undefined') {
+    AccountQuickAdd.register('expense', {
+        types: AccountQuickAdd.PURCHASE_TYPES,
+        compact: true,
+        chart: () => (ExpensesPage._expenseAccounts = ExpensesPage._expenseAccounts || []),
+        added: () => AccountQuickAdd.refillPurchase($$('#expense-lines select.line-account'), ExpensesPage._expenseAccounts),
+    });
+}

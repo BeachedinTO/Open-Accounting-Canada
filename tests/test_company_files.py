@@ -19,6 +19,7 @@ desktop app makes them, and switch the app between them the way the
 company picker does.
 """
 
+import base64
 import io
 import os
 import shutil
@@ -40,8 +41,17 @@ from app.services import auth as auth_service
 from app.services import storage
 from app.services.audit import register_audit_hooks
 
-PNG_ACME = b"\x89PNG\r\n\x1a\n" + b"acme-red-logo"
-PNG_BRAVO = b"\x89PNG\r\n\x1a\n" + b"bravo-blue-logo"
+# The seeded admin row is never signed in to with a password; a named
+# constant keeps it apart from the username for the secret scanner.
+_NO_PASSWORD = "x"
+
+# whole PNGs (the upload decodes a raster logo before keeping it, NEW-201),
+# each told apart by the bytes after its end
+_PNG_1PX = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+)
+PNG_ACME = _PNG_1PX + b"acme-red-logo"
+PNG_BRAVO = _PNG_1PX + b"bravo-blue-logo"
 VIEWER_PW = "viewer-password-1"
 KEEPER_PW = "keeper-password-1"
 
@@ -66,13 +76,29 @@ def _sign_in_here(Session) -> None:
     """Opening another company file is signing in to it: a sign-in belongs
     to the company it was made in (app/services/auth.py). The file takes the
     id the client's session was signed in with, so the session stays good
-    here, as it would after signing in."""
+    here, as it would after signing in. The session also names its user and
+    the version it is good for (revocable sessions), re-checked against
+    the users table every request; a real switch stashes the person from the
+    company switched to, so this template file carries the matching admin row
+    (id 1, the client fixture's admin) the same way it carries the id above."""
     from app.services import auth as auth_service
     from app.services.settings_service import set_setting
 
     signed_in_to = auth_service._company_id()
     with Session() as s:
         set_setting(s, "company_session_id", signed_in_to)
+        if s.get(User, 1) is None:
+            s.add(
+                User(
+                    id=1,
+                    username="admin",
+                    display_name="Operator",
+                    password_hash=_NO_PASSWORD,
+                    role="admin",
+                    is_active=True,
+                    session_version=0,
+                )
+            )
         s.commit()
 
 
@@ -146,6 +172,20 @@ def _attach(client, record, content, name="receipt.txt", entity="invoice"):
     return r.json()
 
 
+def _customer(client, name="Acme Signs"):
+    r = client.post("/api/customers", json={"name": name})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def _invoice_one(client):
+    """Invoice 1 of a fresh company: a file is attached only to a record that
+    is there, and each company's first invoice has the same id."""
+    invoice = _invoice(client)
+    assert invoice["id"] == 1
+    return invoice["id"]
+
+
 def _employee(client, first):
     r = client.post("/api/employees", json={"first_name": first, "last_name": "Vance"})
     assert r.status_code == 201, r.text
@@ -196,9 +236,9 @@ def test_two_companies_same_named_file_on_the_same_record_each_read_their_own(
     acme_text = b"Acme Signs: vinyl for invoice 1"
     bravo_text = b"Bravo Bakery: flour for invoice 1"
     companies.open(companies.a)
-    acme = _attach(client, 1, acme_text)
+    acme = _attach(client, _invoice_one(client), acme_text)
     companies.open(companies.b)
-    bravo = _attach(client, 1, bravo_text)
+    bravo = _attach(client, _invoice_one(client), bravo_text)
 
     companies.open(companies.a)
     assert _download(client, acme).content == acme_text
@@ -423,7 +463,7 @@ def test_the_employee_portal_shows_the_companys_own_logo(client, db_session):
 def test_deleting_an_attachment_deletes_its_stored_file(client, db_session):
     from app.models.stored_files import StoredFile
 
-    att = _attach(client, 7, b"a receipt")
+    att = _attach(client, _customer(client), b"a receipt", entity="customer")
     stored_id = int(att["file_path"].rsplit("/", 1)[1])
     assert db_session.get(StoredFile, stored_id) is not None
     assert client.delete(f"/api/attachments/{att['id']}").status_code == 200

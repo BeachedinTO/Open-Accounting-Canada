@@ -1,5 +1,5 @@
 # ============================================================================
-# Slowbooks Pro 2026 — AI Insights service (Phase 9.5)
+# SlowBooks Pro 2026 — AI Insights service (Phase 9.5)
 #
 # Runs the analytics dashboard through an LLM and returns a structured
 # "3 observations / 3 risks / 3 recommendations" report. Six providers
@@ -44,7 +44,7 @@ logger = logging.getLogger(__name__)
 
 # Cloudflare account IDs are exactly 32 lowercase hex chars.
 # Validate before interpolating into URLs to prevent SSRF.
-CLOUDFLARE_ACCOUNT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+CLOUDFLARE_ACCOUNT_ID_RE = re.compile(r"[a-f0-9]{32}")
 
 # Hosts that must never be accepted as a user-supplied Worker URL.
 _BLOCKED_WORKER_HOSTS = {
@@ -72,7 +72,7 @@ def validate_worker_url(url: str) -> str:
       * **SSRF**: hostnames that resolve to (or literally *are*) loopback,
         link-local, private, multicast, unspecified, or reserved ranges
         are rejected. So is `localhost` and friends. A compromised
-        Slowbooks install can't be pointed at `http://127.0.0.1:5000/admin`
+        SlowBooks install can't be pointed at `http://127.0.0.1:5000/admin`
         or the AWS metadata service at `169.254.169.254`.
       * **Credential leakage**: embedded userinfo (`https://user:pw@host`)
         is rejected — we never want a password fragment flowing through
@@ -149,7 +149,7 @@ def validate_worker_url(url: str) -> str:
             )
     else:
         # DNS hostname — basic character sanity check.
-        if not re.match(r"^[a-z0-9._-]+$", host):
+        if not re.fullmatch(r"[a-z0-9._-]+", host):
             raise ValueError(f"worker_url host '{host}' contains invalid characters")
         if ".." in host or host.startswith(".") or host.endswith("."):
             raise ValueError(f"worker_url host '{host}' is malformed")
@@ -337,10 +337,10 @@ PROVIDERS: Dict[str, ProviderSpec] = {
         key="cloudflare_worker",
         label="Cloudflare Worker Gateway (self-hosted)",
         wire_format="openai",
-        docs_url="https://github.com/pnwimport/slowbooks-pro-2026/tree/main/cloudflare",
+        docs_url="https://github.com/VonHoltenCodes/SlowBooks-Pro-2026/tree/main/cloudflare",
         free_tier_hint=(
             "Deploy cloudflare/worker.js in your own CF account — "
-            "real API credentials stay in Cloudflare, Slowbooks only "
+            "real API credentials stay in Cloudflare, SlowBooks only "
             "holds a shared secret"
         ),
         needs_worker_url=True,
@@ -365,7 +365,7 @@ PROVIDERS: Dict[str, ProviderSpec] = {
         wire_format="openai",
         docs_url="",
         free_tier_hint=(
-            "Point Slowbooks at any OpenAI-compatible chat endpoint on the "
+            "Point SlowBooks at any OpenAI-compatible chat endpoint on the "
             "public internet. Paste the base URL (e.g. https://api.example.com/v1) — "
             "/chat/completions is appended automatically. HTTPS only; "
             "localhost, LAN and other private addresses are refused (SSRF guard), "
@@ -679,7 +679,7 @@ def build_request(
     if provider_key == "cloudflare":
         if not account_id:
             raise ValueError("Cloudflare Workers AI requires an account_id")
-        if not CLOUDFLARE_ACCOUNT_ID_RE.match(account_id):
+        if not CLOUDFLARE_ACCOUNT_ID_RE.fullmatch(account_id):
             raise ValueError(
                 "cloudflare_account_id must be exactly 32 lowercase hex characters"
             )
@@ -691,7 +691,7 @@ def build_request(
 
     if provider_key == "cloudflare_worker":
         # Self-hosted CF Worker (see cloudflare/worker.js). The user runs
-        # their own Worker in their own Cloudflare account; Slowbooks only
+        # their own Worker in their own Cloudflare account; SlowBooks only
         # holds the shared Bearer secret. URL is validated aggressively by
         # validate_worker_url() to prevent MITM / SSRF / scheme confusion.
         if not worker_url:
@@ -1016,7 +1016,7 @@ def build_models_request(
             "headers": {"x-goog-api-key": api_key},
         }
     if provider_key == "cloudflare":
-        if not account_id or not CLOUDFLARE_ACCOUNT_ID_RE.match(account_id):
+        if not account_id or not CLOUDFLARE_ACCOUNT_ID_RE.fullmatch(account_id):
             raise ValueError("cloudflare: a valid account id is required")
         return {
             "method": "GET",

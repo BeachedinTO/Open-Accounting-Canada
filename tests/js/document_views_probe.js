@@ -63,6 +63,10 @@ const ctx = {
   location: { hash: '#/' },
   document: { addEventListener() {}, querySelector: () => null, querySelectorAll: () => [] },
   escapeHtml: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  // utils.js's customerLabel (#638): "Parent: Sub" for a sub-customer
+  customerLabel: (c) => (c && (c.full_name || c.name)) || '',
+  accountWords: (a, name = null, sep = ' - ') => { const n = name !== null ? name : (a.name || ''); return a.account_number ? `${a.account_number}${sep}${n}` : n; },
+  accountLabel: (a, name = null, sep = ' - ') => { const n = name !== null ? name : (a.name || ''); const w = a.account_number ? `${a.account_number}${sep}${n}` : n; return String(w).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); },
   formatDate: (s) => s || '',
   sourceWord: (s) => String(s || ''),
   // utils.js's reader of address dates (NEW-35): the register asks it
@@ -74,8 +78,8 @@ const ctx = {
   closeModal() {},
   toast() {},
   T: (s) => s,
-  Terms: { text: (s) => s, isNonprofit: () => false },
-  App: { navigate() {} },
+  Terms: { text: (s) => s, isNonprofit: () => false, isConstruction: () => false },
+  App: { _accountTree: () => ({ path: (a) => a.name || '' }), _accountTreeOrder: (list) => list.map((a) => ({ a, depth: 0 })), navigate() {} },
   API: {
     get: async (path) => {
       if (!(path in answers)) throw new Error('unexpected ' + path);
@@ -84,7 +88,7 @@ const ctx = {
   },
 };
 vm.createContext(ctx);
-for (const f of ['deposits.js', 'bills.js', 'banking.js']) {
+for (const f of ['account_quick_add.js', 'deposits.js', 'bills.js', 'banking.js']) {
   vm.runInContext(fs.readFileSync(`app/static/js/${f}`, 'utf8'), ctx, { filename: f });
 }
 vm.runInContext('this.DepositsPage = DepositsPage; this.BillsPage = BillsPage; this.BankingPage = BankingPage;', ctx);
@@ -106,6 +110,6 @@ const cells = (html) => (html.match(/<tbody>[\s\S]*?<\/tbody>/g) || []).map((bod
     out[`bill payment ${id}`] = { title: modal.title, buttons: buttons(modal.html), rows: cells(modal.html)[0] || [], text: flat(modal.html.replace(/<[^>]*>/g, ' ')) };
   }
   const reg = await ctx.BankingPage.renderRegister('5');
-  out.register = (reg.match(/<td><a href="[^"]*">[^<]*<\/a><\/td>/g) || []);
+  out.register = (reg.match(/<td><a href="[^"]*"[^>]*>[^<]*<\/a><\/td>/g) || []);
   console.log(JSON.stringify(out));
 })();

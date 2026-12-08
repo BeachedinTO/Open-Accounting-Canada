@@ -5,6 +5,7 @@ test_invoice_edit.py does for the invoice form. The server side of each
 item is in test_purchase_postings.py.
 """
 
+import re
 import shutil
 from pathlib import Path
 
@@ -18,8 +19,18 @@ def _js(name):
 
 
 def _method(js, signature):
-    """The body of one method of a page object (4-space indented)."""
-    body = js[js.index(f"\n    {signature} {{") :]
+    """The body of one method of a page object (4-space indented). The
+    signature is matched by its name and whether it is async; the parameter
+    list may differ from the one given, so a method that grows an argument
+    (#745 gave showForm its keep ids) does not break a test that reads its
+    body for something else."""
+    head = re.match(r"(async\s+)?(\w+)\(", signature)
+    assert head, signature
+    pattern = rf"\n    {'async ' if head.group(1) else ''}{head.group(2)}\([^)]*\) \{{"
+    found = re.search(pattern, js)
+    if found is None:
+        raise ValueError(f"no method {signature!r}")
+    body = js[found.start() :]
     return body[: body.index("\n    },")]
 
 
@@ -72,7 +83,7 @@ def test_to_bill_asks_for_an_account_on_every_line_that_needs_one():
     assert "track_inventory" in dialog
     send = _method(js, "async doConvert(id)")
     assert "line_id:" in send and "account_id:" in send
-    assert "/convert-to-bill`, { lines }" in send
+    assert "/convert-to-bill`, { lines, date }" in send
 
 
 def test_the_po_vendor_picker_hides_inactive_vendors_but_keeps_the_pos_own():
@@ -90,9 +101,10 @@ def test_enter_bill_has_an_account_column_and_sends_each_lines_account():
     row = _method(js, "lineHtml(idx, line = null)")
     assert 'class="line-account"' in row
     assert "PurchaseAccounts.options(BillsPage._accounts" in row
+    lines_ = _method(js, "collectLines()")  # the line code moved here (#605)
+    assert "account_id: accountId" in lines_
     save = _method(js, "async save(e, id = null)")
-    assert "account_id: accountId" in save
-    assert "Choose an account for line" in save
+    assert "Choose an account for line" in lines_ + save
 
 
 def test_picking_an_item_on_a_bill_fills_its_cost_and_account():
@@ -119,7 +131,10 @@ def test_enter_bill_shows_a_running_total_and_refuses_zero():
 def test_a_vendor_brings_its_terms_and_default_account_to_the_bill():
     # F11: Enter Bill always said Net 30.
     picked = _method(_js("bills.js"), "vendorSelected(vendorId)")
-    assert "vendor.terms" in picked and "terms.value = vendor.terms" in picked
+    # the vendor's terms, kept even when off the terms list (#664)
+    assert "PaymentTerms.choose(terms, vendor.terms)" in picked
+    helper = _js("payment_terms.js")
+    assert "select.value = terms;" in helper
     assert "default_expense_account_id" in picked and ".line-account" in picked
 
 
@@ -174,11 +189,29 @@ def test_purchase_account_pickers_offer_cost_of_goods_sold():
     assert (
         "PurchaseAccounts.filter(accounts, v.default_expense_account_id)" in vendor_form
     )
+<<<<<<< HEAD
     expense_form = _method(_js("expenses.js"), "async showForm(id = null)")  # bsq: opens a saved cheque too
     assert "PurchaseAccounts.filter(accounts)" in expense_form
+=======
+    # #766: a bill, an expense or a card charge also offers the balance-sheet
+    # accounts (a loan's principal, an escrow asset); the vendor default and
+    # the purchase order keep the cost accounts
+    assert "withBalanceSheet(accounts, ...keepIds)" in pick
+    assert "isBalanceSheet(a)" in pick
+    expense_form = _method(_js("expenses.js"), "async showForm()")
+    assert "PurchaseAccounts.withBalanceSheet(accounts)" in expense_form
+>>>>>>> v2.32.3
     card_form = _method(_js("cc_charges.js"), "async showForm()")
     assert "account_type=expense" not in card_form
-    assert "PurchaseAccounts.filter(allAccounts)" in card_form
+    # #745: a saved charge's account is kept in the picker (the keep ids)
+    assert "PurchaseAccounts.withBalanceSheet(allAccounts, ...keepIds)" in card_form
+    bill_form = _js("bills.js")
+    assert (
+        "PurchaseAccounts.withBalanceSheet(accounts, ...(bill ? bill.lines" in bill_form
+    )
+    po_form = _js("purchase_orders.js")
+    assert "PurchaseAccounts.filter(accounts)" in po_form
+    assert "withBalanceSheet" not in po_form
 
 
 def test_the_labels_say_cost_of_goods_too():
@@ -193,7 +226,9 @@ def test_the_labels_say_cost_of_goods_too():
     assert (
         "PurchaseAccounts.options(expenseAccts, item.expense_account_id)" in item_form
     )
-    assert "PurchaseAccounts.options(expenseAccts)" in _js("expenses.js")
+    assert "PurchaseAccounts.options(ExpensesPage._expenseAccounts" in _js(
+        "expenses.js"
+    )
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
@@ -222,7 +257,10 @@ def test_the_purchase_accounts_are_grouped_cost_of_goods_first():
         {"id": 3, "account_number": "", "name": "Old Asset", "account_type": "asset"},
     ]
     script = (
-        "const escapeHtml = s => String(s);\n" + helper + "\n"
+        "const escapeHtml = s => String(s);\n"
+        "const accountLabel = a => (a.account_number ? a.account_number + ' - ' : '') + a.name;\n"
+        + helper
+        + "\n"
         f"process.stdout.write(PurchaseAccounts.options({json.dumps(accounts)}, 2));"
     )
     out = subprocess.run(
@@ -233,7 +271,9 @@ def test_the_purchase_accounts_are_grouped_cost_of_goods_first():
     assert (
         html.index('<optgroup label="Cost of Goods Sold">')
         < html.index('<optgroup label="Expenses">')
-        < html.index('<optgroup label="Other">')
+        < html.index(
+            '<optgroup label="Other accounts">'
+        )  # the balance-sheet accounts' group (#766)
     )
     assert '<option value="2" selected>5300 - Subcontractor Costs</option>' in html
     # an account with no number has no stray dash
@@ -320,10 +360,14 @@ def test_money_leaving_a_bank_account_warns_before_it_overdraws():
 
 def test_processing_a_pay_run_warns_before_it_overdraws():
     # macbase1 S-a named payroll too: net pay leaves 1000 when a run is
-    # processed, and took Checking to -$2,986.90 without a word.
+    # processed, and took Checking to -$2,986.90 without a word. The account
+    # asked about is the net pay account chosen under Settings → Payroll
+    # Accounts (#620), 1000 when none is; a liability chosen there is not a
+    # bank, and Overdraft.confirm asks nothing for it.
     process = _method(_js("payroll.js"), "async process(id)")
+    assert "App.settings.payroll_net_pay_account_id" in process
     assert (
-        "await Overdraft.confirm(null, Number(run.total_net) || 0, '1000', 'Process')"
+        "await Overdraft.confirm(netPayAcct, Number(run.total_net) || 0, '1000', 'Process')"
         in process
     )
     assert process.index("Overdraft.confirm") < process.index(

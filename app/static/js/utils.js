@@ -6,8 +6,13 @@
 function $(sel, parent = document) { return parent.querySelector(sel); }
 function $$(sel, parent = document) { return [...parent.querySelectorAll(sel)]; }
 
+// One formatter each, made once: a new Intl formatter per call cost a list
+// of thousands of rows seconds to draw (#663).
+const _CURRENCY = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+const _SHORT_DATE = new Intl.DateTimeFormat('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+
 function formatCurrency(amount) {
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(amount || 0);
+    return _CURRENCY.format(amount || 0);
 }
 
 // A file's size for a person: "18 bytes", "4.2 KB", "1.3 MB". Everything
@@ -42,35 +47,63 @@ function formatDate(dateStr) {
         ? new Date(dateStr)
         : new Date(dateStr + 'T00:00:00');
     if (Number.isNaN(d.getTime())) return 'Invalid date';
-    return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+    return _SHORT_DATE.format(d);  // what toLocaleDateString gave, made once
+}
+
+// One invoice-kind document named on the screen (a toast, a label): a
+// nonprofit's by its printed face (Pledge, Invoice, Donation Receipt), since
+// a nonprofit invoices program fees too; any other company's by its word for
+// an invoice, as before.
+function invoiceDocName(inv) {
+    if (!Terms.isNonprofit()) return T('Invoice');
+    if (inv && inv.is_sales_receipt) return 'Donation Receipt'; // literal face
+    return inv && inv.is_pledge ? 'Pledge' : 'Invoice'; // literal face
 }
 
 // A posting's kind in the app's words rather than its source_type key: a
 // drill-down line says "Bill payment #3", "Card charge #2223", "Journal
 // entry #2224" (NEW-40). A void, an edit or an applied payment says so
-// after the document's word; a key nobody listed is spelled out.
-function sourceWord(type) {
+// after the document's word; a key nobody listed is spelled out. `kind` is
+// an import's own word for the row (source_kind): QuickBooks Desktop's
+// "Check" reads "Check (imported)" (#663). `doc` is an invoice row's own
+// document name (the server's doc_label): on a nonprofit a program-fee
+// invoice reads "Invoice" and its void "Invoice void", where the company's
+// word would say Pledge.
+function sourceWord(type, kind, doc) {
     const words = {
         invoice: () => T('Invoice'), bill: 'Bill', payment: 'Payment', bill_payment: 'Bill payment',
         vendor_credit: 'Vendor credit', credit_memo: 'Credit memo', sales_receipt: 'Sales receipt',
         journal: 'Journal entry', manual_journal: 'Journal entry', manual: 'Journal entry',
         expense: 'Expense', deposit: 'Deposit', cc_charge: 'Card charge', transfer: 'Transfer',
+<<<<<<< HEAD
         bank_entry: 'Bank entry', opening_balance: 'Opening balance', check: 'Cheque',
         job_cost: () => `${T('Job')} cost`, payroll: 'Pay run', pto: 'Time off accrual',
+=======
+        bank_entry: 'Bank entry', opening_balance: 'Opening balance', item_opening: 'Opening inventory', check: 'Check',
+        job_cost: () => `${T('Job')} cost`, job_cost_reversal: () => `${T('Job')} cost reversal`,
+        job_deposit: () => `${T('Job')} deposit`, payroll: 'Pay run', pto: 'Time off accrual',
+>>>>>>> v2.32.3
         in_kind_gift: 'In-kind gift', restriction_release: 'Release from restriction',
         functional_allocation: 'Functional allocation', late_fee: 'Late fee',
-        adjustment: 'Inventory adjustment', sales_tax_payment: 'Sales tax payment',
+        adjustment: 'Inventory adjustment', inventory_adjustment: 'Inventory adjustment', sales_tax_payment: 'Sales tax payment',
         iif_import: 'IIF import', depreciation: 'Depreciation',
         asset_acquisition: 'Asset acquisition', asset_disposal: 'Asset disposal',
         qbo_ledger: 'QuickBooks import', qbo_journal: 'QuickBooks journal', qbo_cogs: 'QuickBooks cost of goods',
         qbo_export_import: 'QuickBooks Online export', xero_import: 'Xero import', myob_import: 'MYOB import',
         sage_import: 'Sage 50 import', wave_import: 'Wave import', zoho_import: 'Zoho Books import',
         gnucash_import: 'GnuCash import', qb_ledger_import: 'QuickBooks Desktop import',
+        // read as they always have (each key spelled out), listed so every
+        // kind the server posts has its word here
+        wip_adjustment: 'Wip adjustment', wip_reversal: 'Wip reversal', accountants_copy: 'Accountants copy',
+        qbo_carry_bill: 'Qbo carry bill', qbo_carry_vendor_credit: 'Qbo carry vendor credit',
+        qbo_carry_bill_payment: 'Qbo carry bill payment',
     };
+    if (kind) return `${kind} (imported)`;
     const t = String(type || 'journal');
     for (const [end, word] of [['_void', 'void'], ['_edit', 'edit'], ['_apply', 'applied']]) {
-        if (t.endsWith(end) && t.length > end.length) return `${sourceWord(t.slice(0, -end.length))} ${word}`;
+        if (t.endsWith(end) && t.length > end.length) return `${sourceWord(t.slice(0, -end.length), null, doc)} ${word}`;
     }
+    if (t === 'invoice' && doc && Terms.isNonprofit()) return doc;
     const w = words[t];
     if (w) return typeof w === 'function' ? w() : w;
     const plain = t.replace(/_/g, ' ');
@@ -124,14 +157,31 @@ function reversedRangeRefused(start, end, kept) {
     return true;
 }
 
+// Whether the company uses account numbers (Settings → Company, #567):
+// on unless the setting says "false". Off, every label, picker, report
+// and the chart print the name alone; an account keeps whatever number
+// it has.
+function accountNumbersOn() {
+    const s = (typeof App !== 'undefined' && App && App.settings) || {};
+    return s.use_account_numbers !== 'false';
+}
+
 // An account's words in a picker or a list: "1000 - Checking", and for an
 // account with no number (optional since 2.23.5) its name alone, not
-// "- Checking" at the top of the list (2.23.5 round 2, NEW-144). `name`
-// overrides the name shown (a path, say).
-function accountLabel(a, name = null) {
+// "- Checking" at the top of the list (2.23.5 round 2, NEW-144), as for
+// every account when the company does not use account numbers (#567).
+// `name` overrides the name shown (a path, say); `sep` joins the two
+// where a page prints "1000 Checking". The Python twin is
+// app/services/account_label.py. accountWords is the plain text;
+// accountLabel is the same, HTML-escaped for markup.
+function accountWords(a, name = null, sep = ' - ') {
     const shown = name !== null ? name : (a.name || '');
-    const number = a.account_number || '';
-    return number ? `${escapeHtml(number)} - ${escapeHtml(shown)}` : escapeHtml(shown);
+    const number = accountNumbersOn() ? (a.account_number || '') : '';
+    return number ? `${number}${sep}${shown}` : shown;
+}
+
+function accountLabel(a, name = null, sep = ' - ') {
+    return escapeHtml(accountWords(a, name, sep));
 }
 
 function todayISO() {
@@ -143,11 +193,93 @@ function todayISO() {
 // words, more for a longer message, at least six for an error, never more
 // than fifteen. Every toast went after three seconds, so a two-line
 // refusal (the closing-date lock) was gone before it was read (2.18.0
-// gate, macbase1 NEW-13). Hovering holds a toast; a click dismisses it.
+// gate, macbase1 NEW-13). A toast takes no clicks: #toast-container has
+// pointer-events: none, so a click where one sits reaches the button
+// beneath it (W-35: "Settings saved" over Save Settings swallowed the next
+// save). Only a toast question's buttons (toastAction) take their own.
 function toastMs(message, type) {
     const length = String(message == null ? '' : message).length;
     const ms = 3000 + Math.max(0, length - 40) * 60;
     return Math.min(15000, Math.max(type === 'error' ? 6000 : 3000, ms));
+}
+
+// An optional short chime when a transaction posts (#476, asked for by a
+// QuickBooks Desktop user who keys a stack and misses the toast). Off by
+// default, per-user (the preference post_sound, set on the Settings page).
+// It rings only where a transaction posts — the posting paths call
+// toastPosted() (or toastAction with opts.posted) — never on a plain toast,
+// so a delete, a void, a copy or a saved setting stays silent. App.init
+// reads the preference once and calls setPostSoundEnabled (the fetch lives
+// in app.js, which already sends its own; this file never does), the
+// Settings toggle keeps the cache current, and playPostSound() reads the
+// cache so the toast stays synchronous.
+let _postSoundOn = false;
+let _postAudioCtx = null;
+
+function setPostSoundEnabled(on) {
+    _postSoundOn = !!on;
+    if (_postSoundOn) _armPostAudio();
+}
+
+// The AudioContext is made (or resumed) inside a user gesture: a context
+// created outside one starts suspended in WKWebView (macOS) and stays
+// silent, and a toast after an awaited save is no longer in the gesture.
+// So the setting's change handler primes it, and so does the first click or
+// key press once the sound is on.
+function primePostAudio() {
+    if (!_postSoundOn) return;
+    try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        if (!Ctx) return;
+        if (!_postAudioCtx) _postAudioCtx = new Ctx();
+        if (_postAudioCtx.state === 'suspended' && _postAudioCtx.resume) {
+            _postAudioCtx.resume().catch(() => {});
+        }
+    } catch (e) { /* no audio: silent */ }
+}
+
+let _postAudioArmed = false;
+function _armPostAudio() {
+    if (_postAudioArmed || typeof document === 'undefined' || !document.addEventListener) return;
+    _postAudioArmed = true;
+    const prime = () => {
+        primePostAudio();
+        if (_postAudioCtx && _postAudioCtx.state === 'running') {
+            document.removeEventListener('pointerdown', prime, true);
+            document.removeEventListener('keydown', prime, true);
+            _postAudioArmed = false;
+        }
+    };
+    document.addEventListener('pointerdown', prime, true);
+    document.addEventListener('keydown', prime, true);
+}
+
+// Two short sine tones, about 120 ms, quiet — an original chime, not the
+// QuickBooks sound, and no audio asset. Guarded for a browser or WebView
+// with no AudioContext and for an autoplay refusal: both are caught, so a
+// post never throws because of the sound.
+function playPostSound() {
+    if (!_postSoundOn) return;
+    try {
+        if (!_postAudioCtx) primePostAudio();
+        const ctx = _postAudioCtx;
+        if (!ctx) return;
+        if (ctx.state === 'suspended' && ctx.resume) ctx.resume().catch(() => {});
+        const now = ctx.currentTime;
+        // a rising two-note chime; each tone fades in and out so it doesn't click
+        [[880, 0], [1320, 0.06]].forEach(([freq, at]) => {
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = freq;
+            gain.gain.setValueAtTime(0.0001, now + at);
+            gain.gain.exponentialRampToValueAtTime(0.05, now + at + 0.01);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + at + 0.06);
+            osc.connect(gain).connect(ctx.destination);
+            osc.start(now + at);
+            osc.stop(now + at + 0.06);
+        });
+    } catch (e) { /* no audio, or autoplay refused: silent */ }
 }
 
 function toast(message, type = 'success') {
@@ -156,10 +288,15 @@ function toast(message, type = 'success') {
     el.className = `toast toast-${type}`;
     el.textContent = message;
     container.appendChild(el);
-    let timer = setTimeout(() => el.remove(), toastMs(message, type));
-    el.addEventListener('mouseenter', () => clearTimeout(timer));
-    el.addEventListener('mouseleave', () => { timer = setTimeout(() => el.remove(), 2000); });
-    el.addEventListener('click', () => el.remove());
+    setTimeout(() => el.remove(), toastMs(message, type));
+}
+
+// The success toast of a posting path — an invoice, bill, payment, sales
+// receipt, deposit, check or expense, journal entry, transfer, pay run,
+// credit memo, a register row — with the post chime when it is on (#476).
+function toastPosted(message) {
+    toast(message);
+    playPostSound();
 }
 
 // Chart colours for the current theme, from the --chart-* colours the
@@ -393,10 +530,26 @@ function chartFigures(opts = {}) {
 
 // A toast that carries one action (e.g. "Saved to … [Show in folder]").
 // Stays longer than a plain toast because the user has to read a path.
-function toastAction(message, actionLabel, onClick, ms = 8000) {
+// With dismissLabel it is a question ("Add … as a vendor?" Add / Not now):
+// the second button only closes it, as the timeout does.
+//
+// opts (#386 review — a question has to be answerable by keyboard):
+//   focusOnShow  move focus to the action button when the toast appears
+//   returnFocus  an element, or a function returning one, to focus when the
+//                toast goes (the row the question is about)
+//   posted       the toast confirms a transaction that posted: ring the
+//                post chime when it is on (#476), as toastPosted() does
+//   type         'success' (the default) or 'error': an error is styled as
+//                one and stays at least as long as a plain error toast
+//                (toastMs's 6 s minimum)
+// The auto-dismiss never fires while the toast has focus or the pointer is
+// over it, so a keyboard user is not raced; it re-arms when both leave.
+function toastAction(message, actionLabel, onClick, ms = 8000, dismissLabel = null, opts = {}) {
     const container = $('#toast-container');
     const el = document.createElement('div');
-    el.className = 'toast toast-success';
+    const type = opts.type === 'error' ? 'error' : 'success';
+    if (type === 'error') ms = Math.max(ms, toastMs(message, 'error'));
+    el.className = `toast toast-${type}`;
     el.style.display = 'flex';
     el.style.alignItems = 'center';
     el.style.gap = '10px';
@@ -407,11 +560,42 @@ function toastAction(message, actionLabel, onClick, ms = 8000) {
     btn.type = 'button';
     btn.className = 'btn btn-sm btn-secondary';
     btn.textContent = actionLabel;
-    btn.addEventListener('click', () => { try { onClick(); } finally { el.remove(); } });
+    let gone = false;
+    // answered: the action or dismiss button was clicked. Focus goes back to
+    // the row only when the toast is answered, or the toast itself still had
+    // focus as it went — never on a plain auto-dismiss, which would yank the
+    // caret out of whatever the user moved on to (#386 review: typing in Memo
+    // past the timeout jumped to Payee).
+    const remove = (answered) => {
+        if (gone) return;
+        gone = true;
+        const hadFocus = el.contains(document.activeElement);
+        el.remove();
+        if (!answered && !hadFocus) return;
+        const back = typeof opts.returnFocus === 'function' ? opts.returnFocus() : opts.returnFocus;
+        if (back && document.contains(back) && typeof back.focus === 'function') focusFor(back, true);
+    };
+    btn.addEventListener('click', () => { try { onClick(); } finally { remove(true); } });
     el.appendChild(text);
     el.appendChild(btn);
+    if (dismissLabel) {
+        const no = document.createElement('button');
+        no.type = 'button';
+        no.className = 'btn btn-sm btn-secondary';
+        no.textContent = dismissLabel;
+        no.addEventListener('click', () => remove(true));
+        el.appendChild(no);
+    }
     container.appendChild(el);
-    setTimeout(() => el.remove(), ms);
+    if (opts.posted) playPostSound();
+    if (opts.focusOnShow) focusFor(btn, true);
+    // auto-dismiss, but hold while the pointer or the keyboard is on it
+    const arm = () => setTimeout(() => {
+        if (gone) return;
+        if (el.matches(':hover') || el.contains(document.activeElement)) { arm(); return; }
+        remove(false);
+    }, ms);
+    arm();
 }
 
 // Modal accessibility: the dialog takes focus when it opens, Tab and
@@ -530,11 +714,507 @@ function _tabTo(el) {
     }
 }
 
+// ---- Data-entry preferences (#480) ---------------------------------------
+// Two QuickBooks Desktop preferences, per user (the preference data_entry,
+// set under Settings → My Preferences), both off by default so nothing
+// changes for anyone who leaves them alone:
+//   enter_moves   Enter in a form field moves to the next field; Enter on
+//                 the last field (or on Save) saves. A type-ahead box and
+//                 a text area keep their own Enter.
+//   auto_decimal  a money field (class "money") typed without a decimal
+//                 point takes the last two digits as cents: 12345 is
+//                 $123.45, 5 is $0.05.
+// App.init reads the preference once (DataEntryPrefs.load); the Settings
+// checkboxes keep this copy current, so the key handlers stay synchronous.
+const DataEntryPrefs = {
+    enter_moves: false,
+    auto_decimal: false,
+    set(value) {
+        const v = value || {};
+        DataEntryPrefs.enter_moves = v.enter_moves === true;
+        DataEntryPrefs.auto_decimal = v.auto_decimal === true;
+    },
+    value() {
+        return { enter_moves: DataEntryPrefs.enter_moves, auto_decimal: DataEntryPrefs.auto_decimal };
+    },
+    // A raw fetch, as the theme's: the API wrapper's 401 handler would put
+    // the sign-in up before auth.js has decided which one to show. Before
+    // sign-in both stay off; auth.js reloads the page once signed in.
+    load() {
+        if (typeof fetch !== 'function') return Promise.resolve();
+        const headers = {};
+        try {
+            const company = Store.get('slowbooks_company');
+            if (company) headers['X-Company-Id'] = company;
+        } catch (e) { /* no storage */ }
+        return fetch('/api/preferences/data_entry', { credentials: 'same-origin', headers })
+            .then(res => (res.ok ? res.json() : null))
+            .then(data => DataEntryPrefs.set(data && data.value))
+            .catch(() => { /* off */ });
+    },
+};
+
+// The amount "12345" as "123.45" when the decimal point places itself; null
+// when the text is left as typed (it has a point, or is not whole digits).
+function autoDecimalValue(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!/^-?\d+$/.test(s)) return null;
+    const negative = s.startsWith('-');
+    const cents = parseInt(s.replace('-', ''), 10);
+    return (negative && cents ? '-' : '') + (cents / 100).toFixed(2);
+}
+
+function _isMoneyField(el) {
+    return !!el && el.tagName === 'INPUT' && el.classList && el.classList.contains('money');
+}
+
+// A money field remembers, from the moment it takes focus, whether anything
+// was typed and whether a decimal point was: a value already there (a saved
+// bill's 500) is never divided, and "100." stays $100.00 even where the
+// browser reports a number field's "100." as "100".
+document.addEventListener('focusin', (e) => {
+    if (!_isMoneyField(e.target)) return;
+    e.target.dataset.typed = '';
+    e.target.dataset.point = '';
+}, true);
+document.addEventListener('keydown', (e) => {
+    if (!_isMoneyField(e.target)) return;
+    if (e.key === '.' || e.key === ',' || e.key === 'Decimal') e.target.dataset.point = '1';
+}, true);
+document.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!_isMoneyField(el) || el.dataset.placing) return;
+    el.dataset.typed = '1';
+    if (/[.,]/.test(el.value)) el.dataset.point = '1';
+}, true);
+
+// Places the point in one money field when the preference is on and the
+// field was typed into without one. The page's own input listeners hear
+// the new value (a line total, a running balance). True when it changed.
+function placeDecimal(el) {
+    if (!DataEntryPrefs.auto_decimal || !_isMoneyField(el)) return false;
+    if (el.dataset.typed !== '1' || el.dataset.point === '1') return false;
+    const placed = autoDecimalValue(el.value);
+    el.dataset.typed = '';
+    if (placed === null) return false;
+    el.value = placed;
+    el.dataset.point = '1';
+    el.dataset.placing = '1';
+    try { el.dispatchEvent(new Event('input', { bubbles: true })); } finally { delete el.dataset.placing; }
+    return true;
+}
+
+// Leaving the field (change comes before the field's own onchange, in the
+// capture phase), Enter in it (before the quick row's post or the form's
+// submit read it) and a form being sent (Save clicked with the caret
+// still in an amount) all place the point first.
+document.addEventListener('change', (e) => { placeDecimal(e.target); }, true);
+document.addEventListener('keydown', (e) => { if (e.key === 'Enter') placeDecimal(e.target); }, true);
+document.addEventListener('submit', (e) => {
+    if (!DataEntryPrefs.auto_decimal || !e.target || !e.target.querySelectorAll) return;
+    e.target.querySelectorAll('input.money').forEach(placeDecimal);
+}, true);
+
+// The fields Enter moves between: what Tab reaches, less the buttons and
+// links (Enter on one of those does what it says).
+function _enterFields(root) {
+    return _tabStops(root, null).filter(el =>
+        /^(INPUT|SELECT|TEXTAREA)$/.test(el.tagName)
+        && !/^(button|submit|reset|image|file)$/.test(el.type));
+}
+
+// Whether Enter in this control is the control's own: a text area's new
+// line, a type-ahead box's pick while its list is open, a button's press.
+// Those never move. A type-ahead box whose list is closed moves on, as a
+// select does (the box's own handler has already taken an Enter it needed:
+// it prevents it, and the form's handler leaves a prevented key alone).
+function _ownsEnter(el) {
+    if (!el || !el.tagName) return true;
+    if (el.tagName === 'TEXTAREA' || el.isContentEditable) return true;
+    if (el.getAttribute && el.getAttribute('role') === 'combobox') {
+        return el.getAttribute('aria-expanded') === 'true' || !el.closest('.cbx');
+    }
+    if (el.tagName !== 'INPUT' && el.tagName !== 'SELECT') return true;
+    return el.tagName === 'INPUT' && /^(button|submit|reset|image|file)$/.test(el.type);
+}
+
+// Enter moves to the next field when the preference is on. Returns true
+// when the key was taken (moved); false leaves Enter to do what it did
+// before: save from the last field, or the control's own. `root` holds the
+// fields in order (a form, the register's quick row).
+function enterMovesOn(e, root) {
+    if (!DataEntryPrefs.enter_moves || e.key !== 'Enter') return false;
+    if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.isComposing) return false;
+    if (e.defaultPrevented) return false;  // a control took it (a pick from an open list)
+    const el = e.target;
+    if (_ownsEnter(el) || !root || !root.contains(el)) return false;
+    const fields = _enterFields(root);
+    const i = fields.indexOf(el);
+    if (i < 0 || i === fields.length - 1) return false;  // the last one saves
+    e.preventDefault();
+    _tabTo(fields[i + 1]);
+    return true;
+}
+
+// The one handler for every form (a dialog's, Settings, Quick Entry). The
+// last field saves: a form with a Save button is sent, as Enter sent it
+// before; a select, whose Enter never sent a form, sends it too.
+document.addEventListener('keydown', (e) => {
+    if (!DataEntryPrefs.enter_moves || e.key !== 'Enter' || e.defaultPrevented) return;
+    const el = e.target;
+    const form = el && el.form;
+    if (!form || el.closest('#reg-quick-entry')) return;
+    if (enterMovesOn(e, form)) return;
+    if (el.tagName === 'SELECT' && !e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey
+        && form.querySelector('button[type="submit"], input[type="submit"], button:not([type])')) {
+        e.preventDefault();
+        form.requestSubmit();
+    }
+});
+
+// The date keys (#566), QuickBooks-style, in every <input type="date">:
+// + and - step the date a day, T is today, M and H the first and last day
+// of its month, Y and R the first and last day of its year. One delegated
+// handler, so a date box drawn later gets them too. The box's own change
+// and input events fire, so a filter wired to onchange still redraws.
+const DateKeys = {
+    // The date the key makes from `iso` (today when the box is empty), or
+    // null for a key that is not one of these.
+    step(iso, key, today = new Date()) {
+        const k = String(key || '');
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+        const base = m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3]))
+            : new Date(Date.UTC(today.getFullYear(), today.getMonth(), today.getDate()));
+        const y = base.getUTCFullYear(), mo = base.getUTCMonth(), d = base.getUTCDate();
+        let out;
+        if (k === '+' || k === '=' || k === 'Add') out = Date.UTC(y, mo, d + 1);
+        else if (k === '-' || k === 'Subtract') out = Date.UTC(y, mo, d - 1);
+        else if (k === 't' || k === 'T') out = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+        else if (k === 'm' || k === 'M') out = Date.UTC(y, mo, 1);
+        else if (k === 'h' || k === 'H') out = Date.UTC(y, mo + 1, 0);
+        else if (k === 'y' || k === 'Y') out = Date.UTC(y, 0, 1);
+        else if (k === 'r' || k === 'R') out = Date.UTC(y, 11, 31);
+        else return null;
+        return new Date(out).toISOString().slice(0, 10);
+    },
+    // True when the key was taken: the box's value is the new date.
+    handle(e) {
+        const el = e.target;
+        if (!el || el.tagName !== 'INPUT' || el.type !== 'date') return false;
+        if (el.readOnly || el.disabled || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return false;
+        const next = DateKeys.step(el.value, e.key);
+        if (next === null) return false;
+        e.preventDefault();
+        if (next !== el.value) {
+            el.value = next;
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+        return true;
+    },
+};
+document.addEventListener('keydown', DateKeys.handle, true);
+
+// QuickMath (#696), as QuickBooks Desktop has it: +, -, * or / typed in an
+// amount box that already holds a figure opens a calculator tape under the
+// box, its first term the box's figure ("12.50 + "). The tape is a text
+// box (a number box shows no expression and reports none). = or Enter
+// works the sum out and puts it in the amount box, rounded to the box's
+// own places, with the box's input and change events, so the line and the
+// form total follow; Tab does the same and moves on; Escape closes the
+// tape and leaves the amount as it was. A minus typed in an empty box is
+// still a sign. One delegated handler, as DateKeys.
+const QuickMath = {
+    // The sum as a fraction of BigInts [numerator, denominator], worked out
+    // exactly (no eval): a recursive descent over numbers, + - * / and
+    // parentheses, * and / before + and -. { value } or { error } where the
+    // error is 'divide' (by zero), 'unfinished' (an operator or a
+    // parenthesis waiting for more) or 'invalid' (anything else).
+    evaluate(text) {
+        const src = String(text == null ? '' : text)
+            .replace(/[−–]/g, '-').replace(/×/g, '*').replace(/÷/g, '/');
+        const tokens = [];
+        const re = /\s*(?:(\d[\d,]*\.?\d*|\.\d+)|([-+*/()]))/y;
+        let at = 0;
+        while (at < src.length) {
+            if (/^\s*$/.test(src.slice(at))) break;
+            re.lastIndex = at;
+            const m = re.exec(src);
+            if (!m) return { error: 'invalid' };
+            tokens.push(m[1] !== undefined ? { num: QuickMath._parse(m[1].replace(/,/g, '')) } : { op: m[2] });
+            at = re.lastIndex;
+        }
+        if (!tokens.length) return { error: 'unfinished' };
+        let i = 0;
+        const fail = (kind) => { throw new Error(kind); };
+        const peek = () => tokens[i];
+        const factor = () => {
+            const t = tokens[i++];
+            if (!t) fail('unfinished');
+            if (t.op === '-') { const [n, d] = factor(); return [-n, d]; }
+            if (t.op === '+') return factor();
+            if (t.op === '(') {
+                const v = sum();
+                if (!peek()) fail('unfinished');
+                if (peek().op !== ')') fail('invalid');
+                i++;
+                return v;
+            }
+            if (t.num) return t.num;
+            return fail('invalid');
+        };
+        const term = () => {
+            let v = factor();
+            while (peek() && (peek().op === '*' || peek().op === '/')) {
+                const op = tokens[i++].op;
+                const w = factor();
+                if (op === '*') v = QuickMath._norm(v[0] * w[0], v[1] * w[1]);
+                else {
+                    if (w[0] === 0n) fail('divide');
+                    v = QuickMath._norm(v[0] * w[1], v[1] * w[0]);
+                }
+            }
+            return v;
+        };
+        const sum = () => {
+            let v = term();
+            while (peek() && (peek().op === '+' || peek().op === '-')) {
+                const op = tokens[i++].op;
+                const w = term();
+                const n = op === '+' ? v[0] * w[1] + w[0] * v[1] : v[0] * w[1] - w[0] * v[1];
+                v = QuickMath._norm(n, v[1] * w[1]);
+            }
+            return v;
+        };
+        try {
+            const value = sum();
+            if (i < tokens.length) return { error: 'invalid' };
+            return { value };
+        } catch (e) {
+            if (/^(divide|unfinished|invalid)$/.test(e.message)) return { error: e.message };
+            throw e;
+        }
+    },
+    _parse(s) {
+        const [whole, frac = ''] = s.split('.');
+        return QuickMath._norm(BigInt((whole || '0') + frac), 10n ** BigInt(frac.length));
+    },
+    _norm(n, d) {
+        if (d < 0n) { n = -n; d = -d; }
+        let a = n < 0n ? -n : n, b = d;
+        while (b) [a, b] = [b, a % b];
+        return a > 1n ? [n / a, d / a] : [n, d];
+    },
+    // The fraction as the box shows a figure: rounded half away from zero
+    // to `places`, and never fewer than two decimals ("150.00").
+    format(value, places = 2) {
+        const [n, d] = value;
+        const scale = 10n ** BigInt(places);
+        const abs = n < 0n ? -n : n;
+        let q = (abs * scale) / d;
+        if ((abs * scale) % d * 2n >= d) q += 1n;
+        let digits = q.toString().padStart(places + 1, '0');
+        let out = places ? `${digits.slice(0, -places)}.${digits.slice(-places)}` : digits;
+        if (places > 2) out = out.replace(/0+$/, '').replace(/\.(\d?)$/, (m, x) => `.${x.padEnd(2, '0')}`);
+        return (n < 0n && q > 0n ? '-' : '') + out;
+    },
+    // The sum worked out for the box: { text } or { error, message }.
+    result(expr, places = 2) {
+        const r = QuickMath.evaluate(expr);
+        if (r.error) return { error: r.error, message: QuickMath.MESSAGES[r.error] };
+        return { text: QuickMath.format(r.value, places) };
+    },
+    MESSAGES: {
+        divide: 'This divides by zero. Change the sum, or press Escape to keep the amount as it was.',
+        unfinished: 'The sum is not finished. Add a number, or press Escape to keep the amount as it was.',
+        invalid: 'Only numbers, + - * / and parentheses work here. Fix the sum, or press Escape.',
+    },
+    // The boxes it works in: an amount (step 0.01, or a money field such as
+    // a line's rate) that can be typed in.
+    isAmountBox(el) {
+        if (!el || el.tagName !== 'INPUT' || el.type !== 'number') return false;
+        if (el.readOnly || el.disabled) return false;
+        const step = el.getAttribute ? el.getAttribute('step') : el.step;
+        return step === '0.01' || !!(el.classList && el.classList.contains('money'));
+    },
+    // The box's decimal places: its step's, two at least.
+    places(el) {
+        const step = String((el.getAttribute ? el.getAttribute('step') : el.step) || '');
+        const m = /^0?\.(\d+)$/.exec(step);
+        return Math.max(2, m ? m[1].length : 2);
+    },
+    // What the box is called, for the tape's own name: its label, its
+    // aria-label, or a line table's column ("Rate, line 2").
+    boxName(el) {
+        const clean = (s) => String(s || '').replace(/\s+/g, ' ').replace(/\s*\*\s*$/, '').trim();
+        const aria = clean(el.getAttribute('aria-label'));
+        if (aria) return aria;
+        const by = el.getAttribute('aria-labelledby');
+        if (by) {
+            const t = clean(by.split(/\s+/).map(id => (document.getElementById(id) || {}).textContent || '').join(' '));
+            if (t) return t;
+        }
+        if (el.labels && el.labels.length) {
+            const t = clean(el.labels[0].textContent);
+            if (t) return t;
+        }
+        const cell = el.closest && el.closest('td');
+        const table = cell && cell.closest('table');
+        if (table && table.tHead && table.tHead.rows.length) {
+            const head = table.tHead.rows[table.tHead.rows.length - 1].cells[cell.cellIndex];
+            const t = clean(head && head.textContent);
+            const row = cell.parentElement;
+            const body = row && row.parentElement;
+            const n = body && body.tagName === 'TBODY' ? [...body.rows].indexOf(row) + 1 : 0;
+            if (t) return n > 0 ? `${t}, line ${n}` : t;
+        }
+        return clean(el.placeholder) || 'the amount';
+    },
+    _open: null,
+    // The keydown handler: opens the tape from an amount box, and keeps the
+    // tape's own keys. True when the key was taken.
+    handle(e) {
+        const open = QuickMath._open;
+        if (open && e.target === open.input) return QuickMath._tapeKey(e, open);
+        const el = e.target;
+        if (!QuickMath.isAmountBox(el) || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return false;
+        if (!['+', '-', '*', '/'].includes(e.key)) return false;
+        if (typeof placeDecimal === 'function') placeDecimal(el);
+        if (String(el.value).trim() === '') return false;  // a leading minus is a sign
+        e.preventDefault();
+        e.stopPropagation();
+        QuickMath.show(el, e.key);
+        return true;
+    },
+    _tapeKey(e, open) {
+        e.stopPropagation();  // the tape's keys are its own: no dialog Escape, no form Enter
+        if (e.key === 'Escape') { e.preventDefault(); QuickMath.close(true); return true; }
+        if (e.key === 'Enter' || e.key === '=') { e.preventDefault(); QuickMath.commit(); return true; }
+        if (e.key === 'Tab') { e.preventDefault(); QuickMath.commit(e.shiftKey ? -1 : 1); return true; }
+        if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return false;
+        if (e.code === 'NumpadDecimal' && e.key !== '.') {
+            e.preventDefault();
+            open.input.setRangeText('.', open.input.selectionStart, open.input.selectionEnd, 'end');
+            open.input.dispatchEvent(new Event('input', { bubbles: true }));
+            return true;
+        }
+        if (e.key.length === 1 && !/[\d.,+\-*/() ]/.test(e.key)) { e.preventDefault(); return true; }
+        return false;
+    },
+    show(box, op) {
+        QuickMath.close(false);
+        const tape = document.createElement('div');
+        tape.className = 'qmath';
+        tape.id = 'qmath';
+        const name = `Calculator for ${QuickMath.boxName(box)}`;
+        tape.innerHTML = `<input id="qmath-input" class="qmath-input" type="text" inputmode="decimal"
+                autocomplete="off" spellcheck="false" aria-describedby="qmath-hint qmath-status">
+            <div id="qmath-status" class="qmath-status" role="status" aria-live="polite"></div>
+            <div id="qmath-hint" class="qmath-hint">Enter or = puts it in · Esc cancels</div>`;
+        const input = tape.querySelector('input');
+        input.setAttribute('aria-label', name);
+        input.value = `${box.value} ${op} `;
+        // in the box's own place in the page, so a dialog's name and its
+        // modal reading take it in; outside a label that wraps the box
+        const wrap = box.closest('label');
+        (wrap || box).insertAdjacentElement('afterend', tape);
+        const open = { box, tape, input, status: tape.querySelector('.qmath-status'), places: QuickMath.places(box) };
+        open.place = () => QuickMath._place(open);
+        open.left = () => setTimeout(() => {
+            if (QuickMath._open !== open) return;
+            if (!box.isConnected || (document.activeElement !== input && !tape.contains(document.activeElement))) {
+                QuickMath.close(false);
+            }
+        }, 0);
+        QuickMath._open = open;
+        input.addEventListener('input', () => QuickMath._preview(open));
+        input.addEventListener('focusout', open.left);
+        window.addEventListener('scroll', open.place, true);
+        window.addEventListener('resize', open.place);
+        QuickMath._place(open);
+        input.focus();
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+    },
+    // Under the box (over it near the bottom of the window), inside the
+    // window from side to side, as the type-ahead's list sits.
+    _place(open) {
+        const { box, tape } = open;
+        if (!box.isConnected) { QuickMath.close(false); return; }
+        // in the page's pixels, as the type-ahead's list (Combobox._place)
+        const z = typeof SlowbooksTextSize !== 'undefined' ? SlowbooksTextSize.ratio() : 1;
+        const raw = box.getBoundingClientRect();
+        const r = { left: raw.left / z, top: raw.top / z, bottom: raw.bottom / z };
+        const winW = window.innerWidth / z, winH = window.innerHeight / z;
+        const w = Math.min(260, winW - 8);
+        tape.style.width = `${w}px`;
+        tape.style.left = `${Math.max(4, Math.min(r.left, winW - w - 4))}px`;
+        const h = tape.offsetHeight || 70;
+        const below = winH - r.bottom - 4;
+        if (below < h && r.top - 4 > below) tape.style.top = `${Math.max(4, r.top - h - 2)}px`;
+        else tape.style.top = `${r.bottom + 2}px`;
+    },
+    // The running total, said politely as the sum is typed; nothing while
+    // it is unfinished (a sentence only when = asks for the total).
+    _preview(open) {
+        const r = QuickMath.result(open.input.value, open.places);
+        open.tape.classList.remove('qmath--error');
+        open.input.removeAttribute('aria-invalid');
+        open.status.textContent = r.error ? '' : `= ${r.text}`;
+    },
+    // Works the sum out into the box and closes; `move` (1 or -1) goes on
+    // to the next or previous field, as Tab. A sum that cannot be worked
+    // out says why and the tape stays open.
+    commit(move) {
+        const open = QuickMath._open;
+        if (!open) return false;
+        const r = QuickMath.result(open.input.value, open.places);
+        if (r.error) {
+            open.tape.classList.add('qmath--error');
+            open.input.setAttribute('aria-invalid', 'true');
+            open.status.textContent = r.message;
+            return false;
+        }
+        const box = open.box;
+        QuickMath.close(false);
+        box.value = r.text;
+        box.dispatchEvent(new Event('input', { bubbles: true }));
+        box.dispatchEvent(new Event('change', { bubbles: true }));
+        if (!move) { focusFor(box, true); return true; }
+        const modal = box.closest('#modal');
+        const root = modal || document.body;
+        const stops = _tabStops(root, box);
+        const i = stops.indexOf(box);
+        let next = i < 0 ? null : stops[i + move];
+        if (!next && modal && stops.length) next = stops[(i + move + stops.length) % stops.length];
+        if (next) _tabTo(next); else focusFor(box, true);
+        return true;
+    },
+    // Takes the tape away; `refocus` puts the caret back in the box.
+    close(refocus) {
+        const open = QuickMath._open;
+        if (!open) return;
+        QuickMath._open = null;
+        window.removeEventListener('scroll', open.place, true);
+        window.removeEventListener('resize', open.place);
+        open.input.removeEventListener('focusout', open.left);
+        const hadFocus = document.activeElement === open.input;
+        open.tape.remove();
+        if (refocus || hadFocus) focusFor(open.box, true);
+    },
+};
+document.addEventListener('keydown', QuickMath.handle, true);
+
 // opts.wide: a form whose rows are wider than a dialog — the line-item
 // tables with ten or eleven columns (job cost entry). The default 700px
 // dialog clipped the last columns of that table with no scrollbar (#174).
+let _modalOnClose = null;
 function openModal(title, html, opts) {
     _modalOpener = document.activeElement;
+    // opts.onClose runs once, however the dialog closes: a button, ×, Escape
+    // or a page change. A dialog that asks a question treats every way out
+    // but its yes as no (the first-run reminder preview, W-131).
+    _modalOnClose = opts && typeof opts.onClose === 'function' ? opts.onClose : null;
     const wasOpen = !$('#modal-overlay').classList.contains('hidden');
     $('#modal-title').textContent = title;
     $('#modal-body').innerHTML = html;
@@ -572,13 +1252,30 @@ function openModal(title, html, opts) {
     // says its title (macOS gate NEW-32: the journal entry, job cost and
     // deposit views opened on Void).
     // A form's own skip link (skipLinkHtml) is the first stop for Tab and
-    // a screen reader, not where a dialog opens: the first field is.
+    // a screen reader, not where a dialog opens: the first field is. Nor a
+    // field's tortoise (hint(), [data-hint], #977): it opens on the field's
+    // help, not on the help's button; it stays in the Tab order. Nor the
+    // Activity panel's toggle (ActivityPanel, data-activity-toggle): a
+    // history under the record, not where the record starts; a view whose
+    // next control is Void opens on the dialog itself (NEW-32), and the
+    // toggle stays in the Tab order.
     setTimeout(() => {
-        const stops = _tabStops($('#modal-body'), null);
-        const first = stops.find(el => !el.matches('.skip-link')) || stops[0];
-        const target = first && !first.matches('[data-destructive]') ? first : modal;
+        const target = _modalLanding();
         focusFor(target, _byKeyboard());
     }, 0);
+}
+
+// Where an open dialog's focus belongs (openModal, above): its first
+// control, passing over a skip link, a tortoise and the Activity toggle,
+// or the dialog itself when that control undoes something. Also used when
+// the control focus landed on is disabled after the dialog opened
+// (ScanHelper.wire).
+function _modalLanding() {
+    const modal = $('#modal');
+    const stops = _tabStops($('#modal-body'), null);
+    const first = stops.find(el => !el.matches('.skip-link, [data-hint], [data-activity-toggle]')) || stops.find(el => !el.matches('[data-hint], [data-activity-toggle]'));
+    const target = first && !first.matches('[data-destructive]') ? first : modal;
+    return target;
 }
 
 // opts.keepAddress: the app is moving on by itself (App.navigate, Back or
@@ -596,8 +1293,11 @@ function closeModal(opts) {
     if (window.App && typeof window.App.syncBack === 'function') window.App.syncBack();
     const opener = _modalOpener;
     _modalOpener = null;
+    const onClose = _modalOnClose;
+    _modalOnClose = null;
     if (opener && document.contains(opener)) focusFor(opener, _byKeyboard());
     if (wasOpen && !(opts && opts.keepAddress) && window.App && typeof App.dialogClosed === 'function') App.dialogClosed();
+    if (wasOpen && onClose) onClose(!!(opts && opts.chosen === true));
 }
 
 // Keys inside an open dialog. Escape closes it. Tab and Shift+Tab are
@@ -625,7 +1325,13 @@ function modalKeydown(e) {
     clearTimeout(_tabFix);
     const modal = document.getElementById('modal');
     const active = document.activeElement;
-    const stops = _tabStops(modal, active);
+    // A toastAction toast sits outside the dialog (in #toast-container), so
+    // the dialog's trapped Tab could never reach its buttons: the + Entry
+    // form's "Add this payee?" offer was unanswerable by keyboard (#386
+    // review). Fold the toast's stops into the cycle so Tab walks out to it
+    // and wraps back into the form.
+    const toasts = document.getElementById('toast-container');
+    const stops = _tabStops(modal, active).concat(toasts ? _tabStops(toasts, active) : []);
     if (!stops.length) { e.preventDefault(); modal.focus(); return; }
     const back = e.shiftKey;
     const i = stops.indexOf(active);
@@ -658,6 +1364,17 @@ document.addEventListener('keydown', modalKeydown);
 function statusBadge(status) {
     return `<span class="badge badge-${status}">${status}</span>`;
 }
+
+// Per-computer conveniences live in localStorage. Under WebKitGTK in
+// pywebview's private mode `window.localStorage` is null, and a browser with
+// storage blocked throws on touching it; either way the app must start and
+// simply forget the preference (2.31.5 gate: the Linux desktop window died
+// at start on a null localStorage). Every read and write goes through here.
+const Store = {
+    get(key) { try { return window.localStorage ? window.localStorage.getItem(key) : null; } catch (e) { return null; } },
+    set(key, value) { try { if (window.localStorage) window.localStorage.setItem(key, value); } catch (e) { /* this page load only */ } },
+    remove(key) { try { if (window.localStorage) window.localStorage.removeItem(key); } catch (e) { /* nothing kept */ } },
+};
 
 function escapeHtml(str) {
     str = String(str ?? '');
@@ -715,9 +1432,19 @@ function closeSearchDropdown() {
  */
 const _listSortState = {};
 
+// A value sorts as a number only when it is one: a number, or text that is
+// wholly a number ("1001", "-12.50"). parseFloat read "2026-05-15" as 2026,
+// so the Date columns sorted by year alone (2.31.1 gate, W-82); anything
+// else compares as text, which puts ISO dates in date order.
+const _LIST_SORT_NUMBER = /^\s*-?\d+(\.\d+)?\s*$/;
+function _listSortNumber(v) {
+    if (typeof v === 'number') return v;
+    return typeof v === 'string' && _LIST_SORT_NUMBER.test(v) ? Number(v) : NaN;
+}
+
 function _listSortCompare(a, b, key) {
     const av = a?.[key], bv = b?.[key];
-    const an = parseFloat(av), bn = parseFloat(bv);
+    const an = _listSortNumber(av), bn = _listSortNumber(bv);
     if (!Number.isNaN(an) && !Number.isNaN(bn)) return an - bn;
     return String(av ?? '').toLowerCase().localeCompare(String(bv ?? '').toLowerCase());
 }
@@ -732,16 +1459,21 @@ function _listTableHtml(state) {
     const ths = columns.map(c => {
         const col = typeof c === 'string' ? { label: c } : c;
         const cls = [col.cls || ''];
-        let arrow = '', click = '';
-        if (sort && col.key) {
-            cls.push('sortable');
-            if (sort.column === col.key) {
-                cls.push('sort-active');
-                arrow = ` <span class="sort-arrow">${sort.direction === 'asc' ? '▲' : '▼'}</span>`;
-            }
-            click = ` onclick="sortListRows('${sort.id}', '${col.key}')"`;
+        if (!(sort && col.key)) {
+            return `<th scope="col" class="${cls.filter(Boolean).join(' ')}">${col.label}</th>`;
         }
-        return `<th scope="col" class="${cls.filter(Boolean).join(' ')}"${click}>${col.label}${arrow}</th>`;
+        // A sortable heading is a button, so the keyboard reaches it (Tab,
+        // then Enter or Space), and the header cell says how the column is
+        // sorted (aria-sort) for a screen reader (#650).
+        cls.push('sortable');
+        let arrow = '', ariaSort = 'none';
+        if (sort.column === col.key) {
+            cls.push('sort-active');
+            ariaSort = sort.direction === 'asc' ? 'ascending' : 'descending';
+            arrow = ` <span class="sort-arrow" aria-hidden="true">${sort.direction === 'asc' ? '▲' : '▼'}</span>`;
+        }
+        return `<th scope="col" class="${cls.filter(Boolean).join(' ')}" aria-sort="${ariaSort}">`
+            + `<button type="button" class="th-sort" onclick="sortListRows('${sort.id}', '${col.key}')">${col.label}${arrow}</button></th>`;
     }).join('');
     return `<table>
         <thead><tr>${ths}</tr></thead><tbody>${rows.map(row).join('')}</tbody></table>`;
@@ -805,6 +1537,13 @@ function renderListPage({ title, headerHtml = '', filter = null, empty, columns,
         return html + `<div class="empty-state">${empty}</div>`;
     }
     if (sort) {
+        // Coming back to the list (after an edit, or from another page)
+        // keeps the order last chosen on it (#650).
+        const kept = _listSortState[sort.id]?.sort;
+        if (kept && kept.column) {
+            sort.column = kept.column;
+            sort.direction = kept.direction;
+        }
         sort.direction = sort.direction || 'asc';
         const state = { columns, items, row, sort, filter };
         _listSortState[sort.id] = state;
@@ -829,6 +1568,8 @@ function sortListRows(sortId, key) {
     if (!wrap) return;
     wrap.innerHTML = _listTableHtml(state);
     if (state.filter) filterRows(state.filter.id, state.filter.rowSelector);
+    // the keyboard stays on the heading it pressed
+    wrap.querySelector(`th.sort-active .th-sort`)?.focus();
 }
 
 function filterRows(selectId, rowSelector) {
@@ -904,6 +1645,13 @@ const COUNTRIES = [
     { code: 'VN', name: 'Vietnam' },
 ];
 
+// A customer's name in a picker and a list: "Parent: Sub" for a
+// sub-customer (#638), the name itself otherwise. The API's full_name;
+// a row made on the page (a quick add) has only its name.
+function customerLabel(c) {
+    return (c && (c.full_name || c.name)) || '';
+}
+
 function countryOptions(selected) {
     return COUNTRIES.map(c =>
         `<option value="${c.code}"${c.disabled ? ' disabled' : ''}${c.code === selected ? ' selected' : ''}>${c.name}</option>`
@@ -965,6 +1713,314 @@ const ClassWarn = {
     },
 };
 
+// Make Deposits' destination (#734, #735), from Settings → Connections →
+// Deposits: default_deposit_account_id is the bank account Make Deposits
+// opens on, and the first bank listed under Undeposited Funds in a
+// payment's or a sales receipt's Deposit To ("" = none: today's order);
+// deposit_account_ids (a JSON list, "[]" = every bank account) narrows the
+// bank accounts those pickers offer; an account deactivated in the chart is
+// left off them (#741) unless it is an existing record's own. Nothing is
+// hidden anywhere else. Pure
+// functions of the settings and the bank accounts a page already has; a
+// page loaded alone (the node probes) may not have this object, so pages
+// ask with typeof.
+const DepositAccounts = {
+    _settings(s) {
+        return s || (typeof App !== 'undefined' && App.settings) || {};
+    },
+    // the default's id as a string, '' for none
+    defaultId(s) {
+        const v = String(DepositAccounts._settings(s).default_deposit_account_id || '').trim();
+        return /^\d+$/.test(v) ? v : '';
+    },
+    // the default, when it is one of `banks` and still active; '' otherwise
+    // (a default deactivated after it was chosen never opens a deposit)
+    startId(banks, s) {
+        const d = DepositAccounts.defaultId(s);
+        return d && (banks || []).some(a => String(a.id) === d && a.is_active !== false) ? d : '';
+    },
+    // the chosen ids as strings; [] for every bank account
+    chosenIds(s) {
+        let ids = [];
+        try { ids = JSON.parse(DepositAccounts._settings(s).deposit_account_ids || '[]'); } catch (err) { ids = []; }
+        return Array.isArray(ids) ? ids.map(String).filter(v => /^\d+$/.test(v)) : [];
+    },
+    // `accounts` less the ones deactivated in the chart (#741), which take
+    // no new deposit (the server refuses one), except `keepId`, an
+    // existing record's own account, so an edit keeps it
+    active(accounts, keepId = null) {
+        const keep = keepId === null || keepId === undefined ? '' : String(keepId);
+        return (accounts || []).filter(a => a.is_active !== false || String(a.id) === keep);
+    },
+    // The bank accounts a deposit destination offers, in their own order:
+    // the active chosen ones (every active one when none is chosen, or
+    // none of them is here), plus `keepId`, an existing record's own
+    // account, wherever it is and even when inactive, so an edit keeps it.
+    banks(banks, s, keepId = null) {
+        const chosen = new Set(DepositAccounts.chosenIds(s));
+        const keep = keepId === null || keepId === undefined ? '' : String(keepId);
+        const usable = DepositAccounts.active(banks, keepId);
+        const shown = usable.filter(a => chosen.has(String(a.id)) || String(a.id) === keep);
+        return chosen.size && usable.some(a => chosen.has(String(a.id))) ? shown : usable;
+    },
+    // Customer deposits and retainers (#1237): the liability accounts
+    // Settings → Deposits lists for Record Payment's Deposit To, in the
+    // chart's order. Only active liability accounts canHoldCustomerDeposits
+    // takes (the server refuses the rest on save, and treats one ticked
+    // before it stopped qualifying as not ticked), plus
+    // `keepId` when it is one of them, so an edit keeps it even if
+    // deactivated since. [] when none is listed: the form as before.
+    customerDepositIds(s) {
+        let ids = [];
+        try { ids = JSON.parse(DepositAccounts._settings(s).customer_deposit_account_ids || '[]'); } catch (err) { ids = []; }
+        return Array.isArray(ids) ? ids.map(String).filter(v => /^\d+$/.test(v)) : [];
+    },
+    customerDeposits(accounts, s, keepId = null) {
+        const chosen = new Set(DepositAccounts.customerDepositIds(s));
+        if (!chosen.size) return [];
+        return DepositAccounts.active(accounts, keepId)
+            .filter(a => chosen.has(String(a.id)) && DepositAccounts.canHoldCustomerDeposits(a, s, accounts));
+    },
+    // The payroll liabilities (#1237): the seeded 23xx accounts a pay run,
+    // a benefits posting or a PTO accrual finds by number, and every account
+    // a payroll_*_account_id setting names, as id strings. Never a customer
+    // deposit account (the server refuses them on save, and ignores one
+    // ticked before it became one).
+    PAYROLL_NUMBERS: ['2300', '2310', '2320', '2330', '2340', '2350', '2360', '2370', '2380', '2390'],
+    payrollIds(accounts, s) {
+        const out = new Set((accounts || [])
+            .filter(a => DepositAccounts.PAYROLL_NUMBERS.includes(String(a.account_number || '')))
+            .map(a => String(a.id)));
+        const set = DepositAccounts._settings(s);
+        for (const key of Object.keys(set)) {
+            if (!/^payroll_.+_account_id$/.test(key)) continue;
+            const v = String(set[key] || '').trim();
+            if (/^\d+$/.test(v)) out.add(v);
+        }
+        return out;
+    },
+    // The construction liabilities the app posts to on its own, by the name
+    // the posting code finds them by (accounting.CONSTRUCTION_ACCOUNTS):
+    // retainage held from subs, the WIP entry's two, use tax, and Customer
+    // Deposits, whose job deposits the pay application applies (a Record
+    // Payment from it would apply that money twice). Never a customer
+    // deposit account (tests/test_retainer_account_guards.py pins the list).
+    // These are the accounts' names as stored, matched and never shown, so
+    // a nonprofit's chart is matched by the same names.
+    CONSTRUCTION_POSTED_NAMES: [
+        'Retainage Payable',
+        'Billings in Excess of Costs and Estimated Earnings',
+        'Provision for Loss on Uncompleted Contracts',
+        'Customer Deposits', // literal face: an account name matched, not shown
+        'Use Tax Payable',
+    ],
+    // a liability that is no bank or credit card account, no control
+    // account, no construction account the app posts to and no payroll
+    // account (#1237): the rule the server's save applies, less being
+    // active, which the caller decides
+    canHoldCustomerDeposits(a, s, accounts) {
+        return !!a && a.account_type === 'liability' && !a.bank_kind && !a.is_control
+            && !DepositAccounts.CONSTRUCTION_POSTED_NAMES.includes(a.name)
+            && !DepositAccounts.payrollIds(accounts, s).has(String(a.id));
+    },
+    // `banks` with the default first, the rest in their own order
+    defaultFirst(banks, s) {
+        const d = DepositAccounts.startId(banks, s);
+        if (!d) return banks;
+        return banks.filter(a => String(a.id) === d).concat(banks.filter(a => String(a.id) !== d));
+    },
+};
+
+// ---- QuickBooks Desktop's transaction warnings (#481) --------------------
+// Company settings (Settings → Transaction Warnings), off until a company
+// turns them on. They arrive with the company settings the shell loads
+// (App.settings); a setting the server never sent is off.
+//   warn_date_past / _days, warn_date_future / _days: a transaction dated
+//       more than N days before today (90) or after it (30) asks before it
+//       saves. The books are still in last year in January. The closing
+//       date keeps its own lock.
+//   warn_edit_transaction: saving changes to a transaction already saved
+//       asks first (a void and a delete already ask).
+// Every transaction form asks TxnWarn.ok before it saves, beside the class
+// and credit-limit questions, and so does the register's quick row.
+const TxnWarn = {
+    _on(key) {
+        return typeof App !== 'undefined' && !!App.settings && App.settings[key] === 'true';
+    },
+    _days(key, fallback) {
+        const n = parseInt(typeof App !== 'undefined' && App.settings ? App.settings[key] : '', 10);
+        return n > 0 ? n : fallback;
+    },
+    // Calendar days from `today` to the ISO date `iso`: negative before it,
+    // null for no date.
+    daysFrom(iso, today = new Date()) {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso || ''));
+        if (!m) return null;
+        const day = Date.UTC(+m[1], +m[2] - 1, +m[3]);
+        const now = Date.UTC(today.getFullYear(), today.getMonth(), today.getDate());
+        return Math.round((day - now) / 86400000);
+    },
+    // The question for a date far from today, or null.
+    dateMessage(iso, today = new Date()) {
+        const days = TxnWarn.daysFrom(iso, today);
+        if (days === null) return null;
+        const plural = (n) => `${n} day${n === 1 ? '' : 's'}`;
+        if (days < 0 && TxnWarn._on('warn_date_past') && -days > TxnWarn._days('warn_date_past_days', 90)) {
+            return `The date ${formatDate(iso)} is ${plural(-days)} in the past. Save it with this date?`;
+        }
+        if (days > 0 && TxnWarn._on('warn_date_future') && days > TxnWarn._days('warn_date_future_days', 30)) {
+            return `The date ${formatDate(iso)} is ${plural(days)} in the future. Save it with this date?`;
+        }
+        return null;
+    },
+    EDIT_MESSAGE: 'You are changing a transaction that was already saved. Save your changes?',
+    // Before a save: true to go ahead. `opts.date` when the form has no
+    // date field named "date"; `opts.editing` for a transaction already saved.
+    // A date carried from the last entry posted (#566: the register keeps
+    // it) was asked about when it was first typed; `opts.carried`, or the
+    // date box's data-carried, names it, and it is not asked about again
+    // unless the date is changed. An edit asks about its date only when the
+    // date was changed: the date it was saved with, the date box's own
+    // value as the form drew it (or `opts.saved`), was asked about when it
+    // was saved (2.29.1 gate, #813).
+    async ok(form, opts = {}) {
+        const box = form && form.date;
+        const date = opts.date !== undefined ? opts.date : (box ? box.value : '');
+        const carried = opts.carried !== undefined ? opts.carried
+            : (box && box.dataset ? box.dataset.carried : undefined);
+        const saved = opts.saved !== undefined ? opts.saved
+            : (opts.editing && box && typeof box.defaultValue === 'string' ? box.defaultValue : undefined);
+        const unchanged = date && (date === carried || (!!saved && date === saved));
+        const message = unchanged ? null : TxnWarn.dateMessage(date);
+        if (message && !confirm(message)) return false;
+        if (opts.editing && TxnWarn._on('warn_edit_transaction') && !confirm(TxnWarn.EDIT_MESSAGE)) return false;
+        return true;
+    },
+};
+
+// One question for every line form before it saves a document with no lines,
+// or whose lines add up to $0.00: the invoice's own ("This invoice adds up to
+// $0.00. Save it anyway?"), with the kind's name in the company's words. Yes
+// goes on to the save, and what the server will not take that way it refuses
+// in a sentence the form shows; No leaves the form as it stands. A locked
+// form never gets here: its submit is answered by App.lockForms.
+const ZeroTotal = {
+    // the kind as the company says it: a nonprofit's invoice is its
+    // 'pledge' and its sales receipt its 'donation', the words its form's
+    // title and its "updated" message already use
+    noun(kind) {
+        return String(typeof T === 'function' ? T(kind) : kind).toLowerCase();
+    },
+    // `asSaid`: the kind is already the document's word (a nonprofit's
+    // invoice form names it by its pledge box), so it is not reworded
+    question(kind, asSaid = false) {
+        const noun = asSaid ? String(kind).toLowerCase() : ZeroTotal.noun(kind);
+        return `This ${noun} adds up to $0.00. Save it anyway?`;
+    },
+    isZero(total) { return Math.round((Number(total) || 0) * 100) === 0; },
+    // Before a save: null for No, else the flags to send with it: {} when
+    // there is something to save, {allow_zero_total: true} when the person
+    // said yes, which the invoice's and credit memo's server check takes as
+    // its answer, so it is asked once.
+    ask(kind, total, asSaid = false) {
+        if (!ZeroTotal.isZero(total)) return {};
+        return confirm(ZeroTotal.question(kind, asSaid)) ? { allow_zero_total: true } : null;
+    },
+};
+window.ZeroTotal = ZeroTotal;
+
+// A question with two answers named for what they do, over whatever is
+// open: resolves true for `yes`, false for `no` (and for Escape). Focus
+// starts on `no`, the safe answer, and Tab stays between the two.
+function askChoice({ title, message, yes, no }) {
+    return new Promise(resolve => {
+        const overlay = document.createElement('div');
+        overlay.className = 'choice-overlay';
+        overlay.setAttribute('style', 'position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,0.45);'
+            + 'display:flex;align-items:center;justify-content:center;padding:16px;');
+        const box = document.createElement('div');
+        box.setAttribute('role', 'alertdialog');
+        box.setAttribute('aria-modal', 'true');
+        box.setAttribute('aria-labelledby', 'choice-title');
+        box.setAttribute('aria-describedby', 'choice-text');
+        box.setAttribute('style', 'background:var(--panel-bg,#fff);color:var(--text-primary,#111);'
+            + 'border:1px solid var(--panel-border,#c0c8d0);border-radius:6px;padding:18px 20px;'
+            + 'max-width:440px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,0.35);font-size:13px;');
+        const h = document.createElement('h3');
+        h.id = 'choice-title';
+        h.textContent = title;
+        h.setAttribute('style', 'margin:0 0 8px;font-size:15px;');
+        const p = document.createElement('p');
+        p.id = 'choice-text';
+        p.textContent = message;
+        p.setAttribute('style', 'margin:0 0 12px;line-height:1.45;');
+        const buttons = document.createElement('div');
+        buttons.setAttribute('style', 'display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap;');
+        const noBtn = document.createElement('button');
+        noBtn.type = 'button';
+        noBtn.className = 'btn btn-secondary';
+        noBtn.textContent = no;
+        const yesBtn = document.createElement('button');
+        yesBtn.type = 'button';
+        yesBtn.className = 'btn btn-primary';
+        yesBtn.textContent = yes;
+        buttons.append(noBtn, yesBtn);
+        box.append(h, p, buttons);
+        overlay.appendChild(box);
+        const opener = document.activeElement;
+        const finish = (value) => {
+            document.removeEventListener('keydown', onKey, true);
+            overlay.remove();
+            if (opener && document.contains(opener)) focusFor(opener, _byKeyboard());
+            resolve(value);
+        };
+        // capture: Escape answers this question, not the form underneath
+        const onKey = (e) => {
+            if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); return; }
+            if (e.key === 'Tab') {
+                e.preventDefault();
+                e.stopPropagation();
+                (document.activeElement === noBtn ? yesBtn : noBtn).focus();
+            }
+        };
+        document.addEventListener('keydown', onKey, true);
+        noBtn.addEventListener('click', () => finish(false));
+        yesBtn.addEventListener('click', () => finish(true));
+        document.body.appendChild(overlay);
+        noBtn.focus();
+    });
+}
+
+// A duplicate check number (#481): the server's 409 (code
+// duplicate_check_number) asks "keep the number / go back and edit". Keep
+// sends the same request again with allow_duplicate_check_number; Go back
+// leaves the form open on its check number (`field`). `send(query)` makes
+// the request; resolves to its answer, or null when the person went back.
+const CheckNumberWarn = {
+    isDuplicate(err) {
+        return !!err && err.status === 409 && !!err.detail && err.detail.code === 'duplicate_check_number';
+    },
+    async send(send, field = null) {
+        try {
+            return await send(undefined);
+        } catch (err) {
+            if (!CheckNumberWarn.isDuplicate(err)) throw err;
+            const keep = await askChoice({
+                title: 'This check number is already used',
+                message: `${err.detail.message} Keep the number, or go back and edit it?`,
+                yes: 'Keep the number',
+                no: 'Go back and edit',
+            });
+            if (keep) return send({ allow_duplicate_check_number: true });
+            if (field && document.contains(field)) {
+                focusFor(field, true);
+                try { field.select(); } catch (e) { /* not selectable */ }
+            }
+            return null;
+        }
+    },
+};
+
 // ---------------------------------------------------------------------------
 // Nonprofit function dimension — program / management / fundraising (the
 // Form 990 Part IX columns). Only rendered in nonprofit mode; a blank
@@ -976,17 +2032,46 @@ const ClassWarn = {
 // from each sales form's recalc(), so it holds after a customer change, an
 // item pick or a new line. A box's own state is kept and restored when the
 // form switches back to a taxable customer.
+//
+// The estimate, invoice and sales receipt forms also carry the document's
+// own "Sales tax exempt" switch (#864), passed as `form`: on, every line's
+// box is held off the same way and a new line starts untaxed; a
+// non-taxable customer holds the switch on. A new document's switch starts
+// as its job is (the job picker's data-taxable) and follows a change of job.
 const TaxExempt = {
-    enforce(customers, customerId, tbody) {
+    enforce(customers, customerId, tbody, form) {
         const c = (customers || []).find(x => x.id == customerId);
-        const exempt = !!c && c.is_taxable === false;
+        const custExempt = !!c && c.is_taxable === false;
+        const sw = form ? form.querySelector('[name="tax_exempt"]') : null;
+        if (sw) {
+            if (custExempt) {
+                if (!sw.disabled) sw.dataset.was = sw.checked ? '1' : '0';
+                sw.checked = true;
+                sw.disabled = true;
+                sw.title = `${c.name} is non-taxable, so this is always sales tax exempt`;
+            } else if (sw.disabled && sw.dataset.was !== undefined) {
+                sw.disabled = false;
+                sw.checked = sw.dataset.was === '1';
+                delete sw.dataset.was;
+                sw.title = TaxExempt.SWITCH_TITLE;
+            }
+        }
+        const exempt = custExempt || (!!sw && sw.checked);
+        // the paper behind the exemption: the customer's when the customer
+        // is exempt; the job's when a taxable customer's document is exempt
+        // by its switch (or, on a form with no switch, by the job it carries)
+        const docForm = form || (tbody && tbody.closest ? tbody.closest('form') : null);
+        const byJob = !custExempt && !!c && (sw ? sw.checked : !!(docForm && docForm.dataset && docForm.dataset.exemptJob));
+        TaxExempt.certificate(docForm, custExempt || byJob ? c : null);
         if (!tbody) return exempt;
         tbody.querySelectorAll('.line-taxable').forEach(box => {
             if (exempt) {
                 if (!box.disabled) box.dataset.was = box.checked ? '1' : '0';
                 box.checked = false;
                 box.disabled = true;
-                box.title = `${c.name} is non-taxable (reseller or exempt): no sales tax on any line`;
+                box.title = custExempt
+                    ? `${c.name} is non-taxable (reseller or exempt): no sales tax on any line`
+                    : 'Marked sales tax exempt: no sales tax on any line';
             } else if (box.disabled) {
                 box.disabled = false;
                 box.checked = box.dataset.was !== '0';
@@ -994,6 +2079,101 @@ const TaxExempt = {
             }
         });
         return exempt;
+    },
+
+    SWITCH_TITLE: 'No sales tax on any line; the PDF says the sale is exempt',
+
+    // A tax-exempt customer whose exemption certificate is missing, or
+    // expired as of the document's date, is still not charged: the form says
+    // so in the open, under the customer, and nothing is blocked. The
+    // sentence is the server's (one function decides it, the same one the
+    // API's tax_note and the customer's page read). `customer` is the
+    // form's customer when the document is exempt (the customer is marked
+    // tax exempt, or the document's own switch is on, as an exempt job
+    // sets it: then the job's certificate is the one judged), else null.
+    // The note is a
+    // polite live region, there before it is filled, and it follows the
+    // customer, the date and the job; a look that fails says nothing.
+    certificate(form, customer) {
+        if (!form || !form.querySelector || typeof API === 'undefined') return;
+        const picker = form.querySelector('[name="customer_id"]');
+        if (!picker) return;
+        let note = form.querySelector('.tax-exempt-warning');
+        if (!note) {
+            if (!customer) return;
+            const group = picker.closest('.form-group') || picker.parentNode;
+            group.insertAdjacentHTML('beforeend',
+                '<div class="tax-exempt-warning" role="status" style="color:var(--text-warning); font-size:11px; font-weight:600; margin-top:4px;"></div>');
+            note = group.querySelector('.tax-exempt-warning');
+            // the date and the job change what is true; the customer and
+            // the lines already come through each form's recalc
+            const again = () => TaxExempt.certificate(form, note._customer || null);
+            for (const name of ['date', 'start_date', 'job_id']) {
+                const box = form.querySelector(`[name="${name}"]`);
+                if (box) box.addEventListener('change', again);
+            }
+        }
+        note._customer = customer;
+        const day = form.querySelector('[name="date"]') || form.querySelector('[name="start_date"]');
+        const job = form.querySelector('select[name="job_id"]');
+        // a saved recurring invoice is judged as the API judges it: as of
+        // its next invoice's date, not the day it started, and by the job
+        // it carries (its form shows neither as a box to read)
+        const asOf = form.dataset.exemptAsOf || (day && day.value) || '';
+        const jobId = (job ? job.value : form.dataset.exemptJob) || '';
+        const sw = form.querySelector('[name="tax_exempt"]');
+        const key = customer ? [customer.id, asOf, jobId, sw ? sw.checked : ''].join('|') : '';
+        if (note.dataset.key === key) return;
+        note.dataset.key = key;
+        // another customer's sentence never stands under this one's name
+        if (!customer || note.dataset.customer !== String(customer.id)) note.textContent = '';
+        note.dataset.customer = customer ? String(customer.id) : '';
+        if (!customer) return;
+        const query = [];
+        if (asOf) query.push(`as_of=${encodeURIComponent(asOf)}`);
+        if (jobId) query.push(`job_id=${encodeURIComponent(jobId)}`);
+        if (sw) query.push(`tax_exempt=${sw.checked ? 'true' : 'false'}`);
+        API.get(`/customers/${customer.id}/exemption-warning${query.length ? '?' + query.join('&') : ''}`)
+            .then(answer => { if (note.dataset.key === key) note.textContent = (answer && answer.warning) || ''; })
+            .catch(() => { if (note.dataset.key === key) note.textContent = ''; });
+    },
+
+    // The header switch, named tax_exempt; `onchange` is the form's recalc.
+    switchHtml(on, onchange) {
+        return `<div class="form-group"><label>Sales tax</label>
+            <label style="font-weight:normal;"><input type="checkbox" name="tax_exempt" title="${TaxExempt.SWITCH_TITLE}" ${on ? 'checked' : ''} onchange="${onchange}"> Sales tax exempt</label></div>`;
+    },
+
+    // Whether the job picked in `select` is exempt (its option's data-taxable).
+    jobExempt(select) {
+        const opt = select && select.options ? select.options[select.selectedIndex] : null;
+        return !!opt && opt.value !== '' && opt.dataset && opt.dataset.taxable === '0';
+    },
+
+    // A change of job sets the switch to the job's, then `recalc` runs.
+    watchJob(form, recalc) {
+        const select = form ? form.querySelector('select[name="job_id"]') : null;
+        if (!select) return;
+        select.addEventListener('change', () => TaxExempt.followJob(form, recalc));
+    },
+
+    followJob(form, recalc) {
+        const sw = form ? form.querySelector('[name="tax_exempt"]') : null;
+        const select = form ? form.querySelector('select[name="job_id"]') : null;
+        if (!sw || !select) return;
+        if (sw.disabled) {
+            // held on by a non-taxable customer: what it goes back to
+            sw.dataset.was = TaxExempt.jobExempt(select) ? '1' : '0';
+        } else {
+            sw.checked = TaxExempt.jobExempt(select);
+        }
+        if (recalc) recalc();
+    },
+
+    // The switch's value for the save body.
+    value(form) {
+        const sw = form ? form.querySelector('[name="tax_exempt"]') : null;
+        return sw ? !!sw.checked : undefined;
     },
 };
 window.TaxExempt = TaxExempt;
@@ -1061,11 +2241,21 @@ const Nonprofit = {
             .map(f => `<option value="${f.id}" ${fundSelected === f.id ? 'selected' : ''}>${escapeHtml(f.name)}${f.is_archived ? ' (archived)' : ''}</option>`).join('');
         return `<td><select class="${cls}-fund" data-no-search><option value="">Same as header</option>${funds}</select></td>`;
     },
+    // The same cell where the form has no header class to fall back on
+    // (Quick Entry, #1051): the empty choice is "No class".
+    classCellNoHeaderHtml(cls, fundSelected) {
+        return Nonprofit.classCellHtml(cls, fundSelected)
+            .replace('<option value="">Same as header</option>', '<option value="">No class</option>');
+    },
     headHtml() { return Nonprofit.classHeadHtml() + (Nonprofit.enabled() ? `<th scope="col">Function</th>` : ''); },
+    // The Function picker and Split share the cell side by side, the picker
+    // taking what room Split leaves: a picker as wide as the cell (the line
+    // tables' rule for a field) pushed Split out over the next column's
+    // control, where the mouse could not reach it.
     cellHtml(cls, selected, fundSelected) {
-        const split = Nonprofit.enabled() && (Nonprofit._rules || []).length ? ` <button type="button" class="btn btn-sm btn-secondary np-split" title="Split this line by an allocation rule" onclick="Nonprofit.splitRow(this)">Split</button>` : '';
+        const split = Nonprofit.enabled() && (Nonprofit._rules || []).length ? `<button type="button" class="btn btn-sm btn-secondary np-split" style="flex:none;" title="Split this line by an allocation rule" onclick="Nonprofit.splitRow(this)">Split</button>` : '';
         return Nonprofit.classCellHtml(cls, fundSelected) + (Nonprofit.enabled()
-            ? `<td style="white-space:nowrap"><select class="${cls}">${Nonprofit.optionsHtml(selected, '—')}</select>${split}</td>`
+            ? `<td><span class="np-function" style="display:flex;align-items:center;gap:4px;"><select class="${cls}" style="flex:1 1 5em;min-width:5em;">${Nonprofit.optionsHtml(selected, '—')}</select>${split}</span></td>`
             : '');
     },
     fromRow(row, cls) { return row.querySelector(`.${cls}`)?.value || null; },
@@ -1074,16 +2264,30 @@ const Nonprofit = {
 
     // Split: an inline chooser under the row; on Apply the page's
     // splitApply(row, lines) clones the row into one line per share.
+    // The chooser's row is not a line: it is marked as belonging to the
+    // line above (data-line-part), so the lines under it keep their
+    // numbers, it travels with its line and goes when the line is removed;
+    // its picker is named for that line (data-line-name: nameFields keeps
+    // the number right).
     splitRow(btn) {
         const row = btn.closest('tr');
         const next = row.nextElementSibling;
-        if (next && next.classList.contains('np-split-row')) { next.remove(); return; }
+        if (next && next.classList.contains('np-split-row')) { next.remove(); btn.focus(); return; }
         const rules = (Nonprofit._rules || []).map(r => `<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('');
-        row.insertAdjacentHTML('afterend', `<tr class="np-split-row"><td colspan="12" style="background:var(--gray-50);font-size:11px;">
-            Split this line by <select class="np-split-rule">${rules}</select>
+        const place = typeof LineOrder === 'undefined' ? 1 : LineOrder.rows(row.parentNode).indexOf(row) + 1;
+        row.insertAdjacentHTML('afterend', `<tr class="np-split-row" data-line-part><td colspan="12" style="background:var(--gray-50);font-size:11px;">
+            Split this line by <select class="np-split-rule" data-line-name aria-label="Allocation rule, line ${place}">${rules}</select>
             <button type="button" class="btn btn-sm btn-primary" onclick="Nonprofit.splitApply(this)">Apply</button>
-            <button type="button" class="btn btn-sm btn-secondary" onclick="this.closest('tr').remove()">Cancel</button>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="Nonprofit.splitCancel(this)">Cancel</button>
             <span class="np-split-msg" style="margin-left:8px;color:var(--gray-500)"></span></td></tr>`);
+    },
+    // Cancel closes the chooser and hands the keyboard back to the line's
+    // Split button, where it came from.
+    splitCancel(btn) {
+        const chooser = btn.closest('tr');
+        const split = chooser.previousElementSibling && chooser.previousElementSibling.querySelector('.np-split');
+        chooser.remove();
+        if (split) split.focus();
     },
     async splitApply(btn) {
         const chooser = btn.closest('tr');
@@ -1110,6 +2314,42 @@ function classIdFromForm(form) {
     const v = form.class_id ? form.class_id.value : '';
     return v ? parseInt(v) : null;
 }
+
+// A payment's Class (#686): Receive Payments and Pay Bills, under the rule
+// the register's entry row and the feed's rows follow (#671). Shown once
+// the company has a class of its own; the default class chosen unless
+// Settings asks for a class to be picked every time, and the documents'
+// own class when every one applied has the same. A class the person picks
+// stays picked.
+const PaymentClass = {
+    _classes: [],
+    async load() {
+        try { PaymentClass._classes = await API.get('/classes'); } catch (e) { PaymentClass._classes = []; }
+        return PaymentClass._classes;
+    },
+    shown() { return (PaymentClass._classes || []).some(c => !c.is_system_default && !c.is_archived); },
+    groupHtml(id) {
+        if (!PaymentClass.shown()) return '';
+        const blank = ClassWarn.enabled();
+        const opts = (blank ? `<option value="" selected>— choose a ${T('class').toLowerCase()} —</option>` : '')
+            + PaymentClass._classes.filter(c => !c.is_archived)
+                .map(c => `<option value="${c.id}"${!blank && c.is_system_default ? ' selected' : ''}>${escapeHtml(c.name)}</option>`).join('');
+        return `<div class="form-group"><label for="${id}">${T('Class')}</label>
+            <select id="${id}" name="class_id" data-write data-no-search onchange="this.dataset.edited = '1'">${opts}</select></div>`;
+    },
+    // `classIds`: the class of each document applied (null for none)
+    follow(select, classIds) {
+        if (!select || select.dataset.edited) return;
+        const ids = [...new Set((classIds || []).map(v => (v ? String(v) : '')))];
+        const has = v => [...select.options].some(o => o.value === v);
+        let want = ids.length === 1 && ids[0] && has(ids[0]) ? ids[0] : null;
+        if (want === null) {
+            const def = (PaymentClass._classes || []).find(c => c.is_system_default);
+            want = ClassWarn.enabled() || !def || !has(String(def.id)) ? '' : String(def.id);
+        }
+        if (has(want)) select.value = want;
+    },
+};
 
 // ---------------------------------------------------------------------------
 // Job-costing dimension — shared "Customer: Job" dropdown for entry forms.
@@ -1177,11 +2417,11 @@ async function jobFormGroupHtml(selectedId, customerSelectId) {
     try { jobs = await API.get('/jobs'); } catch (e) { return ''; }
     if (!jobs.length) return '';
     const opts = jobs.map(j =>
-        `<option value="${j.id}" data-customer="${j.customer_id}" ${selectedId === j.id ? 'selected' : ''}>${escapeHtml(j.full_name || j.name)}</option>`
+        `<option value="${j.id}" data-customer="${j.customer_id}" data-taxable="${j.is_taxable === false ? '0' : '1'}" ${selectedId === j.id ? 'selected' : ''}>${escapeHtml(j.full_name || j.name)}</option>`
     ).join('');
     const bind = customerSelectId ? `data-customer-select="${customerSelectId}"` : '';
     return `<div class="form-group"><label>${T('Job')}</label>
-        <select name="job_id" ${bind}><option value="">— No job —</option>${opts}</select></div>`;
+        <select name="job_id" ${bind}><option value="">${Terms.text('— No job —')}</option>${opts}</select></div>`;
 }
 
 const JobPicker = {
@@ -1198,6 +2438,7 @@ const JobPicker = {
             if (!opt.value) continue;
             const mine = !cid || (cid !== '__new__' && opt.dataset.customer === cid);
             opt.hidden = !mine;
+            opt.disabled = !mine;  // macOS's native menu shows a hidden option; disabled it cannot be picked
             if (!mine && opt.selected) select.value = '';
         }
     },
@@ -1267,6 +2508,143 @@ const CostCodes = {
         return CostCodes.any() ? `<td><select class="${cls}">${CostCodes.optionsHtml(selectedId)}</select></td>` : '';
     },
     headHtml(label = 'Cost Code') { return CostCodes.any() ? `<th scope="col">${label}</th>` : ''; },
+    // the label for a line's cost code on a read-only view ('' when none)
+    labelOf(id) {
+        const c = (CostCodes._list || []).find(x => x.id === id);
+        return c ? (c.label || (c.code + ' ' + c.name)) : '';
+    },
+    // <td> for a read-only row, or '' when the company has no cost codes
+    viewCellHtml(id) { return CostCodes.any() ? `<td>${escapeHtml(CostCodes.labelOf(id))}</td>` : ''; },
+    fromRow(row, cls) {
+        const v = row.querySelector(`.${cls}`)?.value;
+        return v ? parseInt(v) : null;
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Cost types — the per-LINE cost type that sits beside the cost code on a cost
+// form (#550). Same shape as CostCodes; shown in construction mode under the
+// cost code column's gate (CostCodes.any()), since a line only carries a cost
+// type where it carries a cost code. Business and Nonprofit forms keep their
+// nine columns (the bill form fits the agents' window exactly) and post the
+// code's own type. Blank means "use the cost code's own type".
+// ---------------------------------------------------------------------------
+const CostTypes = {
+    _list: null,
+    async load() {
+        try { CostTypes._list = await API.get('/cost-types'); } catch (e) { CostTypes._list = []; }
+        return CostTypes._list;
+    },
+    // construction mode, and gated the same way the cost code column is
+    any() { return Terms.isConstruction() && CostCodes.any(); },
+    optionsHtml(selected) {
+        return '<option value="">--</option>' + (CostTypes._list || []).map(t =>
+            `<option value="${escapeHtml(t.code)}" ${selected === t.code ? 'selected' : ''}>${escapeHtml(t.name)}</option>`).join('');
+    },
+    // <td> for a line row, or '' when there is no cost code column
+    cellHtml(cls, selected) {
+        return CostTypes.any() ? `<td><select class="${cls}">${CostTypes.optionsHtml(selected)}</select></td>` : '';
+    },
+    headHtml(label = 'Cost Type') { return CostTypes.any() ? `<th scope="col">${label}</th>` : ''; },
+    fromRow(row, cls) {
+        const v = row.querySelector(`.${cls}`)?.value;
+        return v || null;
+    },
+    // The account a construction line with a cost code or type and no account
+    // posts to, as the server resolves it: the code's account, else the
+    // default account of the line's type (its own, else the code's). Needs
+    // CostCodes.load() and CostTypes.load(); null when nothing names one.
+    accountFor(costCodeId, costType) {
+        if (!Terms.isConstruction() || (!costCodeId && !costType)) return null;
+        const code = costCodeId ? (CostCodes._list || []).find(c => c.id === costCodeId) : null;
+        if (code && code.account_id) return code.account_id;
+        const type = costType || (code ? code.cost_type : null);
+        const t = type ? (CostTypes._list || []).find(x => x.code === type) : null;
+        return (t && t.default_account_id) || null;
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Revenue by cost code (#1055) — the cost code and cost type on a SALES line
+// (invoice, sales receipt), so one item ("Project revenue") can be split per
+// code and type while the income account stays the item's. Drawn in
+// construction mode once the company has cost codes, and shown only while a
+// job is chosen (the header's, or one the line already carries); with no
+// job the line sends none. Outside construction the row keeps what a line
+// already carries (data-cost-code-id / data-cost-type), so an edit never
+// strips it.
+// ---------------------------------------------------------------------------
+const SalesCost = {
+    async load() {
+        if (typeof Terms === 'undefined' || !Terms.isConstruction()) return;
+        await Promise.all([CostCodes.load(), CostTypes.load()]);
+    },
+    on() { return typeof Terms !== 'undefined' && Terms.isConstruction() && CostCodes.any(); },
+    headHtml() {
+        if (!SalesCost.on()) return '';
+        return '<th scope="col" class="sales-cost-col" title="The cost code this revenue belongs to on the job reports">Cost Code</th>'
+            + '<th scope="col" class="sales-cost-col" title="Blank uses the cost code\'s own type">Cost Type</th>';
+    },
+    cellHtml(line) {
+        if (!SalesCost.on()) return '';
+        return `<td class="sales-cost-col"><select class="line-cost-code">${CostCodes.optionsHtml(line.cost_code_id == null ? null : Number(line.cost_code_id))}</select></td>`
+            + `<td class="sales-cost-col"><select class="line-cost-type">${CostTypes.optionsHtml(line.cost_type || null)}</select></td>`;
+    },
+    // the row's data attributes: what the line carries where no cell is drawn
+    dataAttrs(line) {
+        const dim = (v) => (v == null ? '' : escapeHtml(String(v)));
+        return `data-cost-code-id="${dim(line.cost_code_id)}" data-cost-type="${dim(line.cost_type)}"`;
+    },
+    _jobChosen(form, row) {
+        const header = form && form.job_id ? form.job_id.value : '';
+        return !!(header || (row && row.dataset.jobId));
+    },
+    // show the columns while a job is chosen on the form or a line
+    sync(form, tbody) {
+        if (!form || !SalesCost.on()) return;
+        const rows = tbody ? [...tbody.querySelectorAll('tr')] : [];
+        const shown = SalesCost._jobChosen(form, null) || rows.some(r => r.dataset.jobId);
+        form.querySelectorAll('.sales-cost-col').forEach(el => { el.hidden = !shown; });
+    },
+    // the line's cost code and type for the payload
+    fromRow(row, form) {
+        if (!SalesCost.on() || !row.querySelector('.line-cost-code')) {
+            return {
+                cost_code_id: row.dataset.costCodeId ? parseInt(row.dataset.costCodeId) : null,
+                cost_type: row.dataset.costType || null,
+            };
+        }
+        if (!SalesCost._jobChosen(form, row)) return { cost_code_id: null, cost_type: null };
+        return { cost_code_id: CostCodes.fromRow(row, 'line-cost-code'), cost_type: CostTypes.fromRow(row, 'line-cost-type') };
+    },
+};
+
+// ---------------------------------------------------------------------------
+// Trade packages — the bid packages a general contractor awards (#551), chosen
+// per LINE on a construction estimate. Same shape as CostCodes; shown in
+// construction mode only. Blank groups a line under "Unassigned".
+// ---------------------------------------------------------------------------
+const TradePackages = {
+    _list: null,
+    async load() {
+        try { TradePackages._list = await API.get('/trade-packages'); } catch (e) { TradePackages._list = []; }
+        return TradePackages._list;
+    },
+    // construction mode only, and only once some package exists
+    any() { return Terms.isConstruction() && !!(TradePackages._list && TradePackages._list.length); },
+    name(id) {
+        const p = (TradePackages._list || []).find(p => p.id === id);
+        return p ? p.name : '';
+    },
+    optionsHtml(selectedId) {
+        return '<option value="">Unassigned</option>' + (TradePackages._list || []).map(p =>
+            `<option value="${p.id}" ${selectedId === p.id ? 'selected' : ''}>${escapeHtml(p.name)}</option>`).join('');
+    },
+    // <td> for a line row, or '' outside construction mode
+    cellHtml(cls, selectedId) {
+        return TradePackages.any() ? `<td><select class="${cls}">${TradePackages.optionsHtml(selectedId)}</select></td>` : '';
+    },
+    headHtml(label = 'Package') { return TradePackages.any() ? `<th scope="col">${label}</th>` : ''; },
     fromRow(row, cls) {
         const v = row.querySelector(`.${cls}`)?.value;
         return v ? parseInt(v) : null;
@@ -1343,7 +2721,13 @@ function currencyPayloadFromForm(form) {
 // Hence: name the real cause when we know it, and leave the text SELECTED so
 // the fallback is one keystroke rather than an instruction to aim a mouse.
 function _selectElementText(el) {
-    if (!el || !window.getSelection || !document.createRange) return false;
+    if (!el) return false;
+    // a text box selects its own value (a range over the element would
+    // only take its first text)
+    if (typeof el.select === 'function' && typeof el.setSelectionRange === 'function') {
+        try { el.focus(); el.select(); return true; } catch (e) { return false; }
+    }
+    if (!window.getSelection || !document.createRange) return false;
     try {
         const range = document.createRange();
         range.selectNodeContents(el);
@@ -1354,6 +2738,23 @@ function _selectElementText(el) {
     } catch (e) {
         return false;
     }
+}
+
+/**
+ * One line of something shown once (an invitation, a copy's passphrase) for
+ * a three-column grid: its label, the value as text a click selects whole,
+ * and a Copy button of its own (NEW-167: a box that selected all of its text
+ * on any click gave no way to copy the password alone).
+ * @param {string} id       the value element's id, for the Copy fallback
+ * @param {string} label    what the line is, e.g. 'One-time password'
+ * @param {string} value    the text
+ * @param {string} handler  the button's onclick
+ * @returns {string} HTML
+ */
+function copyLineHtml(id, label, value, handler) {
+    return `<span style="font-size:12px; color:var(--text-muted);">${escapeHtml(label)}</span>`
+        + `<code id="${id}" style="font-family:var(--font-mono); font-size:12px; user-select:all; overflow-wrap:anywhere;">${escapeHtml(value || '')}</code>`
+        + `<button type="button" class="btn btn-secondary btn-sm" aria-label="Copy the ${escapeHtml(label.toLowerCase())}" onclick="${handler}">Copy</button>`;
 }
 
 /**
@@ -1416,17 +2817,35 @@ async function copyToClipboard(text, label = 'Text', el = null) {
 //   - a label written just before its field is tied to it;
 //   - a field in a table is named from its column heading and its row.
 // A field that already has a name (its own label, aria-label or
-// aria-labelledby) is left as it is.
+// aria-labelledby) is left as it is, with one exception: a field named
+// "…, line N" here is marked (data-line-name) and named again from the row
+// it is in now on every pass, so after a line is inserted, removed or moved
+// no two lines read the same and none reads another's number.
 // ---------------------------------------------------------------------------
 const _FIELD_SEL = 'input:not([type=hidden]):not([type=submit]):not([type=button]):not([type=reset]), select, textarea';
 let _fieldSeq = 0;
 
+// Whether a field is named already: its aria-label or aria-labelledby, or
+// a <label>. The attributes are read first: el.labels walks the whole
+// document in Chromium, so on a page of thousands of named fields (a ledger
+// file's problem list, #663) reading it first made every draw quadratic.
+// Only the order changed; a field named either way is still named.
 function _ownName(el) {
-    return (el.labels && el.labels.length) || el.getAttribute('aria-label') || el.getAttribute('aria-labelledby');
+    return el.getAttribute('aria-label') || el.getAttribute('aria-labelledby') || (el.labels && el.labels.length);
 }
 
 function _cellText(cell) {
     return cell && !cell.querySelector(_FIELD_SEL) ? cell.textContent.replace(/\s+/g, ' ').trim() : '';
+}
+
+// A column heading's words and whether it marks its fields required: a
+// trailing "*" ("Account *") is the mark, not part of the name, so a field
+// under it is named "Account, line 2" and says it is required the way a
+// form group's field does (_requiredStar), not by a symbol in its name.
+function headingName(text) {
+    const words = String(text || '').replace(/\s+/g, ' ').trim();
+    const m = words.match(/^(.*?)\s*\*$/);
+    return m ? { name: m[1], required: true } : { name: words, required: false };
 }
 
 // A label's trailing "*" marks the field required: hidden from speech, and
@@ -1458,11 +2877,35 @@ function _tieLabel(label, field) {
     _requiredStar(label, field);
 }
 
-function _gridName(field) {
+// The words of the heading over a field. A heading that marks its column
+// required has the mark hidden from speech once (a screen reader reading
+// the heading itself does not say "star" either) and its field says it is
+// required.
+function _headingOver(h, field) {
+    const head = headingName(_cellText(h));
+    if (!head.required) return head.name;
+    for (let n = h.lastChild; n; n = n.previousSibling) {
+        if (n.nodeType === Node.ELEMENT_NODE && n.getAttribute('aria-hidden') === 'true') break;
+        if (n.nodeType !== Node.TEXT_NODE || !n.textContent.trim()) continue;
+        const m = n.textContent.match(/^(.*?)\s*\*\s*$/s);
+        if (!m) break;
+        n.textContent = m[1] + ' ';
+        const mark = document.createElement('span');
+        mark.setAttribute('aria-hidden', 'true');
+        mark.textContent = '*';
+        n.after(mark);
+        break;
+    }
+    if (!field.required) field.setAttribute('aria-required', 'true');
+    return head.name;
+}
+
+// A table field's name, and whether it is by place ("line N").
+function _gridName(field, places) {
     const cell = field.closest('td');
     const row = cell && cell.parentElement;
     const table = row && row.closest('table');
-    if (!table) return '';
+    if (!table) return { name: '', byLine: false };
     // the column heading over this cell, colspans counted
     let col = 0;
     for (const c of row.cells) { if (c === cell) break; col += c.colSpan || 1; }
@@ -1471,23 +2914,65 @@ function _gridName(field) {
     if (head) {
         let at = 0;
         for (const h of head.cells) {
-            if (col >= at && col < at + (h.colSpan || 1)) { heading = _cellText(h); break; }
+            if (col >= at && col < at + (h.colSpan || 1)) { heading = _headingOver(h, field); break; }
             at += h.colSpan || 1;
         }
     }
     // the row: the words of its first cell before this one that has any (an
     // amount isn't a row's name), or "line N" where they're all fields
+    // (a grid of lines that says so, data-line-names, is named by place
+    // whatever its cells hold: two lines can hold the same words)
+    const body = row.parentElement && row.parentElement.tagName === 'TBODY' ? row.parentElement : null;
     let rowName = '';
-    for (const c of row.cells) {
+    for (const c of body && body.hasAttribute('data-line-names') ? [] : row.cells) {
         if (c === cell) break;
         if (c.matches('.amount, .col-amount')) continue;
         rowName = _cellText(c);
         if (rowName) break;
     }
-    if (!rowName && row.parentElement && row.parentElement.tagName === 'TBODY') {
-        rowName = `line ${row.sectionRowIndex + 1}`;
+    let byLine = false;
+    if (!rowName && body) {
+        rowName = `line ${_linePlaces(body, places).get(row)}`;
+        byLine = true;
     }
-    return [heading, rowName].filter(Boolean).join(', ');
+    return { name: [heading, rowName].filter(Boolean).join(', '), byLine };
+}
+
+// Where each row of a table body is among its lines, counted once a pass.
+// A row that belongs to the line above it (data-line-part: the nonprofit
+// Split chooser) is not a line: it has that line's number, and the lines
+// under it keep theirs.
+function _linePlaces(body, places) {
+    let rows = places.get(body);
+    if (!rows) {
+        rows = new Map();
+        let n = 0;
+        for (const r of body.rows) {
+            if (!r.hasAttribute('data-line-part') || !n) n += 1;
+            rows.set(r, n);
+        }
+        places.set(body, rows);
+    }
+    return rows;
+}
+
+// A field named by its line takes the number of the line it is on now (a
+// field once named by its line stays named by its line, whatever its row's
+// cells say later); a type-ahead picker's box carries its select's name, so
+// it follows. `places` is the pass's own count of each table body's rows:
+// a row's index is looked up, not counted again for every field, so a
+// table of thousands of lines is one walk a pass.
+function _nameByPlace(field, places) {
+    const cell = field.closest('td');
+    const row = cell && cell.parentElement;
+    const body = row && row.parentElement;
+    if (!body || body.tagName !== 'TBODY') return;
+    const rows = _linePlaces(body, places);
+    const was = field.getAttribute('aria-label') || '';
+    const name = was.replace(/\bline \d+$/, `line ${rows.get(row)}`);
+    if (name !== was) field.setAttribute('aria-label', name);
+    const box = field._cbx && field._cbx.box;
+    if (box && box.getAttribute('aria-label') !== name) box.setAttribute('aria-label', name);
 }
 
 // A placeholder or title: a name, if nothing better is found.
@@ -1507,9 +2992,11 @@ function _nameFromHint(field) {
 }
 
 function nameFields(root = document) {
+    const places = new Map();
     for (const field of root.querySelectorAll(_FIELD_SEL)) {
         // out of the accessibility tree (a type-ahead picker's select,
         // whose box carries the name): nothing to name
+        if (field.hasAttribute('data-line-name')) { _nameByPlace(field, places); continue; }
         if (_ownName(field) || field.closest('[aria-hidden="true"]')) continue;
         const group = field.closest('.form-group');
         const label = group && [...group.querySelectorAll('label')].find(l => !l.querySelector(_FIELD_SEL));
@@ -1526,9 +3013,10 @@ function nameFields(root = document) {
             _tieLabel(before, field);
             continue;
         } else if (field.closest('td')) {
-            const name = _gridName(field);
+            const { name, byLine } = _gridName(field, places);
             if (name) {
                 field.setAttribute('aria-label', name);
+                if (byLine) field.setAttribute('data-line-name', '');
                 continue;
             }
         }
@@ -1539,8 +3027,328 @@ function nameFields(root = document) {
 // Whatever a page or a dialog draws, as it is drawn. Setting attributes
 // doesn't wake the observer; wrapping a label's "*" does, once, and finds
 // nothing left to do.
+// A wide table's horizontal scrollbar sits at the table's foot, out of
+// sight while its top is read (the WIP Schedule's sixteen columns; the
+// owner at the Mac, 2.30.0 gate: "sticky is the way"). This puts a second
+// bar under each `.table-container--sticky` in `root` that is wider than
+// its box, stuck to the bottom of the scrolling dialog while the table is
+// in view, driving the same scroll; the table's own bar is hidden so there
+// is one. Opt-in by class: a box that scrolls both ways (the P&L by Class
+// grid) keeps its own bars. A table that fits gets nothing, and a second
+// call (a redraw, a resize) starts over.
+function stickyScrollbars(root) {
+    if (!root || !root.querySelectorAll) return 0;
+    let made = 0;
+    root.querySelectorAll('.table-container--sticky').forEach(box => {
+        const old = box.nextElementSibling;
+        if (old && old.classList && old.classList.contains('table-scroll-sticky')) old.remove();
+        box.classList.remove('has-sticky-scroll');
+        if (box.scrollWidth <= box.clientWidth + 1) return;
+        const bar = document.createElement('div');
+        bar.className = 'table-scroll-sticky';
+        bar.setAttribute('aria-hidden', 'true');
+        // a scrollable box is a Tab stop in Chromium; this one is the
+        // mouse's, the keyboard scrolls the table itself
+        bar.tabIndex = -1;
+        const spacer = document.createElement('div');
+        spacer.className = 'table-scroll-sticky-spacer';
+        spacer.style.width = box.scrollWidth + 'px';
+        bar.appendChild(spacer);
+        box.classList.add('has-sticky-scroll');
+        box.insertAdjacentElement('afterend', bar);
+        let syncing = false;
+        const follow = (from, to) => {
+            if (syncing) return;
+            syncing = true;
+            to.scrollLeft = from.scrollLeft;
+            syncing = false;
+        };
+        bar.addEventListener('scroll', () => follow(bar, box));
+        box.addEventListener('scroll', () => follow(box, bar));
+        bar.scrollLeft = box.scrollLeft;
+        made += 1;
+    });
+    return made;
+}
+
 // (The node tests that load this file have no MutationObserver or body.)
 if (typeof MutationObserver === 'function' && typeof document !== 'undefined' && document.body) {
     new MutationObserver(() => nameFields(document)).observe(document.body, { childList: true, subtree: true });
     nameFields(document);
 }
+
+// ---------------------------------------------------------------------------
+// Edit from a report line (#689). Every drill-down line (a statement's, a
+// total's, the P&L Detail's, the General Ledger's) carries `edit` from the
+// server (app/services/edit_targets.py): {kind, id, replace}. Edit sits
+// beside the line's link and opens that kind's own form. An invoice, a
+// bill, a deposit, a hand-entered journal entry and a register entry edit
+// in place; an expense, a card charge, a transfer, a credit memo, a vendor
+// credit, a payment and a bill payment open their form filled in, and Save
+// voids the original and posts the new one (POST /api/<kind>/{id}/replace),
+// the two linked. The accountant's sign-in and a read-only one see the
+// link only: Edit is data-write, which App.hideWriteControls hides.
+// ---------------------------------------------------------------------------
+const TxnEdit = {
+    WORDS: {
+        invoice: 'invoice', bill: 'bill', deposit: 'deposit', journal: 'journal entry',
+        bank_entry: 'register entry', expense: 'expense', cc_charge: 'card charge',
+        transfer: 'transfer', credit_memo: 'credit memo', vendor_credit: 'vendor credit',
+        payment: 'payment', bill_payment: 'bill payment',
+    },
+    // the line's Edit, or nothing (Open only)
+    button(e) {
+        const t = e && e.edit;
+        if (!t || !Object.hasOwn(TxnEdit.WORDS, String(t.kind))) return '';
+        const id = Number(t.id);
+        if (!Number.isInteger(id) || id <= 0) return '';
+        const word = TxnEdit.WORDS[t.kind];
+        const title = t.replace
+            ? `Edit this ${word}: saving voids it and posts the new one in its place`
+            : `Edit this ${word}`;
+        return ` <button type="button" class="btn btn-sm btn-secondary txn-edit" data-write data-edit-kind="${escapeHtml(t.kind)}" aria-label="Edit ${escapeHtml(word)} ${id}" title="${escapeHtml(title)}" onclick="TxnEdit.open(this.dataset.editKind, ${id})" style="padding:0 6px; font-size:10px;">Edit</button>`;
+    },
+    async open(kind, id) {
+        try {
+            switch (kind) {
+                case 'invoice': return await InvoicesPage.showForm(id);
+                case 'bill': return await BillsPage.showForm(id);
+                case 'deposit': return await DepositsPage.editDeposit(id);
+                case 'journal': return await JournalPage.editEntry(id);
+                case 'bank_entry': {
+                    const entry = await API.get(`/banking/entries/${id}`);
+                    return await BankingPage.showEntryForm(entry.account_id, entry);
+                }
+                case 'expense': return await ExpensesPage.replace(id);
+                case 'cc_charge': return await CCChargesPage.replace(id);
+                case 'transfer': return await BankingPage.replaceTransfer(id);
+                case 'credit_memo': return await CreditMemosPage.replace(id);
+                case 'vendor_credit': return await VendorCreditsPage.replace(id);
+                case 'payment': return await PaymentsPage.replace(id);
+                case 'bill_payment': return await BillsPage.replacePayment(id);
+                default: toast('This line has no edit; open it instead', 'error');
+            }
+        } catch (err) { toast(err.message, 'error'); }
+    },
+};
+
+// Void-and-replace on a kind's own form (#689): the form opened by Edit is
+// marked with the record it replaces; its Save posts to /replace and says
+// so; a view names the record on the other side of the link.
+const Replace = {
+    // the open form, filled in, now saves as a replacement for `id`
+    mark(form, kind, id) {
+        if (!form) return;
+        const word = TxnEdit.WORDS[kind] || 'transaction';
+        form.dataset.replaceOf = String(Number(id));
+        form.dataset.replaceKind = kind;
+        const submit = form.querySelector('button[type="submit"]');
+        if (submit) submit.textContent = 'Void and Replace';
+        const note = `<p class="replace-note" role="note" style="margin:0 0 8px; font-size:11px; color:var(--gray-500);">Saving voids ${escapeHtml(word)} #${Number(id)} and posts this one in its place; the two are linked. A reconciled line or a closed period stops it, as a void does.</p>`;
+        form.insertAdjacentHTML('afterbegin', note);
+        const title = document.getElementById('modal-title');
+        if (title) title.textContent = `Edit ${word.charAt(0).toUpperCase()}${word.slice(1)} #${Number(id)}`;
+    },
+    // Where each kind's replace posts, one literal per kind (the wiring
+    // test reads these; the forms build the same path from the create's
+    // path plus suffix()).
+    REPLACE_PATHS: {
+        expense: id => `/api/expenses/${id}/replace`,
+        cc_charge: id => `/api/cc-charges/${id}/replace`,
+        transfer: id => `/api/transfers/${id}/replace`,
+        credit_memo: id => `/api/credit-memos/${id}/replace`,
+        vendor_credit: id => `/api/vendor-credits/${id}/replace`,
+        payment: id => `/api/payments/${id}/replace`,
+        bill_payment: id => `/api/bill-payments/${id}/replace`,
+    },
+    // what follows the create's path where the form posts: '' for a new
+    // record, '/12/replace' for the marked one
+    suffix(form) {
+        const id = form && form.dataset ? form.dataset.replaceOf : '';
+        return id ? `/${Number(id)}/replace` : '';
+    },
+    replacing(form) { return !!(form && form.dataset && form.dataset.replaceOf); },
+    // "Replaced by …" / "Replaces …" on a record's view; `href(id)` is the
+    // kind's own address
+    links(rec, kind, href) {
+        if (!rec) return '';
+        const word = TxnEdit.WORDS[kind] || 'transaction';
+        const out = [];
+        if (rec.replaced_by_id) out.push(`<div class="replaced-by" style="margin-top:4px;">Replaced by <a href="${escapeHtml(href(Number(rec.replaced_by_id)))}">${escapeHtml(word)} #${Number(rec.replaced_by_id)}</a></div>`);
+        if (rec.replaces_id) out.push(`<div class="replaces" style="margin-top:4px;">Replaces <a href="${escapeHtml(href(Number(rec.replaces_id)))}">${escapeHtml(word)} #${Number(rec.replaces_id)}</a> (void)</div>`);
+        return out.join('');
+    },
+    // set a select or input by name, if the form has it
+    set(form, name, value) {
+        const el = form && form.querySelector(`[name="${name}"]`);
+        if (el && value !== undefined && value !== null) el.value = String(value);
+    },
+};
+
+/**
+ * Attachments on a new document before its first save (#796). Enter Bill,
+ * Enter Expense and Enter Credit Card Charge show the Attachments strip a
+ * saved document shows. A file attached here is held by the server
+ * (POST /api/attachments/pending) and its id goes on the create call as
+ * `pending_attachments`, so the document and its files save together.
+ * Cancel, the dialog's ×, or Escape discards them; a form lost with its tab
+ * leaves them to age out after a day. One form is open at a time, so the
+ * list is module state: the form calls reset() before it opens, ids() into
+ * its body, and saved() once the create has answered.
+ */
+const PendingFiles = {
+    _files: [],
+
+    reset() { PendingFiles._files = []; },
+    ids() { return PendingFiles._files.map(f => f.id); },
+
+    stripHtml() {
+        return `
+        <div class="pending-files" data-write style="margin-top:12px; border-top:1px solid var(--gray-300); padding-top:8px;">
+            <div style="font-weight:700; font-size:12px; margin-bottom:4px;">Attachments</div>
+            <div id="pending-files-list" style="margin-bottom:8px; font-size:11px;">${PendingFiles.listHtml(PendingFiles._files)}</div>
+            <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+                <input type="file" id="pending-attach-file" aria-label="File to attach" style="font-size:11px;">
+                <button type="button" class="btn btn-sm btn-secondary" onclick="PendingFiles.add()">Attach</button>
+                <span style="font-size:11px; color:var(--gray-600);">Attached when you save.</span>
+            </div>
+        </div>`;
+    },
+
+    // the files on the form, each with its size and a Remove
+    listHtml(files) {
+        if (!files || !files.length) return '<span style="color:var(--text-muted);">No attachments</span>';
+        return files.map(f =>
+            `<div style="display:flex; flex-wrap:wrap; align-items:center; gap:0 8px; padding:2px 0;">
+                <span>${escapeHtml(f.filename)}</span>
+                ${f.file_size == null ? '' : `<span style="color:var(--gray-400);">(${formatFileSize(f.file_size)})</span>`}
+                <button type="button" data-destructive aria-label="Remove ${escapeHtml(f.filename)}" class="btn btn-sm btn-danger" data-pending-id="${escapeHtml(f.id)}" onclick="PendingFiles.remove(this.dataset.pendingId)" style="padding:0 4px; font-size:10px;">X</button>
+            </div>`
+        ).join('');
+    },
+
+    render() {
+        const el = $('#pending-files-list');
+        if (el) el.innerHTML = PendingFiles.listHtml(PendingFiles._files);
+    },
+
+    async add() {
+        const input = $('#pending-attach-file');
+        if (!input?.files[0]) { toast('Select a file first', 'error'); return; }
+        const fd = new FormData();
+        fd.append('file', input.files[0]);
+        try {
+            let resp;
+            try { resp = await fetch('/api/attachments/pending', { method: 'POST', body: fd }); }
+            catch (err) { throw new Error("SlowBooks isn't responding (network error) — if this keeps happening, close and relaunch SlowBooks Pro."); }
+            if (!resp.ok) throw new Error(await API.responseError(resp, 'Upload failed'));
+            PendingFiles._files.push(await resp.json());
+            input.value = '';
+            PendingFiles.render();
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
+    // taken off the form: gone from the list at once; the server's copy is
+    // dropped, or ages out if that request fails
+    async remove(id) {
+        PendingFiles._files = PendingFiles._files.filter(f => f.id !== id);
+        PendingFiles.render();
+        try { await API.del(`/attachments/pending/${encodeURIComponent(id)}`); } catch (e) { /* ages out */ }
+    },
+
+    // the create answered: the files are the document's now
+    saved() { PendingFiles._files = []; },
+
+    // the form closed without saving. Runs as the dialog closes, so it
+    // never throws or waits.
+    discard() {
+        const ids = PendingFiles.ids();
+        PendingFiles._files = [];
+        for (const id of ids) {
+            try { API.del(`/attachments/pending/${encodeURIComponent(id)}`).catch(() => {}); } catch (e) { /* ages out */ }
+        }
+    },
+};
+
+/**
+ * Activity on every document (#894): what happened to the record, who did it
+ * and when, in sentences, newest first (GET /api/activity). The panel sits
+ * under the Attachments panel, closed, its heading "Activity (N)"; the count
+ * is asked for when it is drawn and the rows when it is opened. A read, so a
+ * read-only sign-in sees it too. The sentences come from the server in the
+ * company's own words.
+ */
+const ActivityPanel = {
+    _seq: 0,
+
+    // the panel's HTML for one record; the count loads once it is on the page
+    html(type, id) {
+        const n = Number(id);
+        if (!type || !(n > 0)) return '';
+        const key = `activity-panel-${++ActivityPanel._seq}`;
+        const t = escapeHtml(type);
+        if (typeof setTimeout === 'function') setTimeout(() => ActivityPanel.loadCount(key), 0);
+        return `
+            <details id="${key}" class="activity-panel" data-activity-type="${t}" data-activity-id="${n}"
+                ontoggle="ActivityPanel.toggled(this)"
+                style="margin-top:16px; border-top:1px solid var(--gray-200); padding-top:12px;">
+                <summary data-activity-toggle style="font-size:13px; font-weight:600; cursor:pointer;">Activity<span class="activity-count"></span></summary>
+                <div class="activity-list" aria-live="polite" style="margin-top:8px; font-size:11px;"></div>
+            </details>`;
+    },
+
+    url(type, id, countOnly) {
+        let offset = 0;
+        try { offset = new Date().getTimezoneOffset(); } catch (e) { offset = 0; }
+        return `/activity?type=${encodeURIComponent(type)}&id=${encodeURIComponent(id)}`
+            + `&tz_offset=${offset}` + (countOnly ? '&count_only=true' : '');
+    },
+
+    setCount(panel, count) {
+        const el = panel && panel.querySelector('.activity-count');
+        if (el) el.textContent = ` (${Number(count) || 0})`;
+    },
+
+    async loadCount(key) {
+        const panel = typeof document === 'undefined' ? null : document.getElementById(key);
+        if (!panel) return;
+        try {
+            const found = await API.get(ActivityPanel.url(panel.dataset.activityType, panel.dataset.activityId, true));
+            ActivityPanel.setCount(panel, found.count);
+        } catch (e) { /* the heading stays "Activity" */ }
+    },
+
+    toggled(panel) {
+        if (panel.open && !panel.dataset.loaded) ActivityPanel.load(panel);
+    },
+
+    async load(panel) {
+        const list = panel.querySelector('.activity-list');
+        if (!list) return;
+        list.innerHTML = 'Loading...';
+        try {
+            const found = await API.get(ActivityPanel.url(panel.dataset.activityType, panel.dataset.activityId, false));
+            panel.dataset.loaded = '1';
+            ActivityPanel.setCount(panel, found.count);
+            list.innerHTML = ActivityPanel.rowsHtml(found.events || []);
+        } catch (e) {
+            list.innerHTML = `<span style="color:var(--text-muted);">${escapeHtml(e.message || 'The activity could not be read.')}</span>`;
+        }
+    },
+
+    rowsHtml(events) {
+        if (!events.length) return '<span style="color:var(--text-muted);">Nothing recorded yet.</span>';
+        return `<ul style="list-style:none; margin:0; padding:0;">${events.map(e => `
+            <li style="padding:4px 0; border-bottom:1px solid var(--gray-100);">
+                <div>${escapeHtml(e.text)}</div>
+                <div style="color:var(--gray-500);">${escapeHtml(e.when_local)}</div>
+                ${(e.details || []).length ? `<ul style="margin:2px 0 0 16px; padding:0;">${e.details.map(d => `<li>${escapeHtml(d)}</li>`).join('')}</ul>` : ''}
+            </li>`).join('')}</ul>`;
+    },
+};
+
+// the shared helper each document view calls under its Attachments panel
+function activityPanelHtml(type, id) { return ActivityPanel.html(type, id); }
+
+window.ActivityPanel = ActivityPanel;
+window.activityPanelHtml = activityPanelHtml;

@@ -8,6 +8,7 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import HTTPException
+from sqlalchemy import case, delete, or_, select, update
 from sqlalchemy import func as sqlfunc
 from sqlalchemy.orm import Session
 
@@ -15,7 +16,8 @@ from app.models.accounts import Account, AccountType
 from app.models.contacts import Customer
 from app.models.jobs import Job
 from app.models.transactions import Transaction, TransactionLine
-from app.services.terminology import Terms, terms_from_db
+from app.services import cash_basis
+from app.services.terminology import Terms, said, terms_from_db
 
 NO_JOB_LABEL = "No job"
 
@@ -37,16 +39,48 @@ def split_customer_job(name: str) -> tuple[str, Optional[str]]:
     return cust, job
 
 
+def nested_customer_job(name: str) -> bool:
+    """Whether a QuickBooks name has more than one level ("A:B:C": a
+    sub-job, or a sub-customer under a sub-customer). split_customer_job
+    keeps one level, so the import flattens it to "A" with "B:C" under it,
+    and says so (#638 review) rather than silently."""
+    _cust, child = split_customer_job(name)
+    return bool(child) and split_customer_job(child)[1] is not None
+
+
 def find_customer(db: Session, name: str) -> Optional[Customer]:
-    """Exact, then in any case, as find_job does: an import that spells a
-    customer BOB JONES means the Bob Jones already on file (#195)."""
+    """The top-level customer called ``name``: exact, then in any case, as
+    find_job does: an import that spells a customer BOB JONES means the Bob
+    Jones already on file (#195).
+
+    A sub-customer (#638) is never matched by its bare name: in QuickBooks'
+    spelling a bare name is always a top-level customer, and a sub is
+    reached only as "Parent:Sub", through find_sub_customer under its
+    parent. A file's "Smith" used to post its invoice and payment to the
+    tenant "Oak St:Smith", and "Smith:Unit 2" made a third level under it."""
     if not name:
         return None
-    row = db.query(Customer).filter(Customer.name == name).first()
+    q = db.query(Customer).filter(Customer.parent_customer_id.is_(None))
+    row = q.filter(Customer.name == name).first()
     if not row:
         row = (
-            db.query(Customer)
-            .filter(sqlfunc.lower(Customer.name) == name.lower())
+            q.filter(sqlfunc.lower(Customer.name) == name.lower())
+            .order_by(Customer.id)
+            .first()
+        )
+    return row
+
+
+def find_sub_customer(db: Session, parent_id: int, name: str) -> Optional[Customer]:
+    """The sub-customer called ``name`` under this parent (#638): exact,
+    then in any case, as find_job does."""
+    if not name:
+        return None
+    q = db.query(Customer).filter(Customer.parent_customer_id == parent_id)
+    row = q.filter(Customer.name == name).first()
+    if not row:
+        row = (
+            q.filter(sqlfunc.lower(Customer.name) == name.lower())
             .order_by(Customer.id)
             .first()
         )
@@ -78,14 +112,23 @@ def get_or_create_job(db: Session, customer_id: int, name: str) -> Job:
 
 
 def resolve_customer_and_job(
-    db: Session, full_name: str, create: bool = True
+    db: Session, full_name: str, create: bool = True, sub_customers: bool = False
 ) -> tuple[Optional[Customer], Optional[Job]]:
     """Resolve an imported "Customer:Job" name to (customer, job).
 
     A flat customer literally named "A:B" that already exists keeps
     matching (re-imports of pre-jobs files stay stable); otherwise the
     name splits, the customer is found or created, and the job is found
-    or created under it. `create=False` only looks up.
+    or created under it. `create=False` only looks up. The flat match and
+    the customer half resolve against top-level customers only
+    (find_customer): a bare name is a top-level customer, never a
+    sub-customer that happens to share it.
+
+    Sub-customers (#638): a "Parent:Sub" whose Sub is a sub-customer on
+    file under Parent resolves to that sub-customer, with no job, whatever
+    was asked; ``sub_customers`` says a child never seen before is made a
+    sub-customer, not a job (the IIF import's "Customer:Job names are
+    sub-customers" choice; QuickBooks Online's export, which has no jobs).
     """
     raw = (full_name or "").strip()
     if not raw:
@@ -103,7 +146,17 @@ def resolve_customer_and_job(
         db.flush()
     if not job_name:
         return customer, None
+    sub = find_sub_customer(db, customer.id, job_name)
+    if sub:
+        return sub, None
     job = find_job(db, customer.id, job_name)
+    if not job and create and sub_customers:
+        sub = Customer(
+            name=job_name[:200], parent_customer_id=customer.id, is_active=True
+        )
+        db.add(sub)
+        db.flush()
+        return sub, None
     if not job and create:
         job = get_or_create_job(db, customer.id, job_name)
     return customer, job
@@ -119,12 +172,31 @@ def _refuse_foreign_jobs(db: Session, customer_id: int, checks, document, t) -> 
         if job is None:
             raise HTTPException(status_code=404, detail=f"{t('Job')} not found")
         if job.customer_id != customer_id:
+            if not t.is_nonprofit:
+                # a business and a construction company read as they always
+                # have (the whole sentence is reworded at the boundary)
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"{t('Job')} {job.name} belongs to a different "
+                        f"{t('customer')} than this {document}{where} — clear the "
+                        f"{t('Job')} field or pick one of this {t('customer')}'s."
+                    ),
+                )
+            # a nonprofit's document by its own noun (a program-fee invoice
+            # is an "invoice"), filled in with the company's words around it
+            # as data, so the error body's vocabulary swap leaves it
             raise HTTPException(
                 status_code=400,
-                detail=(
-                    f"{t('Job')} {job.name} belongs to a different {t('customer')} "
-                    f"than this {document}{where} — clear the {t('Job')} field or "
-                    f"pick one of this {t('customer')}'s."
+                detail=said(
+                    "{job} {name} belongs to a different {customer} than this"
+                    " {document}{where} — clear the {job} field or pick one of"
+                    " this {customer}'s.",
+                    job=t("Job"),
+                    name=job.name,
+                    customer=t("customer"),
+                    document=document,
+                    where=where,
                 ),
             )
 
@@ -235,8 +307,8 @@ def documents_carrying_job(db: Session, job_id: int, t: Terms) -> list[tuple[str
     they could never be moved."""
     from sqlalchemy import or_
 
-    from app.models.credit_memos import CreditMemo, CreditMemoStatus
-    from app.models.estimates import Estimate, EstimateLine
+    from app.models.credit_memos import CreditMemo, CreditMemoLine, CreditMemoStatus
+    from app.models.estimates import Estimate, EstimateLine, EstimateStatus
     from app.models.in_kind import InKindGift, InKindGiftLine
     from app.models.invoices import Invoice, InvoiceLine, InvoiceStatus
     from app.models.recurring import RecurringInvoice
@@ -263,14 +335,23 @@ def documents_carrying_job(db: Session, job_id: int, t: Terms) -> list[tuple[str
     for inv in live_invoices:
         noun = document_label(inv, t).lower()
         counts[noun] = counts.get(noun, 0) + 1
+    on_memo_line = db.query(CreditMemoLine.credit_memo_id).filter(
+        CreditMemoLine.job_id == job_id
+    )
     counts["credit memo"] = (
         db.query(CreditMemo)
-        .filter(CreditMemo.job_id == job_id, CreditMemo.status != CreditMemoStatus.VOID)
+        .filter(
+            or_(CreditMemo.job_id == job_id, CreditMemo.id.in_(on_memo_line)),
+            CreditMemo.status != CreditMemoStatus.VOID,
+        )
         .count()
     )
     counts["estimate"] = (
         db.query(Estimate)
-        .filter(or_(Estimate.job_id == job_id, Estimate.id.in_(on_estimate_line)))
+        .filter(
+            or_(Estimate.job_id == job_id, Estimate.id.in_(on_estimate_line)),
+            Estimate.status.is_distinct_from(EstimateStatus.VOID),
+        )
         .count()
     )
     counts["recurring " + t("invoice")] = (
@@ -312,9 +393,20 @@ def refuse_moving_a_carried_job(db: Session, job: Job, terms=None) -> None:
         parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
     )
     who = job.customer.name if job.customer else f"its {t('customer')}"
+    if not t.is_nonprofit:
+        # a business and a construction company read as they always have
+        raise HTTPException(
+            status_code=400,
+            detail=f"{t('Job')} {job.name} is on {listed} for {who}; move those first.",
+        )
+    # a nonprofit's counts name each document by its own noun ("1 invoice and 1
+    # pledge"): filled in as data, so the error body's vocabulary swap
+    # does not make it "1 pledge and 1 pledge"
     raise HTTPException(
         status_code=400,
-        detail=f"{t('Job')} {job.name} is on {listed} for {who}; move those first.",
+        detail=said(
+            "{} {} is on {} for {}; move those first.", t("Job"), job.name, listed, who
+        ),
     )
 
 
@@ -325,6 +417,28 @@ def job_attribution():
     return sqlfunc.coalesce(TransactionLine.job_id, Transaction.job_id)
 
 
+# The WIP adjusting entry's journals (app/services/wip_posting.py): the entry,
+# its next-day reversal and the voids of both. Their lines carry the job, so
+# P&L by Job and Job Profitability tie to the WIP schedule; every figure the
+# schedule is computed from (cost to date, posted revenue, cost to complete,
+# the cost tree) leaves them out, so posting never moves the schedule.
+WIP_SOURCE_TYPES = (
+    "wip_adjustment",
+    "wip_reversal",
+    "wip_adjustment_void",
+    "wip_reversal_void",
+)
+
+
+def not_wip_entry():
+    """SQL filter: the transaction is no part of a WIP adjusting entry (a
+    journal with no source type counts as not)."""
+    return or_(
+        Transaction.source_type.is_(None),
+        Transaction.source_type.notin_(WIP_SOURCE_TYPES),
+    )
+
+
 def job_profitability(
     db: Session,
     start_date: Optional[date] = None,
@@ -332,11 +446,17 @@ def job_profitability(
     job_ids: Optional[list[int]] = None,
     customer_id: Optional[int] = None,
     include_no_job: bool = True,
+    basis: str = "accrual",
+    include_wip: bool = True,
 ) -> list[dict]:
-    """Income / COGS / expenses per job from posted lines.
+    """Income / COGS / expenses per job from posted lines (`basis`: accrual
+    or cash, #483).
 
     Untagged activity lands in the "No job" bucket (job_id None) so the
-    report's totals equal the plain P&L for the same period.
+    report's totals equal the plain P&L for the same period. The WIP
+    adjusting entry counts on its jobs (the report ties to the WIP schedule)
+    unless `include_wip` is False, for a reader that compares a job's own
+    cost with its budget; a cost-plus fee is never earned on it.
     """
     # The untagged bucket is labelled in the business word; a nonprofit's
     # report reads "No grant" (vocabulary audit, 2.13.x).
@@ -345,10 +465,14 @@ def job_profitability(
     no_job_label = terms_from_db(db).text(NO_JOB_LABEL)
     pl_types = (AccountType.INCOME, AccountType.COGS, AccountType.EXPENSE)
     attributed = job_attribution().label("job")
+    is_wip = case((Transaction.source_type.in_(WIP_SOURCE_TYPES), 1), else_=0).label(
+        "wip"
+    )
     q = (
         db.query(
             attributed,
             Account.account_type,
+            is_wip,
             sqlfunc.coalesce(sqlfunc.sum(TransactionLine.debit), 0),
             sqlfunc.coalesce(sqlfunc.sum(TransactionLine.credit), 0),
         )
@@ -363,12 +487,18 @@ def job_profitability(
         q = q.filter(Transaction.date <= end_date)
     if job_ids is not None:
         q = q.filter(job_attribution().in_(job_ids))
-    rows = q.group_by("job", Account.account_type).all()
+    rows = (
+        q.group_by("job", Account.account_type, "wip")
+        .execution_options(**cash_basis.reading(basis))
+        .all()
+    )
 
     jobs = {j.id: j for j in db.query(Job).all()}
     customers = {c.id: c.name for c in db.query(Customer).all()}
     buckets: dict[Optional[int], dict] = {}
-    for job_id, acct_type, dr, cr in rows:
+    for job_id, acct_type, wip, dr, cr in rows:
+        if wip and not include_wip:
+            continue
         job = jobs.get(job_id)
         if customer_id is not None and (job is None or job.customer_id != customer_id):
             continue
@@ -385,9 +515,13 @@ def job_profitability(
                 "contract_amount": (
                     float(job.contract_amount) if job and job.contract_amount else None
                 ),
+                # The contract type rides along for the Job Profitability report
+                # (#552); a fee is added below for cost-plus / GMP jobs.
+                "contract_type": job.contract_type if job else None,
                 "income": Decimal("0"),
                 "cogs": Decimal("0"),
                 "expenses": Decimal("0"),
+                "_wip_cost": Decimal("0"),
             },
         )
         dr, cr = Decimal(str(dr)), Decimal(str(cr))
@@ -397,6 +531,8 @@ def job_profitability(
             b["cogs"] += dr - cr
         else:
             b["expenses"] += dr - cr
+        if wip and acct_type != AccountType.INCOME:
+            b["_wip_cost"] += dr - cr
 
     out = []
     for b in sorted(
@@ -409,6 +545,7 @@ def job_profitability(
     ):
         income, cogs, expenses = b["income"], b["cogs"], b["expenses"]
         costs = cogs + expenses
+        wip_cost = b.pop("_wip_cost")
         net = income - costs
         b.update(
             {
@@ -421,8 +558,57 @@ def job_profitability(
                 "margin_pct": (float(net / income * 100) if income else None),
             }
         )
+        # Fee on a cost-plus / GMP job (#552): the fee percent on this
+        # PERIOD's actual cost — hence fee_period, a period figure like the
+        # costs beside it (the job-to-date contract fee lives on the contract
+        # summary). Additive; lump sum, plain and fixed-fee jobs omit it.
+        job = jobs.get(b["job_id"])
+        if job is not None and job.contract_type in ("cost_plus", "gmp"):
+            # A fixed fee is a job-level figure, not a period one — it would
+            # repeat whole on every period — so it shows no fee_period.
+            if job.fee_amount is None and job.fee_pct is not None:
+                # (a WIP loss provision is no cost the fee is earned on)
+                b["fee_period"] = float(
+                    (
+                        (costs - wip_cost) * Decimal(str(job.fee_pct)) / Decimal("100")
+                    ).quantize(Decimal("0.01"))
+                )
         out.append(b)
     return out
+
+
+# The postings that belong to one invoice and carry its id as source_id.
+_INVOICE_ROWS = ("invoice", "invoice_void", "invoice_edit")
+
+
+def invoice_doc_labels(db: Session, txns, t: Optional[Terms] = None) -> dict:
+    """The name each invoice in `txns` goes by (Invoice, Pledge, Sales
+    Receipt, Donation Receipt), keyed by invoice id, from the rule its
+    printed page uses — so a job's cost rows call a nonprofit's program-fee
+    invoice an Invoice and only a flagged pledge a Pledge."""
+    from app.models.invoices import Invoice
+    from app.services.donor_documents import document_label
+
+    ids = {
+        txn.source_id
+        for txn in txns
+        if txn.source_type in _INVOICE_ROWS and txn.source_id is not None
+    }
+    if not ids:
+        return {}
+    t = t or terms_from_db(db)
+    return {
+        inv.id: document_label(inv, t)
+        for inv in db.query(Invoice).filter(Invoice.id.in_(ids)).all()
+    }
+
+
+def doc_label_for(txn, labels: dict) -> Optional[str]:
+    """A row's document name: an invoice row's own (its void's and its
+    edit's too, which carry the invoice's id), None for any other."""
+    if txn.source_type not in _INVOICE_ROWS:
+        return None
+    return labels.get(txn.source_id)
 
 
 def job_transactions(
@@ -444,6 +630,7 @@ def job_transactions(
     if end_date:
         q = q.filter(Transaction.date <= end_date)
     rows = q.order_by(Transaction.date, Transaction.id, TransactionLine.id).all()
+    labels = invoice_doc_labels(db, (txn for _line, txn, _acct in rows))
     out = []
     for line, txn, acct in rows:
         if acct.account_type == AccountType.INCOME:
@@ -458,6 +645,7 @@ def job_transactions(
                 "date": txn.date.isoformat(),
                 "source_type": txn.source_type,
                 "source_id": txn.source_id,
+                "doc_label": doc_label_for(txn, labels),
                 "reference": txn.reference,
                 "description": line.description or txn.description or "",
                 "account_id": acct.id,
@@ -478,18 +666,24 @@ def job_transactions(
 def committed_cost(
     db: Session, job_ids: Optional[list[int]] = None
 ) -> dict[int, float]:
-    """Open purchase-order value per job: ordered but not yet billed.
+    """The remaining open commitment per job: ordered but not yet billed.
 
-    A PO is committed once it has left draft and until it is closed
-    (conversion to a bill closes it, moving the cost into the ledger). A
-    line's job is its own, else the PO header's."""
+    A commitment (a PO or subcontract) is committed once it has left draft and
+    until it is closed, and only the part not yet billed still counts —
+    partial billing moves each period's dollars into the ledger (#553). So the
+    figure is Σ (amount − billed_amount) over the lines of non-draft,
+    non-closed commitments, which keeps the number meaning "open PO value not
+    yet billed". A line's job is its own, else the header's."""
     from app.models.purchase_orders import POStatus, PurchaseOrder, PurchaseOrderLine
 
     line_job = sqlfunc.coalesce(PurchaseOrderLine.job_id, PurchaseOrder.job_id)
     q = (
         db.query(
             line_job.label("job"),
-            sqlfunc.coalesce(sqlfunc.sum(PurchaseOrderLine.amount), 0),
+            sqlfunc.coalesce(
+                sqlfunc.sum(PurchaseOrderLine.amount - PurchaseOrderLine.billed_amount),
+                0,
+            ),
         )
         .select_from(PurchaseOrderLine)
         .join(PurchaseOrder, PurchaseOrderLine.purchase_order_id == PurchaseOrder.id)
@@ -503,3 +697,155 @@ def committed_cost(
     if job_ids is not None:
         q = q.filter(line_job.in_(job_ids))
     return {int(j): float(v) for j, v in q.group_by("job").all()}
+
+
+def commitment_figures(
+    db: Session, job_ids: Optional[list[int]] = None
+) -> dict[int, dict]:
+    """Per job, the commitment roll-up that rides alongside committed_cost
+    (#553): committed_total (Σ amount of every non-draft commitment line) and
+    billed_to_date (Σ billed_amount of the same). A commitment leaves draft
+    once sent; a closed one keeps its total and its billing in these two, so
+    a buyout stays visible after the work is fully billed. The remaining
+    figure is committed_cost()."""
+    from app.models.purchase_orders import POStatus, PurchaseOrder, PurchaseOrderLine
+
+    line_job = sqlfunc.coalesce(PurchaseOrderLine.job_id, PurchaseOrder.job_id)
+    q = (
+        db.query(
+            line_job.label("job"),
+            sqlfunc.coalesce(sqlfunc.sum(PurchaseOrderLine.amount), 0),
+            sqlfunc.coalesce(sqlfunc.sum(PurchaseOrderLine.billed_amount), 0),
+        )
+        .select_from(PurchaseOrderLine)
+        .join(PurchaseOrder, PurchaseOrderLine.purchase_order_id == PurchaseOrder.id)
+        .filter(
+            PurchaseOrder.status != POStatus.DRAFT,
+            line_job.isnot(None),
+        )
+    )
+    if job_ids is not None:
+        q = q.filter(line_job.in_(job_ids))
+    return {
+        int(j): {"committed_total": float(total), "billed_to_date": float(billed)}
+        for j, total, billed in q.group_by("job").all()
+    }
+
+
+# --- Deleting a job ----------------------------------------------------------
+
+# The job's own setup, not records made for it: it goes with the job. The
+# schedule of values goes by the Job.sov_lines relationship's cascade.
+_JOB_SETUP_TABLES = ("job_budgets", "job_cost_to_complete")
+# Refused before this is asked: posted activity and memorized transactions.
+_CHECKED_FIRST = {
+    "transactions",
+    "transaction_lines",
+    "memorized_transactions",
+    "memorized_transaction_lines",
+    "sov_lines",
+}
+# What a record made for a job is called in the refusal, by its table. A
+# line table is counted as its record (a bill with one line on the job is
+# one bill).
+_RECORD_NAMES = {
+    "change_orders": ("change order", "change orders"),
+    "pay_applications": ("pay application", "pay applications"),
+    "field_tickets": ("field ticket", "field tickets"),
+    "job_deposits": ("deposit", "deposits"),
+    "job_costs": ("job cost entry", "job cost entries"),
+    "estimates": ("estimate", "estimates"),
+    "invoices": ("invoice", "invoices"),
+    "recurring_invoices": ("recurring invoice", "recurring invoices"),
+    "credit_memos": ("credit memo", "credit memos"),
+    "purchase_orders": ("purchase order", "purchase orders"),
+    "bills": ("bill", "bills"),
+    "vendor_credits": ("vendor credit", "vendor credits"),
+    "time_entries": ("time entry", "time entries"),
+    "in_kind_gifts": ("in-kind gift", "in-kind gifts"),
+    "bank_rules": ("bank rule", "bank rules"),
+    "allocation_rules": ("allocation rule", "allocation rules"),
+}
+
+
+def _job_keys():
+    """Every column in the schema that holds a job's id, with its table."""
+    from app.database import Base
+
+    for table in Base.metadata.tables.values():
+        for fk in table.foreign_keys:
+            if fk.column.table.name == "jobs":
+                yield table, fk
+
+
+def _record_of(table):
+    """The record a row of ``table`` belongs to: the table itself when it
+    is one, else the parent its lines cascade from."""
+    if table.name in _RECORD_NAMES:
+        return table.name, table.c.id
+    for fk in table.foreign_keys:
+        if fk.ondelete == "CASCADE" and fk.column.table.name in _RECORD_NAMES:
+            return fk.column.table.name, fk.parent
+    return table.name, table.c.id
+
+
+def records_on_job(db: Session, job_id: int) -> dict[str, int]:
+    """How many of each kind of record were made for the job, by name."""
+    found: dict[str, set] = {}
+    for table, fk in _job_keys():
+        if (
+            table.name in _CHECKED_FIRST
+            or table.name in _JOB_SETUP_TABLES
+            or fk.ondelete == "SET NULL"
+        ):
+            continue
+        record, id_col = _record_of(table)
+        ids = db.execute(select(id_col).where(fk.parent == job_id)).scalars().all()
+        if ids:
+            found.setdefault(record, set()).update(ids)
+    return {record: len(ids) for record, ids in found.items()}
+
+
+def _counted(record: str, n: int) -> str:
+    one, many = _RECORD_NAMES.get(record, ("other record", "other records"))
+    return f"{n} {one if n == 1 else many}"
+
+
+def refuse_deleting_job_with_records(db: Session, job_id: int) -> None:
+    """A job is deleted only when nothing was made for it (409 otherwise),
+    the way a class or cost code with posted lines is refused. The keys
+    from a change order, pay application or field ticket to its job say
+    CASCADE, but SQLite runs no cascade here: they stayed under the deleted
+    job's id, and the next job given that id took them over. On PostgreSQL
+    the cascade ran and left their attached files behind."""
+    counts = records_on_job(db, job_id)
+    if not counts:
+        return
+    order = list(_RECORD_NAMES)
+    parts = [
+        _counted(r, counts[r])
+        for r in sorted(counts, key=lambda r: order.index(r) if r in order else 99)
+    ]
+    listed = (
+        parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1]
+    )
+    raise HTTPException(
+        status_code=409,
+        detail=(
+            f"This job still has {listed}. Delete those first, or mark the "
+            "job inactive instead."
+        ),
+    )
+
+
+def delete_job_setup(db: Session, job_id: int) -> None:
+    """The job's own setup goes with it, and a record whose key to the job
+    says SET NULL lets go of it: SQLite runs neither rule itself. Caller
+    deletes the job and commits."""
+    for table, fk in _job_keys():
+        if table.name in _JOB_SETUP_TABLES:
+            db.execute(delete(table).where(fk.parent == job_id))
+        elif fk.ondelete == "SET NULL":
+            db.execute(
+                update(table).where(fk.parent == job_id).values({fk.parent.name: None})
+            )

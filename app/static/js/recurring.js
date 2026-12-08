@@ -3,6 +3,18 @@
  * Feature 2: Weekly/monthly/quarterly/yearly templates
  */
 const RecurringPage = {
+    // Every frequency the API takes (recurring_service.FREQUENCIES): the
+    // form offered four of the six, so a daily or twice-a-month schedule
+    // was the API's alone (2.31.14 gate, #813).
+    FREQUENCIES: [
+        ['daily', 'daily'],
+        ['weekly', 'weekly'],
+        ['semimonthly', 'semimonthly (twice a month)'],
+        ['monthly', 'monthly'],
+        ['quarterly', 'quarterly'],
+        ['yearly', 'yearly'],
+    ],
+
     async render() {
         const recs = await API.get('/recurring');
         let html = `
@@ -43,7 +55,7 @@ const RecurringPage = {
 
     async showForm(id = null) {
         const [customers, items, settings] = await Promise.all([
-            API.get('/customers?active_only=true'),
+            API.get('/customers?active_only=true&tree=1'),
             API.get('/items?active_only=true'),
             API.get('/settings'),
         ]);
@@ -62,24 +74,26 @@ const RecurringPage = {
             lines: [],
         };
         if (id) rec = await API.get(`/recurring/${id}`);
+        // the terms list (#664); each invoice's due date follows its rule
+        await PaymentTerms.load();
         const classGroup = await classFormGroupHtml(rec.class_id);
         if (rec.lines.length === 0) rec.lines = [{ item_id: '', description: '', quantity: 1, rate: 0 }];
         RecurringPage.lineCount = rec.lines.length;
 
-        const custOpts = customers.map(c => `<option value="${c.id}" ${rec.customer_id==c.id?'selected':''}>${escapeHtml(c.name)}</option>`).join('');
+        const custOpts = customers.map(c => `<option value="${c.id}" ${rec.customer_id==c.id?'selected':''}>${escapeHtml(customerLabel(c))}</option>`).join('');
         // A saved schedule keeps its customer and start date (the API edits
         // neither); sending them made every Update a 422.
         const locked = id ? 'disabled title="A saved schedule keeps its customer and start date"' : '';
 
         openModal(id ? `Edit ${T('Recurring Invoices').replace(/s$/, '')}` : `New ${T('Recurring Invoices').replace(/s$/, '')}`, `
-            <form id="rec-form" onsubmit="RecurringPage.save(event, ${id})">
+            <form id="rec-form" ${id ? `data-exempt-as-of="${escapeHtml(rec.next_due || '')}" data-exempt-job="${escapeHtml(rec.job_id == null ? '' : rec.job_id)}"` : ''} onsubmit="RecurringPage.save(event, ${id})">
                 <div class="form-grid">
                     <div class="form-group"><label>${T('Customer')} *</label>
                         <select name="customer_id" id="rec-customer-select" required ${locked} onchange="RecurringPage.customerSelected(this.value)"><option value="">Select...</option>${custOpts}</select></div>
                     <div class="form-group"><label>Frequency *</label>
                         <select name="frequency">
-                            ${['weekly','monthly','quarterly','yearly'].map(f =>
-                                `<option ${rec.frequency===f?'selected':''}>${f}</option>`).join('')}
+                            ${RecurringPage.FREQUENCIES.map(([f, words]) =>
+                                `<option value="${f}" ${rec.frequency===f?'selected':''}>${words}</option>`).join('')}
                         </select></div>
                     <div class="form-group"><label>Start Date *</label>
                         <input name="start_date" type="date" required ${locked} value="${rec.start_date}"></div>
@@ -87,12 +101,12 @@ const RecurringPage = {
                         <input name="end_date" type="date" value="${rec.end_date || ''}"></div>
                     <div class="form-group"><label>Terms</label>
                         <select name="terms" id="recurring-terms">
-                            ${['Net 15','Net 30','Net 45','Net 60','Due on Receipt'].map(t =>
-                                `<option value="${t}" ${rec.terms===t?'selected':''}>${t}</option>`).join('')}
+                            ${PaymentTerms.optionsHtml(rec.terms, null, !id || rec.payment_term_id != null)}
                         </select></div>
                     <div class="form-group"><label>HST (%)</label>
                         <input name="tax_rate" type="number" step="0.0001" value="${+((rec.tax_rate || 0) * 100).toFixed(4)}" oninput="RecurringPage.recalc()"></div>
                     ${classGroup}
+                    ${id ? `<div class="form-group"><label style="font-weight:normal"><input type="checkbox" name="is_active" ${rec.is_active !== false ? 'checked' : ''}> Active</label></div>` : ''}
                 </div>
                 <h3 style="margin:12px 0 8px;font-size:14px;">Line Items</h3>
                 <table class="line-items-table">
@@ -114,19 +128,19 @@ const RecurringPage = {
                     <button type="submit" class="btn btn-primary">${id ? 'Update' : 'Create'}</button>
                 </div>
             </form>`);
+        typeof LineOrder !== 'undefined' && LineOrder.attach('#rec-lines', { add: () => RecurringPage.addLine(), changed: () => RecurringPage.recalc() });
         if (!id && rec.customer_id) RecurringPage.customerSelected(rec.customer_id);
         RecurringPage.recalc();
     },
 
     // One schedule line, priced from the item the way an invoice line is.
     lineRowHtml(idx, line) {
-        const opts = RecurringPage._items.map(it => `<option value="${it.id}" ${line.item_id==it.id?'selected':''}>${escapeHtml(it.name)}</option>`).join('');
         return `<tr data-recline="${idx}">
-                <td><select class="line-item" onchange="RecurringPage.itemSelected(${idx})"><option value="">--</option>${opts}</select></td>
+                <td><select class="line-item" onchange="RecurringPage.itemSelected(${idx})">${ItemQuickAdd.options(RecurringPage._items, line.item_id)}</select></td>
                 <td><input class="line-desc" value="${escapeHtml(line.description || '')}"></td>
                 <td><input class="line-qty" type="number" step="0.0001" value="${line.quantity || 1}" oninput="RecurringPage.recalc()"></td>
-                <td><input class="line-rate" type="number" step="0.0001" min="0" value="${Number(line.rate) || 0}" oninput="RecurringPage.recalc()"></td>
-                <td style="text-align:center"><input type="checkbox" class="line-taxable" title="Sales tax applies to this line" ${line.is_taxable === false ? '' : 'checked'} onchange="RecurringPage.recalc()"></td>
+                <td><input class="line-rate money" type="number" step="0.0001" min="0" value="${Number(line.rate) || 0}" oninput="RecurringPage.recalc()"></td>
+                <td style="text-align:center"><input type="checkbox" class="line-taxable" title="Sales tax applies to this line" ${TaxDefault.checked(line)} onchange="RecurringPage.recalc()"></td>
                 <td class="col-amount line-amount">$0.00</td>
                 <td><button type="button" class="btn btn-sm btn-danger" aria-label="Remove line" onclick="RecurringPage.removeLine(${idx})">X</button></td>
             </tr>`;
@@ -136,7 +150,7 @@ const RecurringPage = {
         const customer = RecurringPage._customers.find(c => c.id == customerId);
         const termsField = $('#recurring-terms');
         if (customer && termsField && customer.terms) {
-            termsField.value = customer.terms;
+            PaymentTerms.choose(termsField, customer.terms);
         }
         RecurringPage.recalc();
     },
@@ -149,13 +163,14 @@ const RecurringPage = {
 
     removeLine(idx) {
         const row = $(`[data-recline="${idx}"]`);
-        if (row) row.remove();
-        RecurringPage.recalc();
+        // the shared Remove line: names follow, and the keyboard stays on the form
+        if (!row || !LineOrder.removeLine(row, () => RecurringPage.recalc())) RecurringPage.recalc();
     },
 
     itemSelected(idx) {
         const row = $(`[data-recline="${idx}"]`);
-        if (row && SalesLines.fillFromItem(row, RecurringPage._items)) RecurringPage.recalc();
+        if (row && ItemQuickAdd.selected(row.querySelector('.line-item'), RecurringPage._items, () => RecurringPage.itemSelected(idx))) return;
+        if (row && SalesLines.fillFromItem(row, RecurringPage._items, { allowNegative: false })) RecurringPage.recalc();
     },
 
     recalc() {
@@ -171,7 +186,7 @@ const RecurringPage = {
         const lines = [];
         $$('#rec-lines tr').forEach((row, i) => {
             lines.push({
-                item_id: row.querySelector('.line-item')?.value ? parseInt(row.querySelector('.line-item').value) : null,
+                item_id: ItemQuickAdd.itemId(row.querySelector('.line-item')),
                 description: row.querySelector('.line-desc')?.value || '',
                 quantity: parseFloat(row.querySelector('.line-qty')?.value) || 1,
                 is_taxable: row.querySelector('.line-taxable') ? row.querySelector('.line-taxable').checked : null,
@@ -179,26 +194,41 @@ const RecurringPage = {
                 line_order: i,
             });
         });
+        // the terms text, and the id of the list entry when one is picked, so
+        // a list pick whose name matches legacy text ties the schedule (#665)
+        const termSel = PaymentTerms.selection(form.terms);
         const data = {
             frequency: form.frequency.value,
             end_date: form.end_date.value || null,
-            terms: form.terms.value,
+            terms: termSel.terms,
+            payment_term_id: termSel.payment_term_id,
             tax_rate: (parseFloat(form.tax_rate.value) || 0) / 100,
             notes: form.notes.value || null,
             class_id: classIdFromForm(form),
             lines,
         };
+        // Active pauses a schedule that has made invoices (it cannot be deleted);
+        // an End Date stops it for good. Re-ticking Active skips the missed
+        // periods rather than back-dating them.
+        if (id) data.is_active = form.is_active.checked;
         if (!id) {
             data.customer_id = parseInt(form.customer_id.value);
             data.start_date = form.start_date.value;
         }
+        if (!ZeroTotal.ask('Recurring ' + T('Invoice'), RecurringPage.recalc().total)) return;
         if (!(await ClassWarn.ok(form))) return;
         try {
             if (id) { await API.put(`/recurring/${id}`, data); toast('Recurring updated'); }
             else { await API.post('/recurring', data); toast('Recurring created'); }
             closeModal();
-            App.navigate('#/recurring');
+            App.navigate(RecurringPage.backTo());
         } catch (err) { toast(err.message, 'error'); }
+    },
+
+    // The list to return to: the Memorized transactions page when the form
+    // was opened from there (#605), else this page.
+    backTo() {
+        return location.hash.startsWith('#/memorized') ? '#/memorized' : '#/recurring';
     },
 
     async del(id) {
@@ -206,7 +236,7 @@ const RecurringPage = {
         try {
             await API.del(`/recurring/${id}`);
             toast('Deleted');
-            App.navigate('#/recurring');
+            App.navigate(RecurringPage.backTo());
         } catch (err) { toast(err.message, 'error'); }
     },
 

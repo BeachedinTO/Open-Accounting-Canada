@@ -25,7 +25,14 @@ const BatchPaymentsPage = {
             byCustomer[cname].push(inv);
         }
 
-        const acctOpts = accounts.map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('');
+        // A blank Deposit To posts to Undeposited Funds (1200): the first
+        // option names it, so the account itself is not listed again (#709).
+        const isUndeposited = a => a.is_control && a.account_number === '1200';
+        const blankDeposit = accounts.some(isUndeposited) ? 'Undeposited Funds (deposit later)' : '--';
+        // a new batch takes no account deactivated in the chart (#741)
+        const usable = typeof DepositAccounts !== 'undefined' ? DepositAccounts.active(accounts) : accounts;
+        const acctOpts = usable.filter(a => !isUndeposited(a))
+            .map(a => `<option value="${a.id}">${escapeHtml(a.name)}</option>`).join('');
 
         let html = `
             <div class="page-header">
@@ -36,7 +43,7 @@ const BatchPaymentsPage = {
                     <div class="form-group"><label>Payment Date *</label>
                         <input name="date" type="date" required value="${todayISO()}"></div>
                     <div class="form-group"><label>Deposit To</label>
-                        <select name="deposit_to_account_id"><option value="">Undeposited Funds</option>${acctOpts}</select></div>
+                        <select name="deposit_to_account_id"><option value=""${blankDeposit === '--' ? '' : ' data-choice'}>${blankDeposit}</option>${acctOpts}</select></div>
                     <div class="form-group"><label>Method</label>
                         <select name="method">
                             <option value="check">Cheque</option><option value="cash">Cash</option>
@@ -55,12 +62,12 @@ const BatchPaymentsPage = {
                 html += `<tr style="background:var(--toolbar-bg);"><td colspan="6" style="font-weight:700;font-size:11px;padding:3px 10px;">${escapeHtml(cname)}</td></tr>`;
                 for (const inv of invs) {
                     html += `<tr>
-                        <td><input type="checkbox" class="batch-check" data-inv="${inv.id}" data-cust="${inv.customer_id}" data-bal="${inv.balance_due}" aria-label="Pay ${T('invoice')} ${escapeHtml(inv.invoice_number)}"></td>
+                        <td><input type="checkbox" class="batch-check" data-inv="${inv.id}" data-cust="${inv.customer_id}" data-bal="${inv.balance_due}" aria-label="Pay ${invoiceDocName(inv).toLowerCase()} ${escapeHtml(inv.invoice_number)}"></td>
                         <td><strong>${escapeHtml(inv.invoice_number)}</strong></td>
                         <td>${escapeHtml(cname)}</td>
                         <td>${formatDate(inv.due_date)}</td>
                         <td class="amount">${formatCurrency(inv.balance_due)}</td>
-                        <td><input type="number" step="0.01" class="batch-amt" data-inv="${inv.id}" data-cust="${inv.customer_id}" value="0" style="width:80px;"></td>
+                        <td><input type="number" step="0.01" class="batch-amt money" data-inv="${inv.id}" data-cust="${inv.customer_id}" value="0" style="width:80px;"></td>
                     </tr>`;
                 }
             }
@@ -112,6 +119,7 @@ const BatchPaymentsPage = {
         });
         if (allocations.length === 0) { toast('Enter payment amounts', 'error'); return; }
 
+        if (!(await TxnWarn.ok(form))) return;
         try {
             const result = await API.post('/batch-payments', {
                 date: form.date.value,
@@ -120,7 +128,7 @@ const BatchPaymentsPage = {
                 reference: form.reference.value || null,
                 allocations,
             });
-            toast(`${result.payments_created} payment(s) created`);
+            toastPosted(`${result.payments_created} payment(s) created`);
             App.navigate('#/batch-payments');
         } catch (err) { toast(err.message, 'error'); }
     },

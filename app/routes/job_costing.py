@@ -8,9 +8,11 @@ from decimal import Decimal
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, object_session
 
+from app.services.terminology import said
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.models.accounts import Account, AccountType
 from app.models.cost_codes import CostCode
 from app.models.job_costing import CostType, Equipment, JobCost, JobCostLine
@@ -26,7 +28,10 @@ from app.schemas.job_costing import (
     JobCostCreate,
     JobCostLineResponse,
     JobCostResponse,
+    JobCostReversesOn,
 )
+from app.services import accrued_job_costs
+from app.services.journal_controls import JOB_COST, refuse_control_line
 from app.services.closing_date import check_closing_date
 from app.services.job_costing import (
     allocate_cost,
@@ -62,8 +67,8 @@ def _account_or_404(db: Session, account_id: Optional[int]):
 
 @cost_types_router.get("", response_model=list[CostTypeResponse])
 def list_cost_types(include_inactive: bool = False, db: Session = Depends(get_db)):
-    ensure_default_cost_types(db)
-    db.commit()
+    # the company's own: the migration and the first write seed the five
+    # starting types, a read never does (#662)
     q = db.query(CostType)
     if not include_inactive:
         q = q.filter(CostType.is_active.is_(True))
@@ -77,7 +82,7 @@ def create_cost_type(data: CostTypeCreate, db: Session = Depends(get_db)):
     ensure_default_cost_types(db)
     if db.query(CostType).filter(CostType.code == data.code).first():
         raise HTTPException(
-            status_code=409, detail=f"Cost type '{data.code}' already exists"
+            status_code=409, detail=said("Cost type '{}' already exists", data.code)
         )
     for f in ("default_account_id", "offset_account_id", "burden_offset_account_id"):
         _account_or_404(db, getattr(data, f))
@@ -93,7 +98,7 @@ def update_cost_type(type_id: int, data: CostTypeUpdate, db: Session = Depends(g
     row = db.get(CostType, type_id)
     if not row:
         raise HTTPException(status_code=404, detail="Cost type not found")
-    changes = data.model_dump(exclude_unset=True)
+    changes = reject_null_updates(CostType, data.model_dump(exclude_unset=True))
     for f in ("default_account_id", "offset_account_id", "burden_offset_account_id"):
         if f in changes:
             _account_or_404(db, changes[f])
@@ -247,7 +252,7 @@ def update_equipment(eq_id: int, data: EquipmentUpdate, db: Session = Depends(ge
     row = db.get(Equipment, eq_id)
     if not row:
         raise HTTPException(status_code=404, detail="Equipment not found")
-    changes = data.model_dump(exclude_unset=True)
+    changes = reject_null_updates(Equipment, data.model_dump(exclude_unset=True))
     if "recovery_account_id" in changes:
         _account_or_404(db, changes["recovery_account_id"])
     for k, v in changes.items():
@@ -290,6 +295,13 @@ def _jc_response(jc: JobCost) -> JobCostResponse:
         lr.debit_account_name = ln.debit_account.name if ln.debit_account else None
         lr.credit_account_name = ln.credit_account.name if ln.credit_account else None
         data.lines.append(lr)
+    # an accrual (#897): what it put on 2010 and when it reverses
+    db = object_session(jc)
+    if db is not None:
+        data.accrued = accrued_job_costs.accrued_amount(
+            jc, accrued_job_costs.account_id(db)
+        )
+    data.reversed_on = accrued_job_costs.reversal_date(jc)
     return data
 
 
@@ -301,7 +313,13 @@ def _jc_get(db: Session, jc_id: int) -> JobCost:
         .first()
     )
     if not jc:
-        raise HTTPException(status_code=404, detail="Job cost entry not found")
+        from app.services.terminology import AsWritten, terms_from_db
+
+        # sentence case on a nonprofit too: "Grant cost entry not found"
+        raise HTTPException(
+            status_code=404,
+            detail=AsWritten(f"{terms_from_db(db)('Job')} cost entry not found"),
+        )
     return jc
 
 
@@ -371,8 +389,13 @@ def create_job_cost(data: JobCostCreate, db: Session = Depends(get_db)):
         )
         if ctype not in types:
             raise HTTPException(
-                status_code=422, detail=f"Line {i + 1}: unknown cost type '{ctype}'"
+                status_code=422,
+                detail=said("Line {}: unknown cost type '{}'", i + 1, ctype),
             )
+        credit_account_id = ln.credit_account_id
+        if ln.accrue:
+            # the offset is 2010 Accrued Job Costs, made on first use (#897)
+            credit_account_id = accrued_job_costs.ensure_account(db)
         try:
             debit, credit = resolve_line_accounts(
                 db,
@@ -380,12 +403,15 @@ def create_job_cost(data: JobCostCreate, db: Session = Depends(get_db)):
                 code,
                 ctype,
                 ln.debit_account_id,
-                ln.credit_account_id,
+                credit_account_id,
                 is_burden=ln.is_burden,
                 equipment=equipment,
             )
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=f"Line {i + 1}: {exc}")
+        # A/P holds bills, A/R invoices: neither takes a job cost line (#897)
+        for acct_id in (debit, credit):
+            refuse_control_line(db, db.get(Account, acct_id), i + 1, JOB_COST)
         rate = ln.rate
         if equipment and (rate is None or rate == 0):
             rate = Decimal(str(equipment.hourly_rate))
@@ -420,6 +446,9 @@ def create_job_cost(data: JobCostCreate, db: Session = Depends(get_db)):
     db.flush()
     try:
         post_job_cost(db, jc)
+        accrued_job_costs.settle_reverses_on(
+            db, jc, "reverses_on" in data.model_fields_set, data.reverses_on
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     db.commit()
@@ -437,6 +466,9 @@ def allocate(data: AllocationCreate, db: Session = Depends(get_db)):
     explicit = (
         {t.job_id: t.weight for t in data.targets} if data.method == "percent" else None
     )
+    credit_account_id = data.credit_account_id
+    if data.accrue:
+        credit_account_id = accrued_job_costs.ensure_account(db)
     try:
         jc = allocate_cost(
             db,
@@ -447,11 +479,15 @@ def allocate(data: AllocationCreate, db: Session = Depends(get_db)):
             cost_code_id=data.cost_code_id,
             cost_type=data.cost_type,
             debit_account_id=data.debit_account_id,
-            credit_account_id=data.credit_account_id,
+            credit_account_id=credit_account_id,
             memo=data.memo,
             start_date=data.start_date,
             end_date=data.end_date,
             explicit=explicit,
+            refuse_controls=True,
+        )
+        accrued_job_costs.settle_reverses_on(
+            db, jc, "reverses_on" in data.model_fields_set, data.reverses_on
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
@@ -459,9 +495,50 @@ def allocate(data: AllocationCreate, db: Session = Depends(get_db)):
     return _jc_response(_jc_get(db, jc.id))
 
 
+@job_costs_router.put("/{jc_id}/reverses-on", response_model=JobCostResponse)
+def set_reverses_on(jc_id: int, data: JobCostReversesOn, db: Session = Depends(get_db)):
+    """Move or clear an accrual's Reverses on date (#897) before it reverses.
+    Null leaves the accrual open until a date is set again."""
+    jc = _jc_get(db, jc_id)
+    if jc.status == "void":
+        raise HTTPException(
+            status_code=409, detail=f"{jc.number} is void; it does not reverse."
+        )
+    if not accrued_job_costs.is_accrual(db, jc):
+        raise HTTPException(
+            status_code=422,
+            detail=said("{} credits nothing to ", jc.number)
+            + accrued_job_costs.account_words(db)
+            + ", so it has no reversal date.",
+        )
+    if jc.reversal_transaction_id:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{jc.number} already reversed on "
+            f"{accrued_job_costs.reversal_date(jc).isoformat()}. Void the entry "
+            "and enter it again to change it.",
+        )
+    if data.reverses_on is not None:
+        check_closing_date(db, data.reverses_on)
+    try:
+        accrued_job_costs.check_reverses_on(jc, data.reverses_on)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    jc.reverses_on = data.reverses_on
+    db.commit()
+    return _jc_response(_jc_get(db, jc.id))
+
+
 @job_costs_router.post("/{jc_id}/void", response_model=JobCostResponse)
 def void(jc_id: int, db: Session = Depends(get_db)):
     jc = _jc_get(db, jc_id)
+    if jc.source == "material_slip":
+        # The slip moved stock as well; its own void puts both back.
+        raise HTTPException(
+            status_code=409,
+            detail=f"{jc.memo or 'A material slip'} posted this entry. Void the "
+            "slip on the job's Field tickets tab, which puts the stock back too.",
+        )
     check_closing_date(db, jc.date)
     try:
         void_job_cost(db, jc)

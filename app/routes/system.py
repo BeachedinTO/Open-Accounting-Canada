@@ -3,8 +3,8 @@
 #
 # /api/system tells the frontend what it's running (version, desktop mode);
 # /api/system/update-check compares against the published latest.json on
-# dl.slowbookspro.com on desktop installs, unless the operator turns it off
-# with SLOWBOOKS_UPDATE_CHECK=0.
+# dl.slowbookspro.com on desktop installs. There is no setting that turns
+# it off: an install that never asks never learns of the next release.
 #
 # The check is proxied through the backend (not fetched from the browser)
 # so the manifest host needs no CORS relationship with the app, and it is
@@ -13,12 +13,14 @@
 # ============================================================================
 
 import os
+import platform
+import sys
 import time
 
 import httpx
 from fastapi import APIRouter
 
-from app import __version__
+from app import __version__, build_info
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
@@ -36,10 +38,8 @@ def _is_desktop() -> bool:
     return os.environ.get("SLOWBOOKS_DESKTOP") == "1"
 
 
-_OFF = ("0", "false", "no", "off")
-
-
 def _update_check_enabled() -> bool:
+<<<<<<< HEAD
     """bsq: off. Open Accounting Canada is a fork: SlowBooks Pro's update
     check would offer SlowBooks Pro's own installer, which is not this
     program (and the request tells dl.slowbookspro.com the install's IP
@@ -47,6 +47,11 @@ def _update_check_enabled() -> bool:
     SLOWBOOKS_UPDATE_CHECK=1 in .env turns the original check back on."""
     setting = os.environ.get("SLOWBOOKS_UPDATE_CHECK", "0").strip().lower()
     return _is_desktop() and setting not in _OFF
+=======
+    """On for every desktop install, so an install on an old version hears
+    about the new one. No setting turns it off."""
+    return _is_desktop()
+>>>>>>> v2.32.3
 
 
 def _is_server_mode() -> bool:
@@ -72,10 +77,34 @@ def is_newer(remote: str, local: str) -> bool:
     return _parse(remote) > _parse(local)
 
 
+def _this_macos() -> str:
+    """The running macOS version ("15.1"), or "" anywhere else."""
+    if sys.platform != "darwin":
+        return ""
+    return platform.mac_ver()[0] or ""
+
+
+def runs_here(data: dict) -> bool:
+    """Whether the published release can run on this machine. latest.json
+    may name the lowest macOS it runs on (`macos_minimum`); a Mac below it
+    is not offered an update it could not open. Anywhere else, or with no
+    minimum named, every release runs."""
+    minimum = str(data.get("macos_minimum", "") or "").strip()
+    here = _this_macos()
+    if not minimum or not here:
+        return True
+    return _parse(here) >= _parse(minimum)
+
+
 @router.get("")
 async def system_info():
+    # The build identity (#816): About shows <version>+<sha>, the same
+    # string the smoke test and Contact support's diagnostics carry.
+    sha = build_info.build_sha()
     return {
         "version": __version__,
+        "commit": sha,
+        "build_version": build_info.version_string(__version__, sha or ""),
         "desktop": _is_desktop(),
         "server_mode": _is_server_mode(),
         "update_check_enabled": _update_check_enabled(),
@@ -84,8 +113,8 @@ async def system_info():
 
 @router.get("/update-check")
 async def update_check():
-    # Guard the network sink as well as the UI: a direct API request must
-    # never turn an installation with default settings into an update ping.
+    # Only a desktop install asks; the browser-only development server
+    # never makes the request, whichever way it is reached.
     if not _update_check_enabled():
         return _NO_UPDATE
 
@@ -104,7 +133,12 @@ async def update_check():
             data = resp.json()
         remote = str(data.get("version", "")).strip()
         download_url = str(data.get("download_url", "")).strip()
-        if remote and download_url and is_newer(remote, __version__):
+        if (
+            remote
+            and download_url
+            and is_newer(remote, __version__)
+            and runs_here(data)
+        ):
             result = {
                 "update_available": True,
                 "latest_version": remote,

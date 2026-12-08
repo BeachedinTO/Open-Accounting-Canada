@@ -5,16 +5,28 @@
 const PayrollPage = {
     showAll() { PayrollPage._showAll = true; App.navigate(location.hash); },
 
+    // An S corporation (#488 / #557): the owner's pay is W-2 wages here,
+    // before any distribution; the sentence is TaxPage's, shown once.
+    _sCorpNote() {
+        const entity = (typeof App !== 'undefined' && App.settings && App.settings.entity) || {};
+        if (entity.return_form !== 'Form 1120-S' || typeof TaxPage === 'undefined') return '';
+        return `<div style="font-size:10px;color:var(--text-muted);margin-bottom:12px;">${escapeHtml(TaxPage.S_CORP_NOTE)}</div>`;
+    },
+
     async render() {
         const { rows: runs, note: capNote } = await listRows(PayrollPage, '/payroll', 'PayrollPage.showAll()', 'pay runs', 200);
         let html = `
             <div class="page-header">
                 <h2>Payroll</h2>
-                <button class="btn btn-primary" onclick="PayrollPage.showRunForm()">+ New Pay Run</button>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+                    <a href="/api/payroll/opening-ytd/template" download style="font-size:12px">Opening balance template</a>
+                    <button class="btn btn-secondary" onclick="PayrollPage.showOpeningImport()">Import opening balances</button>
+                    <button class="btn btn-primary" onclick="PayrollPage.showRunForm()">+ New Pay Run</button>
+                </div>
             </div>${capNote}
             <div style="background:#fef3c7;border:1px solid #fbbf24;padding:6px 10px;margin-bottom:12px;font-size:10px;color:#92400e;">
                 <strong>Disclaimer:</strong> Tax calculations are approximate. Verify with a tax professional before filing.
-            </div>`;
+            </div>${PayrollPage._sCorpNote()}`;
 
         if (runs.length === 0) {
             html += '<div class="empty-state"><p>No payroll runs yet</p></div>';
@@ -26,19 +38,109 @@ const PayrollPage = {
                 html += `<tr>
                     <td>${formatDate(r.period_start)} - ${formatDate(r.period_end)}</td>
                     <td>${formatDate(r.pay_date)}</td>
-                    <td>${statusBadge(r.status)}</td>
+                    <td>${statusBadge(r.status)}${r.status === 'draft' && r.stale_reason
+                        ? ` <span style="color:var(--text-warning);font-size:11px" title="${escapeHtml(r.stale_reason)}">figured before its year-to-date changed: process as figured, or discard it</span>` : ''}${r.warnings && r.warnings.length
+                        ? ` <span style="color:var(--text-warning);font-size:11px" title="${escapeHtml(r.warnings.join(' '))}">figured with another year's tables</span>` : ''}</td>
                     <td class="amount">${formatCurrency(r.total_gross)}</td>
                     <td class="amount">${formatCurrency(r.total_taxes)}</td>
                     <td class="amount">${formatCurrency(r.total_net)}</td>
                     <td class="actions">
                         <button class="btn btn-sm btn-secondary" onclick="PayrollPage.view(${r.id})">View</button>
-                        ${r.status === 'draft' ? `<button class="btn btn-sm btn-primary" onclick="PayrollPage.process(${r.id})">Process</button>` : ''}
+                        ${r.status === 'draft' ? `<button class="btn btn-sm btn-primary" onclick="PayrollPage.process(${r.id})">Process</button>
+                        <button class="btn btn-sm btn-danger" onclick="PayrollPage.discard(${r.id})" title="Delete this draft and its stubs, and undo what creating it changed">Discard draft</button>` : ''}
+                        ${r.status === 'processed' ? `<button class="btn btn-sm btn-secondary" data-destructive onclick="PayrollPage.void(${r.id})">Void</button>` : ''}
                     </td>
                 </tr>`;
             }
             html += '</tbody></table></div>';
         }
         return html;
+    },
+
+    // ---- Opening YTD import (#433) ----------------------------------------
+    // Every employee's opening balance from one CSV, the template. A dry
+    // run first shows the plan (rows, notes, errors); Apply posts the same
+    // file again.
+    showOpeningImport() {
+        openModal('Import opening balances', `
+            <form onsubmit="PayrollPage.previewOpeningImport(event)">
+                <div class="form-group"><label>File ${hint(`What each employee was paid this year before the first SlowBooks pay run: the
+                    <a href="/api/payroll/opening-ytd/template" download>SlowBooks template</a>
+                    (one row per employee; a second state on a row with only the state columns).
+                    No journal entry is made.`, 'File')}</label>
+                    <input type="file" name="file" accept=".csv,.txt" required></div>
+                <div class="form-group"><label>Reason (only to correct an employee whose balance is locked by a processed pay run)</label>
+                    <input name="reason" maxlength="300"></div>
+                <div id="opening-import-preview"></div>
+                <div class="form-actions">
+                    <button type="button" class="btn btn-secondary" onclick="closeModal()">Cancel</button>
+                    <button type="submit" class="btn btn-primary">Preview</button>
+                    <button type="button" class="btn btn-primary" id="opening-import-apply" hidden
+                        onclick="PayrollPage.applyOpeningImport()">Apply</button>
+                </div>
+            </form>`);
+    },
+
+    async _postOpeningImport(form, dryRun) {
+        const fd = new FormData();
+        fd.append('file', form.file.files[0]);
+        const q = new URLSearchParams({ dry_run: dryRun ? '1' : '0' });
+        if (form.reason.value.trim()) q.append('reason', form.reason.value.trim());
+        const resp = await fetch(`/api/payroll/opening-ytd/import?${q.toString()}`,
+            { method: 'POST', body: fd, headers: { 'X-Slowbooks-Desktop': '1' } });
+        if (!resp.ok) throw new Error(await API.responseError(resp, 'Import failed'));
+        return resp.json();
+    },
+
+    _renderOpeningPlan(plan) {
+        const label = { create: 'Create', replace: 'Replace', error: 'Error' };
+        const rows = plan.rows.map(r => `<tr>
+            <td>${label[r.action] || escapeHtml(r.action)}</td>
+            <td>${escapeHtml(r.employee || '')}</td>
+            <td>${escapeHtml(r.as_of || '')}</td>
+            <td class="amount">${formatCurrency(r.gross)}</td>
+            <td class="amount">${formatCurrency(r.federal_tax)}</td>
+            <td class="amount">${formatCurrency(r.net)}</td>
+            <td style="font-size:11px;color:${r.action === 'error' ? 'var(--danger)' : 'var(--text-muted)'};">${escapeHtml(r.note || '')}</td>
+        </tr>`).join('');
+        const errs = [...(plan.errors || []), ...(plan.warnings || [])].map(x => `<li>${escapeHtml(x)}</li>`).join('');
+        const c = plan.counts || {};
+        return `
+            <p style="margin:8px 0;"><strong>${c.create || 0} to create, ${c.replace || 0} to replace, ${c.error || 0} with errors.</strong>
+            ${plan.dry_run ? 'Nothing has been written yet.' : `${plan.applied} written.`}</p>
+            ${errs ? `<ul style="color:var(--danger);font-size:11px;margin:0 0 8px 16px;">${errs}</ul>` : ''}
+            <div class="table-container" style="max-height:320px;overflow:auto;"><table>
+                <thead><tr><th scope="col">Action</th><th scope="col">Employee</th><th scope="col">As of</th><th scope="col" class="amount">Gross</th><th scope="col" class="amount">Federal</th><th scope="col" class="amount">Net</th><th scope="col">Note</th></tr></thead>
+                <tbody>${rows}</tbody></table></div>`;
+    },
+
+    async previewOpeningImport(e) {
+        e.preventDefault();
+        const form = e.target;
+        PayrollPage._openingImportForm = form;
+        const box = $('#opening-import-preview');
+        box.innerHTML = '<p class="hint">Reading the file…</p>';
+        try {
+            const plan = await PayrollPage._postOpeningImport(form, true);
+            box.innerHTML = PayrollPage._renderOpeningPlan(plan);
+            const writes = (plan.counts.create || 0) + (plan.counts.replace || 0);
+            const apply = $('#opening-import-apply');
+            apply.hidden = writes === 0 || (plan.errors || []).length > 0;
+            apply.textContent = `Apply ${writes} opening balance${writes === 1 ? '' : 's'}`;
+        } catch (err) {
+            box.innerHTML = `<p style="color:var(--danger);">${escapeHtml(err.message)}</p>`;
+        }
+    },
+
+    async applyOpeningImport() {
+        const form = PayrollPage._openingImportForm;
+        if (!form) return;
+        try {
+            const plan = await PayrollPage._postOpeningImport(form, false);
+            $('#opening-import-preview').innerHTML = PayrollPage._renderOpeningPlan(plan);
+            $('#opening-import-apply').hidden = true;
+            toast(`${plan.applied} opening balance${plan.applied === 1 ? '' : 's'} imported`);
+        } catch (err) { toast(err.message, 'error'); }
     },
 
     async showRunForm() {
@@ -147,10 +249,11 @@ const PayrollPage = {
             toast('Pay run created');
             closeModal();
             App.navigate('#/payroll');
-            // Time left unapproved in the period was not paid; a toast is
+            // Time left unapproved in the period was not paid, or the pay
+            // date's year has no Social Security wage base here; a toast is
             // gone before it can be read, so this waits to be closed.
             if (run.warnings && run.warnings.length) {
-                openModal('Pay run created: some time was not paid', `
+                openModal('Pay run created: read this before processing', `
                     <ul>${run.warnings.map(w => `<li>${escapeHtml(w)}</li>`).join('')}</ul>
                     <div class="form-actions"><button class="btn btn-primary" onclick="closeModal()">OK</button></div>`);
             }
@@ -180,6 +283,10 @@ const PayrollPage = {
         // to the first Stub PDF, with no name in sight (2.18.0 gate, macbase1
         // NEW-3).
         const who = (s) => s.employee_name || `Employee ${s.employee_id}`;
+        // the run's own sentences (which paid-leave employer share applied
+        // by the setting, #825) are said once above, not again per stub
+        const runNotes = new Set(run.notes || []);
+        const stubNotes = (r) => r.stubs.flatMap(s => (s.notes || []).filter(n => !runNotes.has(n)).map(n => [s, n]));
         let rows = run.stubs.map(s => `
             <tr>
                 <td>${escapeHtml(who(s))}</td>
@@ -194,6 +301,7 @@ const PayrollPage = {
                 <td class="amount">${formatCurrency((s.pretax_deductions || 0) + (s.posttax_deductions || 0))}</td>
                 ${anyReimb ? `<td class="amount">${formatCurrency(s.reimbursements || 0)}</td>` : ''}
                 <td class="amount" style="font-weight:700;">${formatCurrency(s.net_pay)}</td>
+                <td>${s.direct_deposit ? 'Direct deposit' : 'Check'}</td>
                 <td class="actions"><button class="btn btn-sm btn-secondary" aria-label="${escapeHtml(`Stub PDF — ${who(s)}`)}" title="Printable pay stub (PDF)" onclick="window.open('/api/payroll/${run.id}/paystub/${s.id}','_blank')">Stub PDF — ${escapeHtml(who(s))}</button></td>
             </tr>`).join('');
 
@@ -201,35 +309,132 @@ const PayrollPage = {
             <div class="table-container table-container--scroll"><table class="pay-run-table">
                 <thead><tr><th scope="col">Employee</th><th scope="col" class="amount">Hours</th><th scope="col" class="amount">Gross</th>
                 <th scope="col" class="amount">Fed</th><th scope="col" class="amount">State</th><th scope="col" class="amount">SS</th>
-                <th scope="col" class="amount">Med</th><th scope="col" class="amount">Other</th><th scope="col">Benefits (EE, +ER)</th><th scope="col" class="amount">Deductions</th>${anyReimb ? '<th scope="col" class="amount">+ Reimb.</th>' : ''}<th scope="col" class="amount">Net</th><th scope="col">Stub</th></tr></thead>
+                <th scope="col" class="amount">Med</th><th scope="col" class="amount">Other ${hint(`Other: state taxes withheld besides income tax (disability, family leave, transit) and garnishments. Gross − Fed − State − SS − Med − Other − Deductions${anyReimb ? ' + Reimb.' : ''} = Net.`, 'Other')}</th><th scope="col">Benefits (EE, +ER)</th><th scope="col" class="amount">Deductions</th>${anyReimb ? '<th scope="col" class="amount">+ Reimb.</th>' : ''}<th scope="col" class="amount">Net</th><th scope="col">Paid by</th><th scope="col">Stub</th></tr></thead>
                 <tbody>${rows}</tbody>
             </table></div>
-            <p style="font-size:11px;color:var(--gray-500);margin:4px 0 8px;">Other: state taxes withheld besides income tax (disability, family leave, transit) and garnishments. Gross − Fed − State − SS − Med − Other − Deductions${anyReimb ? ' + Reimb.' : ''} = Net.</p>
             <div class="invoice-totals">
                 <div class="total-row"><span class="label">Total Gross</span><span class="value">${formatCurrency(run.total_gross)}</span></div>
                 <div class="total-row"><span class="label">Total Taxes</span><span class="value">${formatCurrency(run.total_taxes)}</span></div>
                 <div class="total-row"><span class="label">Employer Taxes</span><span class="value">${formatCurrency(run.total_employer_taxes)}</span></div>
                 <div class="total-row"><span class="label">Employer Benefits</span><span class="value">${formatCurrency(run.total_employer_benefits || 0)}</span></div>
                 <div class="total-row grand-total"><span class="label">Total Net</span><span class="value">${formatCurrency(run.total_net)}</span></div>
-                ${run.burden_job_cost_id ? `<div class="total-row"><span class="label">Labor burden distributed</span><span class="value"><a href="#/job-costs">Job cost entry #${run.burden_job_cost_id}</a></span></div>` : ''}
+                ${run.burden_job_cost_id ? `<div class="total-row"><span class="label">Labor burden distributed</span><span class="value"><a href="#/job-costs">${T('Job')} cost entry #${run.burden_job_cost_id}</a></span></div>` : ''}
             </div>
+            ${PayrollPage._directDepositNote(run)}
+            ${run.warnings && run.warnings.length ? `<div class="card note--caution" role="note" style="padding:10px 12px;margin:8px 0">${run.warnings.map(w => `<p style="margin:0">${escapeHtml(w)}</p>`).join('')}</div>` : ''}
+            ${(run.notes || []).length ? `<div class="card" role="note" style="padding:10px 12px;margin:8px 0">${run.notes.map(n => `<p style="margin:0">${escapeHtml(n)}</p>`).join('')}</div>` : ''}
+            ${stubNotes(run).length ? `<div class="card" role="note" style="padding:10px 12px;margin:8px 0">${stubNotes(run).map(([s, n]) => `<p style="margin:0">${escapeHtml(`${who(s)}: ${n}`)}</p>`).join('')}</div>` : ''}
             <div class="form-actions">
+                ${run.status === 'processed' && run.stubs.some(s => s.direct_deposit) ? `<button class="btn btn-primary" onclick="PayrollPage.downloadDirectDeposit(${run.id})" title="The ACH file to upload to the bank">Direct deposit file</button>` : ''}
+                ${run.status === 'processed' ? `<button class="btn btn-secondary" data-destructive onclick="PayrollPage.void(${run.id})">Void</button>` : ''}
+                ${run.status === 'draft' ? `<button class="btn btn-danger" onclick="PayrollPage.discard(${run.id})">Discard draft</button>` : ''}
                 <button class="btn btn-secondary" onclick="closeModal()">Close</button>
             </div>`, { wide: true });
     },
 
+    // Who the ACH file pays and who it does not (discussion #211): the next
+    // step after Process was a question nobody could answer from the page.
+    _directDepositNote(run) {
+        const dd = run.stubs.filter(s => s.direct_deposit).length;
+        const checks = run.stubs.length - dd;
+        if (run.status !== 'processed') {
+            return dd ? `<p style="font-size:11px;color:var(--gray-500);margin:4px 0 8px;">Once processed, the run has a direct deposit file for the ${dd === 1 ? 'employee' : `${dd} employees`} paid by direct deposit.</p>` : '';
+        }
+        if (!dd) return `<p style="font-size:11px;color:var(--gray-500);margin:4px 0 8px;">No one on this run has a direct-deposit account; pay each stub by check. Accounts are entered on the employee.</p>`;
+        return `<p style="font-size:11px;color:var(--gray-500);margin:4px 0 8px;">Direct deposit file: ${dd === 1 ? '1 employee' : `${dd} employees`}${checks ? `; ${checks === 1 ? '1 is' : `${checks} are`} paid by check` : ''}. Upload the file to the bank; the bank's details are under Settings → Direct Deposit (ACH).</p>`;
+    },
+
+    // Saves the run's ACH file. A refusal (the bank's details not set up,
+    // nobody on the run with an account) is a sentence to read, so this
+    // fetches rather than opening the address in a window.
+    async downloadDirectDeposit(id) {
+        try {
+            const res = await fetch(`/api/payroll/${id}/nacha`, { headers: { 'X-Slowbooks-Desktop': '1' } });
+            if (!res.ok) throw new Error(await API.responseError(res, 'Direct deposit file failed'));
+            const disposition = res.headers.get('Content-Disposition') || '';
+            const match = disposition.match(/filename="?([^";]+)"?/);
+            const filename = match ? match[1] : `Direct-Deposit_${id}.ach`;
+            const blob = await res.blob();
+            const desktop = window.SlowbooksDesktop;
+            if (!(desktop && await desktop.saveFile(blob, filename))) {
+                const a = document.createElement('a');
+                a.href = URL.createObjectURL(blob);
+                a.download = filename;
+                a.click();
+                setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+                toast(`Saved ${filename}`);
+            }
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
+    // Discard a draft (never a processed run): its stubs go, and what
+    // creating it changed — benefit year-to-date, loan balances, the time
+    // entries it paid — is undone.
+    async discard(id, question) {
+        if (!confirm(question || 'Discard this draft pay run? Its stubs are deleted, and the benefit year-to-date, loan balances and time entries it took are put back as they were.')) return;
+        try {
+            const res = await API.del(`/payroll/${id}`);
+            const flagged = (res && res.flagged_runs) || [];
+            toast(flagged.length
+                ? `Draft discarded. ${flagged.length === 1 ? 'A later draft was' : `${flagged.length} later drafts were`} figured while it counted and ${flagged.length === 1 ? 'is' : 'are'} flagged.`
+                : 'Draft discarded');
+            closeModal();
+            App.navigate('#/payroll');
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
     async process(id) {
         if (!confirm('Process this pay run? This will create journal entries.')) return;
-        // Net pay leaves the bank account (1000) when the run is processed;
-        // ask first if that would overdraw it, as expenses and Pay Bills do
-        // (macbase1: payroll took Checking to -$2,986.90 without a word).
+        // Net pay leaves the net pay account when the run is processed: the
+        // one chosen under Settings → Payroll Accounts (#620), 1000 Checking
+        // when none is. Ask first if that would overdraw it, as expenses and
+        // Pay Bills do (macbase1: payroll took Checking to -$2,986.90 without
+        // a word). A liability chosen there (wages paid later) is not a bank,
+        // so there is nothing to ask.
+        let stale = null;
         try {
             const run = await API.get(`/payroll/${id}`);
-            if (!(await Overdraft.confirm(null, Number(run.total_net) || 0, '1000', 'Process'))) return;
+            stale = run.stale_reason;
+            const chosen = (typeof App !== 'undefined' && App.settings && App.settings.payroll_net_pay_account_id) || '';
+            const netPayAcct = chosen ? Number(chosen) : null;
+            if (!(await Overdraft.confirm(netPayAcct, Number(run.total_net) || 0, '1000', 'Process'))) return;
         } catch (e) { /* a failed lookup never blocks processing */ }
+        // A draft figured before an employee's opening YTD changed (#433):
+        // say so, and process it as figured only when asked to; otherwise
+        // offer to discard it, so the run can be created again.
+        if (stale && !confirm(`${stale}\n\nProcess it as figured anyway?`)) {
+            PayrollPage.discard(id, 'Discard this draft instead, so the run can be created again with the new figures?');
+            return;
+        }
         try {
-            await API.post(`/payroll/${id}/process`);
-            toast('Payroll processed');
+            await (stale
+                ? API.post(`/payroll/${id}/process?acknowledge_stale=1`)
+                : API.post(`/payroll/${id}/process`));
+            toastPosted('Payroll processed');
+            App.navigate('#/payroll');
+        } catch (err) { toast(err.message, 'error'); }
+    },
+
+    // Void a processed run (#432): reverse the payroll journal entry, free
+    // the time entries, mark the stubs void. When the server needs a second
+    // look (a NACHA file was made, the run's liabilities were since paid,
+    // its quarter's 941 or year's W-2s were generated) it answers 409 with
+    // the warnings; they are shown and the void is sent again with
+    // confirm=true only if the user says so.
+    async void(id) {
+        if (!confirm('Void this pay run? The payroll journal entry is reversed, the time entries go back to approved, and the stubs are marked void.')) return;
+        try {
+            let run;
+            try {
+                run = await API.post(`/payroll/${id}/void`);
+            } catch (err) {
+                if (!(err.status === 409 && err.detail && err.detail.code === 'confirm_void')) throw err;
+                const list = (err.detail.warnings || []).map(w => '\u2022 ' + w).join('\n\n');
+                if (!confirm('Before voiding this pay run:\n\n' + list + '\n\nVoid it anyway?')) return;
+                run = await API.post(`/payroll/${id}/void`, undefined, { query: { confirm: true } });
+            }
+            toast('Pay run voided');
+            for (const w of (run.warnings || [])) toast(w, 'warning');
             App.navigate('#/payroll');
         } catch (err) { toast(err.message, 'error'); }
     },

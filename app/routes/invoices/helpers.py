@@ -3,7 +3,7 @@
 # lives in app/services/numbering.py.
 # ============================================================================
 
-from datetime import date, timedelta
+from datetime import date
 from decimal import Decimal
 import logging
 
@@ -16,12 +16,21 @@ from app.models.invoices import InvoiceStatus
 from app.models.items import Item
 from app.services.accounting import (
     compute_line_totals,
+    refuse_total_past_column,
     _q,
 )
-from app.services.terminology import document_reference
+from app.services.terminology import document_reference, said
 
 ZERO_TOTAL_CODE = "zero_total"
 CREDIT_LIMIT_CODE = "credit_limit"
+MONEY_APPLIED_CODE = "money_applied"
+# A negative price on a line whose item takes none (refuse_negative_lines).
+# The "(API: ...)" note stays in "msg"; the sentence ("message") drops it.
+NEGATIVE_LINE_REFUSAL = (
+    "Value error, a negative price is a discount, and a discount goes on an "
+    'item marked "Discount or concession"; a refund belongs on a credit memo '
+    "(API: an item whose allows_negative_price is true)"
+)
 logger = logging.getLogger(__name__)
 
 
@@ -49,6 +58,82 @@ def refuse_zero_total(total, noun: str = "invoice", action: str = "saving it") -
         raise HTTPException(status_code=400, detail=_zero_total_sentence(noun, action))
 
 
+def negative_sale_sentence(
+    lines, tax_rate, total, noun: str = "invoice", deducts: bool = False
+):
+    """Why a sales document's lines cannot be priced, as a sentence, or None
+    when they can. Two ways a discount line breaks a sale:
+
+    - the discounts come to more than the other lines, so the total is
+      below zero: an invoice can't owe the customer money;
+    - with a tax rate, a taxable discount is more than the taxable lines
+      above it, so the tax comes out below zero, and the sale's posting
+      skips a negative tax line and is out of balance.
+
+    Both ended in an unhandled DataProblem from create_journal_entry (a
+    500), or, on a negative total, in the "$0.00" question first. ``lines``
+    must carry their settled tax flags (after resolve_line_taxable or
+    taxed_copy_lines). When the discounts do not come to more than the
+    other lines, the taxable base is what is wrong, so that is said.
+
+    The base is judged by the tax it comes to, rounded to the cent: a
+    negative base whose tax rounds to $0.00 needs no tax line, so the
+    posting balances and the sale is saved as it always was.
+
+    ``deducts`` words it for an estimate's conversion, whose negative lines
+    are accepted deduct alternates, not discounts (and no refund)."""
+    total = Decimal(str(total or 0))
+    lines = list(lines)
+    subtotal, tax_amount, _ = compute_line_totals(lines, tax_rate)
+    # the document's noun is filled in as data (said()), so the error
+    # body's vocabulary swap leaves it: a nonprofit's program-fee invoice is
+    # an "invoice", its donation receipt a "donation receipt"; a business
+    # and a construction company read as before
+    if deducts:
+        # the conversion makes an invoice (a nonprofit's program-fee Invoice)
+        over = said(
+            "The accepted deduct alternates on this {} come to more "
+            "than its other lines, so the {} would be below zero.",
+            noun,
+            "invoice",
+        )
+        base = (
+            "A taxable deduct alternate is more than the taxable lines above "
+            "it. Untick Tax on the deduct alternate line, or deduct from the "
+            "taxable lines."
+        )
+    else:
+        over = said(
+            "The discounts on this {} come to more than its other lines. "
+            "A refund belongs on a credit memo.",
+            noun,
+        )
+        base = (
+            "A taxable discount is more than the taxable lines above it. Untick "
+            "Tax on the discount line, or discount the taxable lines."
+        )
+    if total < 0 and subtotal < 0:
+        return over
+    # _q gives -0.00 for a base that rounds away, and -0.00 is not < 0
+    if tax_amount < 0:
+        return base
+    if total < 0:
+        return over
+    return None
+
+
+def refuse_negative_sale(
+    lines, tax_rate, total, noun: str = "invoice", deducts: bool = False
+) -> None:
+    """Refuse, with a 422 and negative_sale_sentence, a sale whose lines
+    cannot be priced. Called right after the totals, at every place an
+    invoice is priced (create, edit, duplicate, estimate conversion, sales
+    receipt), before the zero-total question and anything is written."""
+    sentence = negative_sale_sentence(lines, tax_rate, total, noun, deducts)
+    if sentence:
+        raise HTTPException(status_code=422, detail=sentence)
+
+
 def confirm_zero_total(
     total,
     allowed: bool,
@@ -64,8 +149,11 @@ def confirm_zero_total(
     is refused with 409 and ``detail = {"code": "zero_total", "message",
     "question"}``: the page asks the question ("This invoice adds up to
     $0.00. Save it anyway?") and sends the same request again with the
-    flag. Nothing is written by the refused request."""
-    if allowed or Decimal(str(total or 0)) > 0:
+    flag. Nothing is written by the refused request.
+
+    Only a total of exactly $0.00 is asked about: one below zero is no
+    "$0.00" (refuse_negative_sale says what it is)."""
+    if allowed or Decimal(str(total or 0)) != 0:
         return
     raise HTTPException(
         status_code=409,
@@ -77,6 +165,40 @@ def confirm_zero_total(
     )
 
 
+def warn_or_refuse_oversell(db, lines, before=(), action: str = "sale") -> list[str]:
+    """A sale of more of a stock item than is on hand (#642). The sale
+    posts whatever the count is, as it always has (some businesses enter
+    the receiving bill after the sale), and the count went below zero with
+    nothing said at the point of sale. Now the sentences to carry back as
+    ``warnings`` are returned ("Widget: 2 on hand; this sale takes it to
+    -4."), one per item; an empty list when nothing is short. With
+    Settings -> inventory_refuse_oversell on, the sale is refused instead
+    with a 422 naming each item and how many short. ``before`` is the
+    invoice's stored lines on an edit, so only what the edit adds counts.
+    A vendor credit's return to the supplier is asked the same way, with
+    ``action="credit"`` ("this credit takes it to -3.", W-74). Called
+    before anything is written, so the refused request writes nothing."""
+    from app.services.inventory_hooks import oversold_items
+
+    return warn_or_refuse_shorts(db, oversold_items(db, lines, before), action)
+
+
+def warn_or_refuse_shorts(db, shorts, action: str = "sale") -> list[str]:
+    """The sentences for stock items already found short (oversold_items'
+    shape), or the 422 when Settings says to refuse. A bill's void and edit
+    find their shorts from the bill's receipts (oversold_by_reversal, W-67)
+    and say "this void" or "this edit" in place of "this sale"; the refusal
+    says what to do about that one."""
+    from app.services.inventory_hooks import oversell_refusal, oversell_warning
+    from app.services.settings_service import refuse_oversell
+
+    if not shorts:
+        return []
+    if refuse_oversell(db):
+        raise HTTPException(status_code=422, detail=oversell_refusal(shorts, action))
+    return [oversell_warning(s, action) for s in shorts]
+
+
 def confirm_credit_limit(
     db,
     customer,
@@ -85,6 +207,7 @@ def confirm_credit_limit(
     noun: str = "invoice",
     exclude_invoice_id=None,
     question: str | None = None,
+    ask: str = "Save it anyway?",
 ) -> None:
     """A customer's credit limit, told to every way of saving an invoice
     (#256, 2.22.2). The form asked before it saved and nothing else did:
@@ -98,16 +221,26 @@ def confirm_credit_limit(
     home dollars, net of the credits and unapplied payments they hold (as
     A/R Aging and the customer page count it), less the invoice being
     edited (whose new amount is `owed`). Nothing is written by the refused
-    request. A customer with no limit is never asked."""
+    request. A customer with no limit is never asked.
+
+    The limit checked is the payer's (2.31.1 gate, W-62): an invoice to a
+    sub-customer billed with its parent lands on the parent's A/R, so the
+    parent's limit is checked against what sits on that A/R, the parent's
+    own open documents and those of every sub-customer billed with it
+    (billed_balance, the A/R Aging row), and the 409 names the parent. A
+    customer billed on its own is its own payer, as before. ``ask`` ends
+    the question for the action at hand ("Duplicate it anyway?")."""
     from app.models.invoices import Invoice
-    from app.services.contact_balances import customer_balance, home_amount
+    from app.services.contact_balances import home_amount
+    from app.services.sub_customers import billed_balance, payer_for
 
     if allowed or customer is None:
         return
-    limit = Decimal(str(getattr(customer, "credit_limit", None) or 0))
+    payer = payer_for(db, customer)
+    limit = Decimal(str(getattr(payer, "credit_limit", None) or 0))
     if limit <= 0:
         return
-    open_balance = customer_balance(db, customer.id)
+    open_balance = billed_balance(db, payer.id)
     if exclude_invoice_id is not None:
         current = db.get(Invoice, exclude_invoice_id)
         if current is not None and current.status != InvoiceStatus.VOID:
@@ -116,7 +249,7 @@ def confirm_credit_limit(
     if after <= limit:
         return
     sentence = (
-        f"{customer.name}'s credit limit is ${limit:,.2f}. "
+        f"{payer.name}'s credit limit is ${limit:,.2f}. "
         f"With this {noun} they would owe ${after:,.2f}."
     )
     raise HTTPException(
@@ -124,7 +257,7 @@ def confirm_credit_limit(
         detail={
             "code": CREDIT_LIMIT_CODE,
             "message": sentence,
-            "question": question or f"{sentence} Save it anyway?",
+            "question": question or f"{sentence} {ask}",
             "limit": str(_q(limit)),
             "would_owe": str(after),
         },
@@ -159,62 +292,200 @@ def refuse_due_before_date(doc_date: date | None, due_date: date | None) -> None
         )
 
 
-def _due_date_from_terms(base_date: date, terms: str | None) -> date:
-    """Compute a due date from a base date + a terms string.
+def money_applied(db: Session, invoice) -> list[dict]:
+    """The payments and credit memos (a write-off is one) applied to an
+    invoice and still standing, oldest first, each as ``{kind, id,
+    number, customer_id, customer_name, date, amount}``: ``kind`` is
+    "payment", "credit_memo", "write_off" or "discount" (an early-payment
+    discount, #664), ``customer_name`` whose money it is ("Parent: Sub"
+    for a sub-customer). A voided payment, or a
+    credit memo voided (which takes its applications off), is not on the
+    invoice any more."""
+    from sqlalchemy import or_
 
-    Handles "Net N" (N days out) and "Due on Receipt" (same day). Anything
-    unrecognized falls back to Net 30. Shared by create + update so the two
-    paths can't drift — and so "Due on Receipt" no longer silently became a
-    30-day due date (the old inline `int("due on receipt".replace("net ",""))`
-    raised ValueError and fell through to +30).
-    """
-    if not terms:
-        return base_date + timedelta(days=30)
-    t = terms.strip().lower()
-    if t in ("due on receipt", "due upon receipt", "cod", "net 0"):
-        return base_date
-    try:
-        days = int(t.replace("net ", "").strip())
-        return base_date + timedelta(days=days)
-    except ValueError:
-        return base_date + timedelta(days=30)
+    from app.models.credit_memos import (
+        CreditApplication,
+        CreditMemo,
+        CreditMemoStatus,
+    )
+    from app.models.payments import Payment, PaymentAllocation
+
+    found: dict = {}
+
+    def add(kind, doc, number, amount):
+        row = found.setdefault(
+            (kind, doc.id),
+            {
+                "kind": kind,
+                "id": doc.id,
+                "number": number,
+                "customer_id": doc.customer_id,
+                "customer_name": doc.customer.full_name if doc.customer else "",
+                "date": doc.date,
+                "amount": Decimal("0"),
+            },
+        )
+        row["amount"] += Decimal(str(amount or 0))
+
+    for payment, amount in (
+        db.query(Payment, PaymentAllocation.amount)
+        .join(PaymentAllocation, PaymentAllocation.payment_id == Payment.id)
+        .filter(
+            PaymentAllocation.invoice_id == invoice.id,
+            or_(Payment.is_voided.is_(False), Payment.is_voided.is_(None)),
+        )
+    ):
+        add("payment", payment, payment.check_number or payment.reference, amount)
+    for memo, amount in (
+        db.query(CreditMemo, CreditApplication.amount)
+        .join(CreditApplication, CreditApplication.credit_memo_id == CreditMemo.id)
+        .filter(
+            CreditApplication.invoice_id == invoice.id,
+            CreditMemo.status != CreditMemoStatus.VOID,
+        )
+    ):
+        kind = (
+            "write_off"
+            if memo.is_write_off
+            else "discount" if memo.discount_payment_id else "credit_memo"
+        )
+        add(kind, memo, memo.memo_number, amount)
+    return sorted(
+        (row for row in found.values() if row["amount"]),
+        key=lambda row: (row["date"], row["kind"] != "payment", row["id"]),
+    )
 
 
-def resolve_line_taxable(db: Session, lines_data, customer=None) -> None:
+def _money_phrase(row: dict) -> str:
+    amount = f"${row['amount']:,.2f}"
+    who = f"{row['customer_name']}'s" if row["customer_name"] else "a"
+    if row["kind"] == "payment":
+        return f"{who} payment of {amount} ({_day(row['date'])})"
+    noun = {"write_off": "write-off", "discount": "early-payment discount"}.get(
+        row["kind"], "credit memo"
+    )
+    number = f" {row['number']}" if row["number"] else ""
+    return f"{who} {noun}{number} for {amount}"
+
+
+def refuse_moving_money(db: Session, invoice, moved_to, words) -> None:
+    """An edit may not move an invoice to another customer while a payment
+    or credit memo is applied to it (2.31.1 gate, round 3): moved, an
+    invoice Alpha paid went to Beta's statement with Alpha's payment on
+    it, and Alpha's statement still listed the payment, so both carried
+    it. Refused with 409 ``{"code": "money_applied", "message",
+    "applied"}``, the message naming each payment and credit, whose it is
+    and for how much, and the way out: void it, and enter it again where
+    it belongs, then move the invoice. The rule W-58 keeps for a tenant
+    while its parent's money is on its invoices, for every invoice. An
+    unpaid invoice moves; nothing is written by the refused request."""
+    from app.services.donor_documents import document_label
+    from app.services.terminology import document_reference
+
+    applied = money_applied(db, invoice)
+    paid = Decimal(str(invoice.amount_paid or 0))
+    if not applied and paid <= 0:
+        return
+    face = document_label(invoice, words)
+    noun = face.lower()
+    ref = document_reference(face, invoice.invoice_number)
+    what = f"{ref} cannot move to {moved_to.full_name}"
+    if applied:
+        phrases = [_money_phrase(row) for row in applied]
+        listed = (
+            phrases[0]
+            if len(phrases) == 1
+            else ", ".join(phrases[:-1]) + " and " + phrases[-1]
+        )
+        if len(applied) == 1:
+            kind = {"payment": "payment", "write_off": "write-off"}.get(
+                applied[0]["kind"], "credit memo"
+            )
+            undo = f"Void the {kind} first and enter it again where it belongs"
+        else:
+            undo = "Void them first and enter them again where they belong"
+        message = (
+            f"{what} while money is applied to it: {listed}. {undo}, then "
+            f"move the {noun}."
+        )
+    else:
+        message = (
+            f"{what} while money is applied to it: ${paid:,.2f} is paid on it. "
+            f"Void what was paid on it first, then move the {noun}."
+        )
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "code": MONEY_APPLIED_CODE,
+            "message": message,
+            "applied": [
+                {
+                    **row,
+                    "date": row["date"].isoformat() if row["date"] else None,
+                    "amount": str(_q(row["amount"])),
+                }
+                for row in applied
+            ],
+        },
+    )
+
+
+def _due_date_from_terms(db: Session, base_date: date, terms: str | None) -> date:
+    """A due date from a base date and terms, by the one parser
+    (app/services/payment_terms.py, #664): the terms list first, then
+    "Net N" and Due on Receipt. Terms it doesn't understand keep the old
+    30 days; the document's terms_note says so."""
+    from app.services.payment_terms import due_date_for
+
+    return due_date_for(db, base_date, terms)
+
+
+def resolve_line_taxable(db: Session, lines_data, customer=None, exempt=False) -> None:
     """Decide is_taxable on every line. A customer marked non-taxable (a
     reseller permit, an exempt organization) pays no sales tax on ANY line,
     whatever the line says — the page always sends each line's tax box,
     defaulted from the item, so an exemption that only filled unset lines
     was never consulted for anything made at the window (2.16.2 gate,
     skytech: 8.90 charged where 0.00 was owed). Otherwise an unset line
-    takes the item's flag, else taxable. Mutates the pydantic line objects
-    in place so the same objects feed both the totals and the stored rows."""
+    takes the item's flag, else the company's "New lines and items are
+    taxable" setting (#486; on by default, so taxable as before). Mutates
+    the pydantic line objects in place so the same objects feed both the
+    totals and the stored rows. ``exempt`` is the document's own "Tax
+    exempt" switch (#864), which unticks every line as the customer's flag
+    does."""
     from app.models.items import Item
+    from app.services.settings_service import new_lines_taxable
 
     cust_taxable = True if customer is None else (customer.is_taxable is not False)
+    cust_taxable = cust_taxable and not exempt
+    company_default = None
     for ln in lines_data:
         if not cust_taxable:
             ln.is_taxable = False
             continue
         if getattr(ln, "is_taxable", None) is not None:
             continue
-        default = cust_taxable
-        if default and getattr(ln, "item_id", None):
-            item = db.get(Item, ln.item_id)
-            if item is not None and item.is_taxable is False:
-                default = False
-        ln.is_taxable = default
+        item = db.get(Item, ln.item_id) if getattr(ln, "item_id", None) else None
+        if item is not None:
+            ln.is_taxable = item.is_taxable is not False
+            continue
+        if company_default is None:
+            company_default = new_lines_taxable(db)
+        ln.is_taxable = company_default
 
 
 def refuse_negative_lines(db: Session, lines, invoice=None) -> None:
-    """A negative price is a discount. A line may carry one on a discount
-    item (the one a QuickBooks Online discount came in on:
-    qbo_common.is_discount_item), or on an item (or no item) the invoice
-    being edited already has a negative line on: a QuickBooks Online
-    document keeps the negative lines it came with, and an edit saves them
-    back. Any other is refused as it always was, in the same words: a
-    refund belongs on a credit memo."""
-    from app.services.qbo_common import is_discount_item
+    """A negative price is a discount. A line may carry one on an item that
+    takes a negative price (services/discount_items.py: one marked as a
+    discount or concession, #639, or the one a QuickBooks Online discount
+    came in on), or on an item (or no item) the invoice being edited
+    already has a negative line on: a QuickBooks Online document keeps the
+    negative lines it came with, and an edit saves them back. Any other is
+    refused with where each belongs: a discount on an item marked
+    "Discount or concession", a refund on a credit memo. (It said only
+    "use a credit memo for refunds", which taught an API or AI client that
+    tried a discount on an ordinary item to book it as a credit memo.)"""
+    from app.services.discount_items import takes_negative_price
 
     had = {
         line.item_id
@@ -224,15 +495,14 @@ def refuse_negative_lines(db: Session, lines, invoice=None) -> None:
     for index, line in enumerate(lines):
         if Decimal(str(line.rate or 0)) >= 0:
             continue
-        if line.item_id in had or is_discount_item(db, line.item_id):
+        if line.item_id in had or takes_negative_price(db, line.item_id):
             continue
         raise RequestValidationError(
             [
                 {
                     "type": "value_error",
                     "loc": ("body", "lines", index),
-                    "msg": "Value error, rate must be non-negative; use a credit "
-                    "memo for refunds",
+                    "msg": NEGATIVE_LINE_REFUSAL,
                     "input": None,
                 }
             ]
@@ -257,7 +527,9 @@ def kept_tax(invoice, tax_rate, lines):
 def _compute_totals(lines_data, tax_rate):
     """Tax applies to the lines flagged taxable (QuickBooks-style per-line
     tax); the rate itself stays on the document."""
-    return compute_line_totals(lines_data, tax_rate)
+    totals = compute_line_totals(lines_data, tax_rate)
+    refuse_total_past_column(*totals)
+    return totals
 
 
 def _build_invoice_journal_lines(
@@ -309,6 +581,9 @@ def _build_invoice_journal_lines(
                 "class_id": getattr(ld, "class_id", None),
                 "job_id": getattr(ld, "job_id", None),
                 "cost_code_id": getattr(ld, "cost_code_id", None),
+                # the revenue's own cost type (#1055); blank takes the
+                # code's in create_journal_entry. The account is the item's.
+                "cost_type": getattr(ld, "cost_type", None),
             }
         )
     if tax_amount and tax_amount > 0 and tax_account_id:
@@ -321,6 +596,16 @@ def _build_invoice_journal_lines(
             }
         )
     return journal_lines
+
+
+def invoice_customer_name(invoice):
+    """The name an invoice (or the credit memo written off it) carries for
+    its customer, everywhere a response or a journal names it: "Parent:
+    Sub" for a sub-customer (#638), the customer's name otherwise, None
+    with no customer. One helper, so send, void, duplicate and edit answer
+    the name the list and get answer."""
+    customer = getattr(invoice, "customer", None)
+    return customer.full_name if customer is not None else None
 
 
 def _post_invoice_journal(
@@ -386,6 +671,18 @@ def _post_invoice_journal(
                 invoice.total,
                 short,
             )
+    # A $0.00 invoice (allowed with allow_zero_total) builds a journal whose
+    # every line is zero: the A/R debit is 0 and each income/tax line was
+    # skipped. create_journal_entry would write a header with no splits — an
+    # empty journal entry. Post nothing instead and let the caller leave
+    # transaction_id NULL; the void and edit paths tolerate an unposted
+    # invoice. A document whose lines net to zero but carry real amounts (a
+    # full discount) still has non-zero splits and posts as before.
+    if not any(
+        _q(line.get("debit", 0)) != 0 or _q(line.get("credit", 0)) != 0
+        for line in journal_lines
+    ):
+        return None
     return create_journal_entry(
         db,
         invoice.date,
@@ -407,24 +704,73 @@ def _reverse_and_delete_journal(db: Session, transaction_id: int):
     Used by update_invoice and update_bill to prepare for a fresh journal
     rebuild.
     """
-    from app.models.transactions import TransactionLine
+    from app.models.transactions import (
+        BASIS_CASH,
+        LEDGER_BASIS_OPTION,
+        READ_ALL,
+        TransactionLine,
+    )
+    from app.services.accounting import apply_balance_deltas
     from app.services.audit import audited_bulk_delete
 
+    # Every basis is deleted (a cash-basis journal entry's lines are all
+    # cash lines); a cash line never moved a stored balance, so it is not
+    # reversed (#483).
+    everything = {LEDGER_BASIS_OPTION: READ_ALL}
     old_lines = (
         db.query(TransactionLine)
         .filter(TransactionLine.transaction_id == transaction_id)
+        .execution_options(**everything)
         .all()
     )
+    # Aggregate the reversal per account and apply atomically, the same way
+    # the posting path does, so this can't lose a concurrent update.
+    balance_deltas: dict = {}
     for ol in old_lines:
+        if ol.basis == BASIS_CASH:
+            continue
         account = db.query(Account).filter(Account.id == ol.account_id).first()
         if account:
             if account.account_type.value in ("asset", "expense", "cogs"):
-                account.balance -= ol.debit - ol.credit
+                delta = -(ol.debit - ol.credit)
             else:
-                account.balance -= ol.credit - ol.debit
+                delta = -(ol.credit - ol.debit)
+            balance_deltas[account.id] = (
+                balance_deltas.get(account.id, Decimal("0")) + delta
+            )
+    apply_balance_deltas(db, balance_deltas)
     audited_bulk_delete(
         db,
-        db.query(TransactionLine).filter(
-            TransactionLine.transaction_id == transaction_id
-        ),
+        db.query(TransactionLine)
+        .filter(TransactionLine.transaction_id == transaction_id)
+        .execution_options(**everything),
     )
+
+
+def fill_last_emailed(db: Session, responses) -> None:
+    """Set last_emailed_at / last_emailed_to on invoice responses (#780):
+    the newest email_log row for each invoice that went out ("sent"). One
+    query for the whole list. Every send writes the row, the app's Email
+    button and the API alike, so this sees both."""
+    from app.models.email_log import EmailLog
+
+    by_id = {r.id: r for r in responses}
+    if not by_id:
+        return
+    rows = (
+        db.query(EmailLog.entity_id, EmailLog.recipient, EmailLog.sent_at)
+        .filter(
+            EmailLog.entity_type == "invoice",
+            EmailLog.status == "sent",
+            EmailLog.entity_id.in_(list(by_id)),
+        )
+        .order_by(EmailLog.sent_at.desc(), EmailLog.id.desc())
+        .all()
+    )
+    seen = set()
+    for entity_id, recipient, sent_at in rows:
+        if entity_id in seen:
+            continue
+        seen.add(entity_id)
+        by_id[entity_id].last_emailed_at = sent_at
+        by_id[entity_id].last_emailed_to = recipient

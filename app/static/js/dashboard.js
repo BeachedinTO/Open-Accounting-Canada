@@ -52,7 +52,7 @@ const DashboardPage = {
         const editing = DashboardPage._editing;
         return `
             <div class="page-header">
-                <h2>${DashboardPage._title()}</h2>
+                <div style="display:flex; gap:4px; align-items:center;"><h2>${DashboardPage._title()}</h2>${editing ? hint('Use the arrows to reorder, × to hide. Your layout is remembered for your login.', 'Customize') : ''}</div>
                 <div style="display:flex; gap:8px; align-items:center;">
                     ${editing ? `
                         <button class="btn btn-sm btn-secondary" onclick="DashboardPage.showAdd()">+ Add a card</button>
@@ -62,7 +62,6 @@ const DashboardPage = {
                     : `<button class="btn btn-sm btn-secondary" data-write onclick="DashboardPage.startEdit()" title="Choose which cards show and in what order">Customize</button>`}
                 </div>
             </div>
-            ${editing ? '<div style="font-size:11px;color:var(--gray-500);margin-bottom:8px;">Use the arrows to reorder, × to hide. Your layout is remembered for your login.</div>' : ''}
             <div id="dash-grid" class="dash-grid">${DashboardPage._gridHtml()}</div>`;
     },
 
@@ -170,19 +169,35 @@ const DashboardPage = {
     renderers: {
         _default(d) { return `<pre style="font-size:11px;white-space:pre-wrap">${escapeHtml(JSON.stringify(d, null, 1))}</pre>`; },
 
+        // The total is the A/R Aging's (named journal entries included); the
+        // count is overdue invoices, and the label says so (#943): the two
+        // cards read different pools and each says which.
         receivables(d) {
+            // the label names what it counts (#952): on a nonprofit, pledges
+            // and invoices apart (a program-fee invoice is an invoice on its
+            // own face); on a business, invoices
+            const word = (n, one, many) => `${n} overdue ${n === 1 ? one : many}`;
+            let label;
+            if (Terms.isNonprofit() && (d.overdue_pledges || d.overdue_invoices)) {
+                const parts = [];
+                if (d.overdue_pledges) parts.push(word(d.overdue_pledges, 'pledge', 'pledges'));
+                if (d.overdue_invoices) parts.push(word(d.overdue_invoices, 'invoice', 'invoices'));
+                label = parts.join(', ');
+            } else {
+                label = word(d.overdue_count, T('invoice'), T('invoices'));
+            }
             return `<div class="card-value">${formatCurrency(d.total)}</div>
-                <div style="font-size:11px;color:${d.overdue_count ? 'var(--qb-red)' : 'var(--gray-500)'}">${d.overdue_count} overdue</div>`;
+                <div style="font-size:11px;color:${d.overdue_count ? 'var(--qb-red)' : 'var(--gray-500)'}">${label}</div>`;
         },
         active_customers(d) { return `<div class="card-value">${d.count}</div>`; },
         payables(d) {
             return `<div class="card-value">${formatCurrency(d.total)}</div>
-                <div style="font-size:11px;color:${d.overdue_count ? 'var(--qb-red)' : 'var(--gray-500)'}">${d.overdue_count} overdue</div>`;
+                <div style="font-size:11px;color:${d.overdue_count ? 'var(--qb-red)' : 'var(--gray-500)'}">${d.overdue_count} overdue ${d.overdue_count === 1 ? 'bill' : 'bills'}</div>`;
         },
         overdue_invoices(d) {
             if (!d.count) return '<div style="color:var(--gray-500);font-size:12px">Nothing overdue.</div>';
             return `<table class="data-table" style="font-size:12px"><thead><tr><th scope="col">#</th><th scope="col">${T('Customer')}</th><th scope="col" class="amount">Due</th><th scope="col" class="amount">Days</th></tr></thead>
-                <tbody>${d.items.map(i => `<tr class="clickable" onclick="InvoicesPage.view(${i.id})"><td>${escapeHtml(i.invoice_number)}</td><td>${escapeHtml(i.customer)}</td><td class="amount">${formatCurrency(i.balance_due)}</td><td class="amount" style="color:var(--qb-red)">${i.days_overdue}</td></tr>`).join('')}</tbody></table>
+                <tbody>${d.items.map(i => `<tr class="clickable" onclick="InvoicesPage.view(${i.id})"><td>${Terms.isNonprofit() && i.label ? `${escapeHtml(i.label)} ` : ''}${escapeHtml(i.invoice_number)}</td><td>${escapeHtml(i.customer)}</td><td class="amount">${formatCurrency(i.balance_due)}</td><td class="amount" style="color:var(--qb-red)">${i.days_overdue}</td></tr>`).join('')}</tbody></table>
                 ${d.count > d.items.length ? `<div style="font-size:11px;margin-top:4px"><a href="#/invoices">${d.count} overdue in all →</a></div>` : ''}`;
         },
         bank_balances(d) {
@@ -234,12 +249,13 @@ const DashboardPage = {
             return `<div style="display:flex;align-items:flex-end;gap:4px;height:132px">${d.months.map(m => `<div style="flex:1;text-align:center;height:100%;display:flex;flex-direction:column;justify-content:flex-end" title="${m.month} ${m.year}: ${formatCurrency(m.amount)}">
                 <div style="font-size:9px;color:var(--gray-500);line-height:12px">${m.amount ? compactMoney(m.amount) : ''}</div>
                 <div style="width:80%;margin:0 auto;background:var(--qb-blue);height:${Math.max(2, m.amount / max * 80)}%;border-radius:2px 2px 0 0"></div>
-                <div style="font-size:9px;color:var(--gray-500);margin-top:2px">${m.month}</div></div>`).join('')}</div>`;
+                <div style="font-size:9px;color:var(--gray-500);margin-top:2px">${m.month}</div></div>`).join('')}</div>${d.note ? `
+                <div class="dash-card__note" style="font-size:11px;color:var(--gray-500);margin-top:4px">${escapeHtml(d.note)}</div>` : ''}`;
         },
         recent_invoices(d) {
             if (!d.items.length) return '<div style="color:var(--gray-500);font-size:12px">No invoices yet.</div>';
             return `<table class="data-table" style="font-size:12px"><thead><tr><th scope="col">#</th><th scope="col">${T('Customer')}</th><th scope="col">Date</th><th scope="col">Status</th><th scope="col" class="amount">Total</th></tr></thead>
-                <tbody>${d.items.map(i => `<tr class="clickable" onclick="InvoicesPage.view(${i.id})"><td>${escapeHtml(i.invoice_number)}</td><td>${escapeHtml(i.customer)}</td><td>${escapeHtml(i.date)}</td><td>${escapeHtml(i.status)}</td><td class="amount">${formatCurrency(i.total)}</td></tr>`).join('')}</tbody></table>`;
+                <tbody>${d.items.map(i => `<tr class="clickable" onclick="InvoicesPage.view(${i.id})"><td>${Terms.isNonprofit() && i.label ? `${escapeHtml(i.label)} ` : ''}${escapeHtml(i.invoice_number)}</td><td>${escapeHtml(i.customer)}</td><td>${escapeHtml(i.date)}</td><td>${escapeHtml(i.status)}</td><td class="amount">${formatCurrency(i.total)}</td></tr>`).join('')}</tbody></table>`;
         },
         recent_payments(d) {
             if (!d.items.length) return '<div style="color:var(--gray-500);font-size:12px">No payments yet.</div>';
@@ -258,13 +274,13 @@ const DashboardPage = {
                 <div style="width:80%;margin:0 auto;background:${m.cumulative < 0 ? '#a4242b' : 'var(--qb-blue)'};height:${Math.max(2, Math.abs(m.cumulative) / max * 100)}%;border-radius:2px 2px 0 0"></div>
                 <div style="font-size:9px;color:var(--gray-500);margin-top:2px">${m.month}</div></div>`).join('');
             return `<div class="card-value" style="color:${d.net < 0 ? 'var(--text-danger)' : 'var(--text-success)'}">${formatCurrency(d.net)}</div>
-                <div style="font-size:11px;color:var(--gray-500);margin-bottom:6px">net · ${d.year} year to date</div>
+                <div style="font-size:11px;color:var(--gray-500);margin-bottom:6px">net · ${String(d.year).startsWith('FY') ? `${d.year} to date` : `${d.year} year to date`}</div>
                 <table class="data-table" style="font-size:12px"><tbody>
                     <tr><td>${T('Income')}</td><td class="amount">${formatCurrency(d.income)}</td></tr>
                     <tr><td>Expenses</td><td class="amount">${formatCurrency(d.expenses)}</td></tr>
                 </tbody></table>
                 <div style="display:flex;align-items:flex-end;gap:4px;height:70px;margin-top:8px">${bars}</div>
-                <div style="font-size:10px;color:var(--gray-500);margin-top:2px">cumulative net by month · <a href="${DashboardPage._reportLink('pnl', 'this_year_to_date')}">Full ${T('P&L')}</a></div>`;
+                <div style="font-size:10px;color:var(--gray-500);margin-top:2px">cumulative net by month · <a href="${DashboardPage._reportLink('pnl', ReportsPage.defaultPeriod())}">Full ${T('P&L')}</a></div>`;
         },
         cash_position(d) {
             return `<div class="card-value">${formatCurrency(d.cash)}</div>
@@ -274,7 +290,7 @@ const DashboardPage = {
                     <tr><td>− Payables due within 30 days</td><td class="amount">${formatCurrency(d.ap_due_30)}</td></tr>
                     <tr style="font-weight:700"><td>30-day forecast</td><td class="amount" style="color:${d.forecast_30 < 0 ? 'var(--text-danger)' : 'var(--text-success)'}">${formatCurrency(d.forecast_30)}</td></tr>
                 </tbody></table>
-                <div style="font-size:10px;color:var(--gray-500);margin-top:4px">Assumes customers pay on the due date.</div>`;
+                <div style="font-size:10px;color:var(--gray-500);margin-top:4px">Assumes ${T('customers')} pay on the due date.</div>`;
         },
         open_pos(d) {
             if (!d.count) return '<div style="color:var(--gray-500);font-size:12px">No open purchase orders.</div>';
@@ -287,12 +303,51 @@ const DashboardPage = {
                 <ul style="font-size:12px;margin:6px 0 0 0;padding-left:16px">${d.items.map(r => `<li>${escapeHtml(r.filename || r.intake_id)} <span style="color:var(--gray-500)">(${r.expires_in_hours} h left)</span></li>`).join('')}</ul>
                 <div style="font-size:11px;margin-top:4px"><a href="#/expenses">Enter Expenses →</a></div>`;
         },
+        // Books Check (#893): the one sentence, PASS in green or the count of
+        // differences in the warning colour, and the report as the link
+        books_check(d) {
+            const ok = !d.differences;
+            const color = ok ? 'var(--text-success)' : 'var(--text-warning)';
+            const hover = ok ? 'Every subledger agrees with its control account' : d.failing.join('\n');
+            return `<a class="dash-tile" href="${DashboardPage._tileLink('books-check')}" onclick="ReportsPage._leaveFrom(this)" title="${escapeHtml(hover)}"
+                style="display:block;color:inherit;text-decoration:none">
+                <div style="font-size:13px;font-weight:600;color:${color}">${ok ? '✓ ' : ''}${escapeHtml(d.summary)}</div>
+                <div style="font-size:11px;color:var(--gray-500)">${d.checked} checks run</div></a>`;
+        },
+        // The contractor's tiles: the figure, a note, and the report behind
+        // it as a link. The jobs that make the figure up show on hover.
+        retainage_receivable(d) {
+            return DashboardPage._tile('retainage', d.total, 'held by owners (1150)', DashboardPage._byJob(d.jobs));
+        },
+        retainage_payable(d) {
+            return DashboardPage._tile('retainage', d.total, 'held from subs (2050)', DashboardPage._byJob(d.jobs));
+        },
+        billing_position(d) {
+            const hover = [
+                d.over_jobs.length ? 'Over-billed' + DashboardPage._byJob(d.over_jobs, true) : '',
+                d.under_jobs.length ? 'Under-billed' + DashboardPage._byJob(d.under_jobs, true) : '',
+            ].filter(Boolean).join('\n');
+            const line = (label, v, color) => `<div style="display:flex;justify-content:space-between;gap:8px"><span>${label}</span><strong style="color:${v ? color : 'inherit'}">${formatCurrency(v)}</strong></div>`;
+            return `<a class="dash-tile" href="${DashboardPage._tileLink('wip-schedule')}" onclick="ReportsPage._leaveFrom(this)" title="${escapeHtml(hover || 'Billing matches the work done')}"
+                style="display:block;color:inherit;text-decoration:none">
+                <div style="font-size:12px;line-height:1.7">
+                    ${line('Over-billed', d.over, 'var(--text-danger)')}
+                    ${line('Under-billed', d.under, 'var(--text-success)')}
+                </div>
+                <div style="font-size:10px;color:var(--gray-500);margin-top:2px">billing vs earned, WIP schedule today</div></a>`;
+        },
+        backlog(d) {
+            return DashboardPage._tile('wip-schedule', d.total, 'contract left to earn, open jobs', DashboardPage._byJob(d.jobs));
+        },
+        committed_unbilled(d) {
+            return DashboardPage._tile('commitment-status', d.total, 'subs and suppliers still to bill', DashboardPage._byJob(d.jobs));
+        },
         job_budget_vs_actual(d) {
             if (!d.count) return '<div style="color:var(--gray-500);font-size:12px">' + Terms.text('No jobs with a budget or activity yet.') + ' <a href="#/jobs">' + T('Jobs') + ' →</a></div>';
             const pct = v => v === null || v === undefined ? '—' : `${v.toFixed(0)}%`;
             return `<table class="data-table" style="font-size:12px"><thead><tr><th scope="col">${T('Job')}</th><th scope="col" class="amount">Budget</th><th scope="col" class="amount">Committed</th><th scope="col" class="amount">Actual</th><th scope="col" class="amount">Projected</th><th scope="col" class="amount">Variance</th><th scope="col" class="amount">% Used</th></tr></thead>
                 <tbody>${d.items.map(j => `<tr class="clickable" onclick="App.navigate('#/jobs/${j.job_id}')"><td>${escapeHtml(j.customer_name)}: ${escapeHtml(j.job_name)}</td><td class="amount">${formatCurrency(j.revised)}</td><td class="amount">${formatCurrency(j.committed)}</td><td class="amount">${formatCurrency(j.actual)}</td><td class="amount">${formatCurrency(j.projected)}</td><td class="amount" style="font-weight:700;color:${j.revised && j.variance < 0 ? 'var(--text-danger)' : 'var(--text-success)'}">${formatCurrency(j.variance)}</td><td class="amount">${pct(j.pct_used)}</td></tr>`).join('')}</tbody>
-                <tfoot><tr style="font-weight:700;background:var(--gray-50)"><td>All active jobs</td><td class="amount">${formatCurrency(d.totals.revised)}</td><td class="amount">${formatCurrency(d.totals.committed)}</td><td class="amount">${formatCurrency(d.totals.actual)}</td><td class="amount">${formatCurrency(d.totals.projected)}</td><td class="amount">${formatCurrency(d.totals.variance)}</td><td></td></tr></tfoot></table>`;
+                <tfoot><tr style="font-weight:700;background:var(--gray-50)"><td>${Terms.text('All active jobs')}</td><td class="amount">${formatCurrency(d.totals.revised)}</td><td class="amount">${formatCurrency(d.totals.committed)}</td><td class="amount">${formatCurrency(d.totals.actual)}</td><td class="amount">${formatCurrency(d.totals.projected)}</td><td class="amount">${formatCurrency(d.totals.variance)}</td><td></td></tr></tfoot></table>`;
         },
         balance_sheet_trend(d) {
             if (!d.months || !d.months.length) return '<div style="color:var(--gray-500);font-size:12px">No data yet.</div>';
@@ -310,6 +365,23 @@ const DashboardPage = {
                 <div style="position:relative;height:200px"><canvas id="chart-bs-trend"></canvas></div>
                 <div style="font-size:10px;color:var(--gray-500);margin-top:2px">Month-end balances, last 12 months (this month to date) · <a href="${DashboardPage._reportLink('bs')}">Full ${T('Balance Sheet')}</a></div>`;
         },
+    },
+
+    // A contractor tile's report, as of today
+    _tileLink(view) { return ReportsPage.viewUrl(view, { as_of_date: todayISO() }); },
+
+    // A stat tile that opens its report; `hover` is the by-job breakdown.
+    _tile(view, value, note, hover) {
+        return `<a class="dash-tile" href="${DashboardPage._tileLink(view)}" onclick="ReportsPage._leaveFrom(this)" title="${escapeHtml(hover || 'Open the report')}"
+            style="display:block;color:inherit;text-decoration:none">
+            <div class="card-value">${formatCurrency(value)}</div>
+            <div style="font-size:11px;color:var(--gray-500)">${escapeHtml(note)}</div></a>`;
+    },
+
+    // "Job: amount" per line, for a tile's hover text
+    _byJob(jobs, indent) {
+        if (!jobs || !jobs.length) return indent ? '' : Terms.text('No jobs');
+        return jobs.map(j => `${indent ? '\n  ' : ''}${j.job}: ${formatCurrency(j.amount)}`).join(indent ? '' : '\n');
     },
 
     // The card's report, dated as the card is (R7): this month's or the

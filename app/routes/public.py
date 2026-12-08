@@ -14,12 +14,18 @@ from app.database import get_db
 from app.models.invoices import Invoice
 from app.services.payments import enabled_providers, get_provider, provider_settings
 from app.services.payments.recorder import record_provider_payment
+from app.services.pdf_service import _format_currency, document_currency_code
 from app.services.settings_service import get_all_settings as get_settings
 
 router = APIRouter(tags=["public"])
 
 TEMPLATE_DIR = Path(__file__).parent.parent / "templates"
 _jinja_env = Environment(autoescape=True, loader=FileSystemLoader(str(TEMPLATE_DIR)))
+# The page prints an invoice's amounts the way its PDF does: in the
+# invoice's currency, with thousands separators, and plain dollars when that
+# is the home currency. It used to hard-code "$" (#761).
+_jinja_env.filters["currency"] = _format_currency
+_jinja_env.globals["document_currency_code"] = document_currency_code
 
 
 def _confirm_return_payment(db: Session, invoice: Invoice, provider_name: str) -> bool:
@@ -47,6 +53,13 @@ def _confirm_return_payment(db: Session, invoice: Invoice, provider_name: str) -
     settings = provider_settings(db, provider)
     if not provider.is_configured(settings):
         return False
+    # Already recorded (the webhook, or an earlier return/poll, got there
+    # first): it's confirmed — skip poll_status, which with clearing on would
+    # make an extra provider call just to fetch a fee we won't post again.
+    from app.models.payments import Payment
+
+    if db.query(Payment).filter(Payment.reference == external_id).first():
+        return True
     try:
         result = provider.poll_status(external_id, settings)
     except Exception:
@@ -61,6 +74,7 @@ def _confirm_return_payment(db: Session, invoice: Invoice, provider_name: str) -
             result.invoice_id or invoice.id,
             result.external_id,
             result.amount,
+            fee=result.fee,
         )
         db.refresh(invoice)
         return True
@@ -97,9 +111,30 @@ def public_payment_page(
     else:
         payment_status = status or None
 
+    from app.services.pay_applications import (
+        invoice_is_release_only,
+        invoice_retainage_lines,
+        pay_application_number,
+    )
+
+    number = pay_application_number(db, invoice)
+    from app.services.donor_documents import invoice_name
+    from app.services.terminology import terms_for
+
     template = _jinja_env.get_template("public_pay.html")
     html = template.render(
         inv=invoice,
+        # the document by its own name: a nonprofit's pledge reads Pledge
+        # and its donation receipt Donation Receipt, as its PDF and email
+        # do; a program-fee invoice and any other company's read Invoice
+        doc_label=invoice_name(invoice, terms_for(settings)),
+        # a pay application that only releases retainage reads as the
+        # release, not a $0.00 total (#751)
+        release_only=invoice_is_release_only(invoice),
+        pay_application_number=number,
+        # a pay application's invoice with no lines names what it bills
+        # (#815); one with lines shows its retainage rows as the PDF does
+        retainage_lines=invoice_retainage_lines(invoice, number),
         company=settings,
         providers=providers,
         payment_status=payment_status,

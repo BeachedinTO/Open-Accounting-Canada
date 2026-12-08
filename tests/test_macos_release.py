@@ -193,17 +193,21 @@ def test_notarize_inspects_accepted_log_and_staples(monkeypatch, tmp_path, issue
     assert any(args[1:3] == ("stapler", "validate") for args in calls)
 
 
-def test_staple_fails_when_validate_fails(monkeypatch, tmp_path):
+def test_staple_fails_when_validate_keeps_failing(monkeypatch, tmp_path):
     app = tmp_path / "SlowBooks Pro.app"
     app.mkdir()
+    calls = []
 
     def fake_run(*args, check=True):
+        calls.append(args)
         rc = 65 if args[1:3] == ("stapler", "validate") else 0
         return subprocess.CompletedProcess(args, rc, stdout="", stderr="no ticket")
 
     monkeypatch.setattr(release, "_run", fake_run)
-    with pytest.raises(RuntimeError, match="no notarization ticket"):
+    monkeypatch.setattr(release, "_sleep", lambda s: None)
+    with pytest.raises(RuntimeError, match="no notarization ticket on .* after 6"):
         release._staple(app, tmp_path)
+    assert sum(c[1:3] == ("stapler", "staple") for c in calls) == 6
 
 
 def test_notarize_rejects_log_with_errors(monkeypatch, tmp_path):
@@ -257,6 +261,53 @@ def test_dmg_contents_check_uses_the_staged_bundle_name(monkeypatch, tmp_path):
     )
     validated = [c for c in calls if c[1:3] == ("stapler", "validate")]
     assert validated and validated[0][-1].endswith("/final-dmg-mount/Renamed.app")
+    assert calls[-1][:2] == ("hdiutil", "detach")
+
+
+def test_dmg_contents_check_retries_validate_like_the_staple(monkeypatch, tmp_path):
+    """#634: on 2026-10-28 `stapler validate` on the app inside the shipped
+    DMG failed with Apple's CloudKit lookup error on four sign jobs whose
+    every `stapler staple` had exited 0; one look, no retry, failed the
+    release. It now gets the staple's bounded retries, and still fails,
+    with the stapler's words, when the ticket really is not there."""
+    validates = [68, 68, 0]
+    calls = []
+    slept = []
+
+    def fake_record_run(report_path, *args, check=True):
+        calls.append(args)
+        if args[:2] == ("hdiutil", "attach"):
+            (Path(args[4]) / "SlowBooks Pro.app").mkdir(parents=True)
+        rc = validates.pop(0) if args[1:3] == ("stapler", "validate") else 0
+        return subprocess.CompletedProcess(
+            args, rc, stdout="", stderr="CloudKit query failed\n" if rc else ""
+        )
+
+    monkeypatch.setattr(release, "_record_run", fake_record_run)
+    monkeypatch.setattr(release, "_sleep", slept.append)
+    dmg = tmp_path / "SlowBooksPro.dmg"
+    dmg.write_bytes(b"dmg")
+    release._verify_dmg_contents_stapled(
+        dmg, tmp_path / "ev.txt", tmp_path, "SlowBooks Pro.app"
+    )
+    assert sum(c[1:3] == ("stapler", "validate") for c in calls) == 3
+    assert slept == [20, 40]
+    assert calls[-1][:2] == ("hdiutil", "detach")
+
+    # a ticket that is really missing still fails, naming the looks
+    validates[:] = [65] * release.STAPLE_ATTEMPTS
+    calls.clear()
+    slept.clear()
+    again = tmp_path / "again"
+    again.mkdir()
+    with pytest.raises(
+        RuntimeError,
+        match="is not stapled, after 6 looks; the last: validate failed \\(exit 65\\)",
+    ):
+        release._verify_dmg_contents_stapled(
+            dmg, tmp_path / "ev.txt", again, "SlowBooks Pro.app"
+        )
+    assert len(slept) == release.STAPLE_ATTEMPTS - 1
     assert calls[-1][:2] == ("hdiutil", "detach")
 
 
@@ -353,3 +404,115 @@ def test_sign_and_dmg_codesign_go_through_the_retry():
     assert "_run_signing(*command)" in body
     dmg = src.split('f"{BUNDLE_ID}.dmg"')[0]
     assert dmg.rstrip().endswith('"--identifier",') and "_run_signing(" in dmg[-400:]
+
+
+def _staple_runner(staple_outputs):
+    """fake _run: successive `stapler staple` results, validate always passes."""
+    calls = []
+
+    def fake_run(*args, check=True):
+        calls.append(args)
+        if args[1:3] == ("stapler", "staple"):
+            rc, err = staple_outputs.pop(0)
+            return subprocess.CompletedProcess(args, rc, stdout="", stderr=err)
+        return subprocess.CompletedProcess(args, 0, stdout="ok", stderr="")
+
+    return fake_run, calls
+
+
+MISSING = "Could not find base64 encoded ticket in response for 2/abc\n"
+
+
+def test_staple_retries_until_ticket_propagates(monkeypatch, tmp_path):
+    fake_run, calls = _staple_runner([(65, MISSING), (65, MISSING), (0, "")])
+    slept = []
+    monkeypatch.setattr(release, "_run", fake_run)
+    monkeypatch.setattr(release, "_sleep", slept.append)
+    release._staple(tmp_path / "x.dmg", tmp_path)
+    assert sum(c[1:3] == ("stapler", "staple") for c in calls) == 3
+    assert slept == [20, 40]
+
+
+def test_staple_retries_when_validate_fails_after_staple_succeeds(
+    monkeypatch, tmp_path
+):
+    """2.26.0 job 120228067070: staple exit 0, validate failed a second later."""
+    validates = [65, 65, 0]
+    slept = []
+    calls = []
+
+    def fake_run(*args, check=True):
+        calls.append(args)
+        rc = validates.pop(0) if args[1:3] == ("stapler", "validate") else 0
+        return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
+
+    monkeypatch.setattr(release, "_run", fake_run)
+    monkeypatch.setattr(release, "_sleep", slept.append)
+    release._staple(tmp_path / "x.app", tmp_path)
+    assert sum(c[1:3] == ("stapler", "staple") for c in calls) == 3
+    assert slept == [20, 40]
+
+
+def test_staple_gives_up_naming_attempts(monkeypatch, tmp_path):
+    fake_run, calls = _staple_runner([(65, MISSING)] * release.STAPLE_ATTEMPTS)
+    slept = []
+    monkeypatch.setattr(release, "_run", fake_run)
+    monkeypatch.setattr(release, "_sleep", slept.append)
+    with pytest.raises(
+        RuntimeError, match="no notarization ticket on x.dmg after 6 stapling attempts"
+    ):
+        release._staple(tmp_path / "x.dmg", tmp_path)
+    assert len(slept) == release.STAPLE_ATTEMPTS - 1
+    assert sum(slept) == 300
+
+
+def test_other_staple_errors_are_retried_too(monkeypatch, tmp_path):
+    """#459: the v2.27.0 tag's staple failed with a message neither marker
+    matched and passed on a rerun. After an Accepted notarization any
+    stapler failure is retried within the same bound."""
+    fake_run, calls = _staple_runner([(65, "CloudKit query failed\n"), (0, "")])
+    slept = []
+    monkeypatch.setattr(release, "_run", fake_run)
+    monkeypatch.setattr(release, "_sleep", slept.append)
+    release._staple(tmp_path / "x.dmg", tmp_path)
+    assert sum(c[1:3] == ("stapler", "staple") for c in calls) == 2
+    assert slept == [20]
+
+
+def test_a_broken_bundle_still_fails_with_the_staplers_words(monkeypatch, tmp_path):
+    fake_run, calls = _staple_runner(
+        [(73, "bundle is damaged\n")] * release.STAPLE_ATTEMPTS
+    )
+    monkeypatch.setattr(release, "_run", fake_run)
+    monkeypatch.setattr(release, "_sleep", lambda s: None)
+    with pytest.raises(
+        RuntimeError, match="staple failed \\(exit 73\\): bundle is damaged"
+    ):
+        release._staple(tmp_path / "x.dmg", tmp_path)
+    assert (
+        sum(c[1:3] == ("stapler", "staple") for c in calls) == release.STAPLE_ATTEMPTS
+    )
+
+
+def test_the_sign_job_keeps_stapler_on_tcp():
+    """#634: xcrun stapler reaches Apple's ticket service over HTTP/3 (UDP
+    443) once a response advertises it, and that path drops on GitHub's
+    macOS runners (actions/runner-images#14924, reproduced by GitHub). The
+    sign job refuses UDP 443 before release.py runs, so stapler stays on
+    TCP; the step sits right before the signing step, after the keychain
+    and the notary credentials are in place."""
+    import yaml
+
+    workflow = yaml.safe_load(
+        (MACOS_DIR.parent.parent / ".github/workflows/macos.yml").read_text(
+            encoding="utf-8"
+        )
+    )
+    steps = workflow["jobs"]["sign"]["steps"]
+    names = [step.get("name", "") for step in steps]
+    guard = names.index("Keep stapler on TCP (actions/runner-images#14924)")
+    signing = names.index("Sign, notarize, and staple via release.py")
+    assert guard == signing - 1
+    run = steps[guard]["run"]
+    assert "block return out quick proto udp from any to any port 443" in run
+    assert "sudo pfctl -f -" in run and "sudo pfctl -E" in run

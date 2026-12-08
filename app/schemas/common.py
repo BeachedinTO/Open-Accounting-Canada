@@ -1,4 +1,5 @@
 import re
+from datetime import date as _date
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Annotated, Optional
 
@@ -9,7 +10,9 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    StrictInt,
     StringConstraints,
+    field_validator,
 )
 
 # A required display name that cannot be blank.
@@ -41,6 +44,32 @@ def _blank_to_none(v):
     if isinstance(v, str) and not v.strip():
         return None
     return v
+
+
+def clean_line_cost_type(v):
+    """Shape a per-line cost_type (#550): blank is None, otherwise the key
+    form the cost_types table uses (lowercase, spaces to underscores). The
+    value is checked against the table in the route, like the cost code."""
+    if v is None:
+        return None
+    v = str(v).strip().lower().replace(" ", "_")
+    if not v:
+        return None
+    if len(v) > 20:
+        raise ValueError("cost_type must be 20 characters or fewer")
+    return v
+
+
+def choice_error(label: str, choices: dict, field: str) -> ValueError:
+    """A refused choice as a sentence a person reads: the field's label and
+    the choices' labels ("Line type must be Labor, Equipment, Material or
+    Other."), with the codes an API caller sends in a trailing note that
+    validation_messages keeps in "msg" only."""
+    names = list(choices.values())
+    listed = names[0] if len(names) == 1 else ", ".join(names[:-1]) + " or " + names[-1]
+    return ValueError(
+        f"{label} must be {listed}. (API: {field} is one of {', '.join(choices)}.)"
+    )
 
 
 # An email field that treats blank as absent. HTML forms submit every empty
@@ -78,6 +107,7 @@ def validate_non_negative_line(quantity, rate) -> None:
     negative balance_due. Anything that smells like a refund / discount /
     return belongs in a credit memo, not a negative invoice line.
     """
+    check_line_size(quantity, rate)
     q = Decimal(str(quantity if quantity is not None else 0))
     r = Decimal(str(rate if rate is not None else 0))
     if q < 0:
@@ -86,6 +116,84 @@ def validate_non_negative_line(quantity, rate) -> None:
         raise ValueError("rate must be non-negative; use a credit memo for refunds")
     if q != q.quantize(QUANTITY_PLACES):
         raise ValueError("Quantities are kept to four decimal places.")
+
+
+# A line's quantity is Numeric(12, 4) on invoices, estimates, bills, purchase
+# orders, credit memos, vendor credits and recurring and memorized lines; its
+# rate is Numeric(17, 4); an estimate line's unit cost is Numeric(12, 4). A
+# figure past its column overflows Postgres (a 500) or is stored wrong on
+# SQLite, and "1e40" at a rate of 0 passed the line check (it comes to 0)
+# and raised in the quantity rounding (#782). Each is held to its column
+# whatever the other figure is.
+MAX_QUANTITY = Decimal("99999999.9999")
+MAX_RATE = Decimal("9999999999999.9999")
+MAX_UNIT_COST = Decimal("99999999.9999")
+
+
+def _check_figure(value, limit: Decimal, label: str) -> None:
+    if value is None:
+        return
+    d = Decimal(str(value))
+    if not d.is_finite() or abs(d) > limit:
+        raise ValueError(f"{label} can be at most {limit:,}. Check the line.")
+
+
+def check_line_size(quantity, rate, unit_cost=None) -> None:
+    """Refuse a quantity, rate or unit cost too large for its column (or not a
+    number at all: "Infinity", "NaN") with a sentence, before anything rounds
+    it."""
+    _check_figure(quantity, MAX_QUANTITY, "A quantity")
+    _check_figure(rate, MAX_RATE, "A rate")
+    _check_figure(unit_cost, MAX_UNIT_COST, "A unit cost")
+
+
+# Money columns are Numeric(15, 2): a line or a document total past this
+# overflows Postgres (a 500) or, on SQLite, is stored as a float error.
+MAX_LINE_AMOUNT = Decimal("9999999999999.99")
+
+
+def line_total(quantity, rate) -> Decimal:
+    """quantity x rate computed exactly, however large, so a figure past the
+    money column can be named in a sentence instead of raising in a quantize."""
+    q = Decimal(str(quantity if quantity is not None else 0))
+    r = Decimal(str(rate if rate is not None else 0))
+    return q * r if q.is_finite() and r.is_finite() else Decimal("NaN")
+
+
+def check_line_fits(quantity, rate) -> None:
+    """Refuse a line whose quantity x rate would not fit a money column (a
+    sentence, never a 500)."""
+    amount = line_total(quantity, rate)
+    if not amount.is_finite() or abs(amount) > MAX_LINE_AMOUNT:
+        raise ValueError(
+            "This line comes to more than a line can be "
+            f"({MAX_LINE_AMOUNT:,.2f}). Check its quantity and rate."
+        )
+
+
+# Percent columns (an estimate's markups, a change order's markup, a job's
+# default change-order markup) are Numeric(7, 4): three whole digits. A
+# larger figure overflows Postgres (a 500) and "1e30" raised in the money
+# rounding before it got there.
+MAX_PERCENT = Decimal("999.9999")
+
+
+def check_markup_percent(v, label: str):
+    """A markup percent is 0 to 999.9999; the sentence names the field by
+    `label`. A negative markup would price the work below its cost."""
+    if v is not None and not (0 <= v <= MAX_PERCENT):
+        raise ValueError(f"{label} must be between 0 and {MAX_PERCENT}%.")
+    return v
+
+
+def check_lines_fit(lines) -> None:
+    """The lines' sum also fits a money column."""
+    total = sum((abs(line_total(ln.quantity, ln.rate)) for ln in lines), Decimal(0))
+    if total > MAX_LINE_AMOUNT:
+        raise ValueError(
+            "The lines come to more than a document can be "
+            f"({MAX_LINE_AMOUNT:,.2f}). Split the work across documents."
+        )
 
 
 # A line's quantity is stored to four decimal places (2.23.0, NEW-94: the
@@ -104,6 +212,19 @@ def quantity_text(value) -> str:
     return format(d.normalize(), "f")
 
 
+# Request date fields are bounded to this range. The engine computes a due
+# date as ``invoice.date + timedelta(days=30)`` (routes/invoices/helpers.py):
+# an invoice dated 9999-12-31 overflowed ``date.max`` and raised an uncaught
+# OverflowError — an HTTP 500. The lower bound catches the mirror case (a
+# document dated 0001-01-01, accepted before). 1900..2199 is wide enough for
+# any real document, hire date or birth date we will ever store, and keeps
+# date arithmetic clear of the type's edges. File importers (QuickBooks /
+# Xero / IIF / …) build ORM rows directly, not these request schemas, so
+# historical imports outside this window are unaffected.
+MIN_REQUEST_YEAR = 1900
+MAX_REQUEST_YEAR = 2199
+
+
 class StrictModel(BaseModel):
     """Base for every request body: unknown fields are a 422, not silence.
 
@@ -114,9 +235,43 @@ class StrictModel(BaseModel):
     caller supplied the data and was told it worked. ``extra="forbid"``
     turns that into an error naming the field. Response models keep the
     default; only what the client sends is checked.
+
+    ``allow_inf_nan=False`` is the second half of that posture: a float
+    field sent ``NaN`` or ``Infinity`` is a 422 here, not a time-bomb
+    downstream. Left on (the pydantic default), a NaN quantity/rate reached
+    ``Decimal(str(nan))`` and raised ``decimal.InvalidOperation`` (500); a
+    NaN payment amount became a NULL insert (IntegrityError, 500). Decimal
+    money fields already refused non-finite values; this extends the same
+    rule to the ~200 ``float`` fields in one place instead of per field.
+
+    The wildcard validator rejects the two hostile scalar shapes that slip
+    past type checks: a NUL byte (``\\x00``) in any string — stored silently
+    on SQLite, a 500 on PostgreSQL — and a date outside MIN/MAX_REQUEST_YEAR.
+    A ``list[str]`` field is walked too. It is inherited by every request
+    schema (and runs on their nested models and list items), so one
+    definition covers them all.
     """
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+
+    @field_validator("*", mode="after")
+    @classmethod
+    def _reject_hostile_scalars(cls, value):
+        if isinstance(value, str):
+            if "\x00" in value:
+                raise ValueError("Text may not contain a NUL byte (\\x00).")
+        elif isinstance(value, (list, tuple, set)):
+            # A ``list[str]`` field: pydantic hands the validator the whole
+            # list, so its strings are checked here, not one by one above.
+            if any(isinstance(v, str) and "\x00" in v for v in value):
+                raise ValueError("Text may not contain a NUL byte (\\x00).")
+        elif isinstance(value, _date):  # also datetime, a date subclass
+            if not (MIN_REQUEST_YEAR <= value.year <= MAX_REQUEST_YEAR):
+                raise ValueError(
+                    f"Date {value.isoformat()} is out of range; the year must "
+                    f"be between {MIN_REQUEST_YEAR} and {MAX_REQUEST_YEAR}."
+                )
+        return value
 
 
 def _as_percent(value) -> str:
@@ -188,6 +343,33 @@ _TAX_RATE_DOC = dict(
 TaxRate = Annotated[Decimal, AfterValidator(_check_tax_rate), Field(**_TAX_RATE_DOC)]
 TaxRateFloat = Annotated[float, AfterValidator(_check_tax_rate), Field(**_TAX_RATE_DOC)]
 
+# The unit sentence every tax_rate field's description starts with.
+TAX_RATE_DESCRIPTION = _TAX_RATE_DOC["description"]
+
+# A NEW sales document's rate (#1129): left out, or null, it is the company's
+# Default Tax Rate (Settings), as the app's form starts the document; 0 is
+# no tax and is kept. A tax-exempt customer or document, or a document for
+# a tax-exempt job (its switch starts on, #864), keeps the rate and is
+# charged no tax on any line, as on the form. The routes fill it in with
+# app.services.settings_service.default_sales_tax_rate.
+_NEW_TAX_RATE_DOC = dict(
+    _TAX_RATE_DOC,
+    description=(
+        TAX_RATE_DESCRIPTION
+        + " Left out (or null) on a new document: the company's Default Tax "
+        "Rate from Settings, as the app's form starts one; send 0 for no tax. "
+        "A non-taxable customer, a tax_exempt document, or a document for a "
+        "tax-exempt job (whose tax_exempt starts on, as on the form) keeps "
+        "that rate and is charged no tax."
+    ),
+)
+NewTaxRate = Annotated[
+    Optional[Decimal], AfterValidator(_check_tax_rate), Field(**_NEW_TAX_RATE_DOC)
+]
+NewTaxRateFloat = Annotated[
+    Optional[float], AfterValidator(_check_tax_rate), Field(**_NEW_TAX_RATE_DOC)
+]
+
 
 def _tax_rate_json(value) -> str:
     """A document's tax rate as the API writes it: four places as before
@@ -199,7 +381,114 @@ def _tax_rate_json(value) -> str:
     return format(rate.normalize(), "f")
 
 
+def _empty_is_zero(value):
+    """An empty number on a document reads as 0 in a response (#1366).
+
+    A document's rate, totals and balances are nullable columns with a
+    default of 0, and the app always writes a number, but a row written to
+    the database by hand can leave one NULL. The response still carries a
+    number, so one such row is not a 500 for the whole list. SQL filters
+    and sums already pass over a NULL the way they pass over a 0."""
+    return 0 if value is None else value
+
+
 # A document's tax rate in a response.
 TaxRateOut = Annotated[
-    Decimal, PlainSerializer(_tax_rate_json, return_type=str, when_used="json")
+    Decimal,
+    BeforeValidator(_empty_is_zero),
+    PlainSerializer(_tax_rate_json, return_type=str, when_used="json"),
 ]
+
+# A document's subtotal, tax, total or balance in a response, and a count
+# kept on one (a recurring template's invoices made).
+AmountOut = Annotated[Decimal, BeforeValidator(_empty_is_zero)]
+CountOut = Annotated[int, BeforeValidator(_empty_is_zero)]
+
+
+# The most a discount can be: the money columns are Numeric(15, 2).
+DISCOUNT_MAX = Decimal("9999999999999.99")
+
+
+def _check_discount(value):
+    """An early-payment discount (#664) in a sentence when it is past what
+    a money column holds (1e30 was a 500 when the route rounded it). Whole
+    cents are checked where it is taken, beside the account."""
+    if value is None:
+        return value
+    if abs(value) > DISCOUNT_MAX:
+        raise ValueError(f"A discount is at most ${DISCOUNT_MAX:,.2f}.")
+    return value
+
+
+Discount = Annotated[Decimal, AfterValidator(_check_discount)]
+
+
+# A row id a request carries, for a column stored as a signed 64-bit integer.
+# StrictInt refuses a bool (``true`` was read as id 1) and a string; the
+# bounds keep an id out of the range that overflowed SQLite with a 500
+# (#665: discount_account_id/invoice_id/bill_id of 2**63 or more). The 422's
+# sentence names the field ("Discount account must be ... or less.").
+BIGINT_MAX = 9223372036854775807
+# The smallest a signed 64-bit column holds; a filter id below it overflowed
+# the same way (#855).
+BIGINT_MIN = -BIGINT_MAX - 1
+
+StrictId = Annotated[StrictInt, Field(ge=1, le=BIGINT_MAX)]
+
+
+# Money is kept in whole cents (#747). A payment or an allocation finer
+# than a cent was rounded on its own when stored: two allocations of 0.005
+# passed the "allocations exceed payment" check as 0.01 and were stored as
+# 0.01 each, two cents applied from a one-cent payment. Such an amount is
+# refused, not rounded, so what passes the checks is what is stored.
+def _finer_than_cents(value: Decimal) -> bool:
+    """Whether a finite Decimal has a nonzero digit past the cents, judged
+    on its digits (a quantize would round, or raise past 28 digits)."""
+    if not value.is_finite():
+        return False
+    _sign, digits, exponent = value.as_tuple()
+    if exponent >= -2:
+        return False
+    return any(digits[exponent + 2 :])
+
+
+def _plain(value: Decimal) -> str:
+    """The amount as sent, without an exponent or trailing zeros."""
+    text = format(value, "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def whole_cents(label: str):
+    """A validator refusing an amount finer than a cent, in a sentence that
+    names the field by `label` ("A payment amount is in whole cents; 0.005
+    isn't."). It judges the decimal the client sent, a JSON number or a
+    string alike, so it runs before a float field converts the value; a
+    value that isn't a number is left to the field's own validation."""
+
+    def check(value):
+        if value is None or isinstance(value, bool):
+            return value
+        try:
+            exact = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+        except (ArithmeticError, ValueError, TypeError):
+            return value
+        if _finer_than_cents(exact):
+            raise ValueError(f"{label} is in whole cents; {_plain(exact)} isn't.")
+        return value
+
+    return check
+
+
+def WholeCents(label: str, kind=Decimal):
+    """A money field of `kind` (Decimal, or float where a route still does
+    float arithmetic) that refuses anything finer than a cent (#747)."""
+    return Annotated[kind, BeforeValidator(whole_cents(label))]
+
+
+def check_quarter(v: int) -> int:
+    """A calendar quarter, 1 to 4: quarter 5 was a 400 where year 10000 is a
+    422 (#810), so a tax form's quarter is refused the way its year is, in
+    the 422 shape with this sentence as its message."""
+    if v not in (1, 2, 3, 4):
+        raise ValueError("Quarter must be 1, 2, 3 or 4.")
+    return v

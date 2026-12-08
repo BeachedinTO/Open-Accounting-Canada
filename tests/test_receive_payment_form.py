@@ -49,6 +49,44 @@ def probe():
     return {r["name"]: r for r in map(json.loads, out.stdout.splitlines())}
 
 
+def test_the_early_payment_discount_is_suggested_and_sent(probe):
+    """#664: the invoice's terms offer 2% until Sep 30; paid Sep 26, $6.25
+    comes off its $312.50 and Apply fills the rest. The other's discount
+    date has passed. The save sends each discount and the account."""
+    got = probe["discount"]
+    assert got["discounts"] == ["6.25", ""]
+    assert got["apply"] == ["306.25", "500.00"]
+    assert got["accountShown"] is True
+    assert "Fully allocated ($806.25)" in got["status"]
+    body = probe["discount-save"]["body"]
+    assert body["allocations"] == [
+        {"invoice_id": 11, "amount": 306.25, "discount": 6.25},
+        {"invoice_id": 12, "amount": 500},
+    ]
+    assert body["discount_account_id"] == 41
+
+
+def test_no_discount_goes_on_an_invoice_the_payment_does_not_reach(probe):
+    """Omarchy B3: both invoices were in their window, the payment covered
+    the first, and the save sent the second as {amount: 0, discount: 10},
+    which the server refused in a sentence naming neither."""
+    got = probe["discount-unreached"]
+    assert got["apply"] == ["306.25", ""]
+    assert got["discounts"] == ["6.25", ""]
+    assert probe["discount-unreached-save"]["body"]["allocations"] == [
+        {"invoice_id": 11, "amount": 306.25, "discount": 6.25}
+    ]
+
+
+def test_a_refused_discount_is_asked_and_sent_with_the_override(probe):
+    got = probe["discount-override"]
+    assert got["asked"] == (
+        "Invoice 1001's discount had to be taken by Sep 30, 2026; this payment "
+        "is dated Oct 2, 2026.\n\nTake the discount anyway?"
+    )
+    assert got["sent"] == [False, True]
+
+
 def test_typing_the_amount_applies_it_oldest_first(probe):
     assert probe["partial"]["apply"] == ["312.30", "87.70"]
     assert probe["partial"]["keepShown"] is False
@@ -99,7 +137,7 @@ def test_drafts_are_listed_oldest_first_and_voids_are_not(probe):
     js = _read("payments.js")
     load = js[js.index("async loadInvoices(") : js.index("_autoApply() {")]
     assert "status=sent" not in load and "status=partial" not in load
-    assert "/invoices?customer_id=${customerId}&open_only=true`" in load
+    assert "/invoices?customer_id=${customerId}&open_only=true&billed_to=true`" in load
 
 
 def test_a_draft_invoice_can_be_paid(client, seed_accounts, seed_customer):
@@ -133,7 +171,7 @@ def test_receive_payment_and_the_customer_page_offer_credits_to_apply():
     assert "/customers/${customerId}/credits" in load
     assert "showApplyCredit(" in js and "/payments/${creditId}/apply" in js
     assert "/credit-memos/${creditId}/apply" in js
-    view = js[js.index("async view(id)") : js.index("async void(id)")]
+    view = js[js.index("async view(id)") : js.index("async void(id")]
     assert "p.unapplied" in view and "showApplyCredit('payment'" in view
     customers = _read("customers.js")
     assert "/customers/${id}/credits" in customers
@@ -147,7 +185,7 @@ def test_a_received_payment_offers_no_check_and_names_invoices_by_number(
 ):
     js = _read("payments.js")
     assert "checks/print" not in js
-    view = js[js.index("async view(id)") : js.index("async void(id)")]
+    view = js[js.index("async view(id)") : js.index("async void(id")]
     assert "a.invoice_number" in view
 
     r = client.post(

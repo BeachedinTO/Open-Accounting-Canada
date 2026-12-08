@@ -263,11 +263,20 @@ def test_collector_finds_something():
 # - One-shot seeds run once during setup, not from the running SPA
 # - Legacy paths superseded by newer endpoints (kept for backwards compat)
 _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
+    ("POST", "/api/mercury/webhook"),  # signed balance events from Mercury
     ("POST", "/api/stripe/webhook"),  # legacy alias for provider webhook
+<<<<<<< HEAD
     # bsq: the US Schedule C and Pay Sales Tax screens became the HST page
     ("POST", "/api/reports/sales-tax/pay"),
     ("GET", "/api/tax/schedule-c"),
     ("GET", "/api/tax/schedule-c/csv"),
+=======
+    # Forgot your password (#719): the desktop launcher posts this for its
+    # own window with a secret the page never sees; the page only calls
+    # window.pywebview.api.reset_admin_password.
+    ("POST", "/api/auth/reset-at-computer"),
+    ("GET", "/api/auth/reset-at-computer"),  # the names, asked the same way
+>>>>>>> v2.32.3
     # A garnishment order is ended, never deleted; DELETE stays so an API
     # client is told why (405) and where to go (POST .../end).
     ("DELETE", "/api/deductions/garnishments/{order_id}"),
@@ -280,8 +289,11 @@ _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     # the Settings page and the invoice view put in an <img src> as a value,
     # not a literal the JS scan can see.
     ("GET", "/api/uploads/logo/{file_id}"),
+    # The logo before a sign-in (2.32.0): its address comes as a value
+    # (company_logo_url, logo_url in /api/companies) that the sign-in
+    # screen and Company Files put in an <img src>, not a literal.
+    ("GET", "/api/auth/company-logo"),
     ("POST", "/api/payroll/gross-up"),
-    ("POST", "/api/payroll/{run_id}/nacha"),
     ("POST", "/api/time-entries/classify"),
     # Legacy: superseded by /api/payroll/forms/* — kept until next major release.
     # Migration tracker in docs/todo.md. (The 1099 summary, the 1099-NEC and
@@ -324,6 +336,10 @@ _INTENTIONAL_BACKEND_ONLY: set[tuple[str, str]] = {
     ("POST", "/api/pto/accruals/year-end-carryover"),
     # DocumentAudit hash-chain viewer/verifier — endpoints ready, the
     # admin UI ("Compliance" tab) is future work (docs/todo.md).
+    # The vendor's bank-feed entries (#491): the page reads them inside its
+    # payment history (#569) now; the route stays for API readers and the
+    # feed tests.
+    ("GET", "/api/vendors/{vendor_id}/bank-entries"),
 }
 
 

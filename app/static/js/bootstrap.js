@@ -105,6 +105,17 @@
     const about = document.getElementById('about-btn');
     if (about) about.addEventListener('click', () => window.App && App.showAbout && App.showAbout());
 
+    // Contact support — the mailto form (support.js). Beside About in the top
+    // bar, and a line on the About/splash dialog.
+    const support = document.getElementById('support-btn');
+    if (support) support.addEventListener('click', () => window.SupportPage && SupportPage.open());
+    const supportLink = document.getElementById('splash-support-link');
+    if (supportLink) supportLink.addEventListener('click', (e) => {
+        e.preventDefault();
+        if (splash) splash.classList.add('hidden');
+        if (window.SupportPage) SupportPage.open();
+    });
+
     const theme = document.getElementById('theme-toggle');
     if (theme) theme.addEventListener('click', () => window.App && App.toggleTheme && App.toggleTheme());
 
@@ -123,7 +134,7 @@
     // skip link puts it there: standing, it made a mouse click on any blank
     // part of a page focus the content, so the next Tab went to the page's
     // first control and scrolled back to the top (2.22.0 review).
-    const skip = document.querySelector('.skip-link');
+    const skip = document.getElementById('skip-link');
     const main = document.getElementById('page-content');
     if (skip && main) skip.addEventListener('click', (e) => {
         e.preventDefault();
@@ -140,7 +151,7 @@
     // prompt, and the only way anywhere else was to quit the app.
     const logout = document.getElementById('logout-btn');
     if (logout) logout.addEventListener('click', async () => {
-        if (!confirm('Sign out of Slowbooks?')) return;
+        if (!confirm('Sign out of SlowBooks?')) return;
         try {
             await API.post('/auth/logout', {});
         } catch (_err) {

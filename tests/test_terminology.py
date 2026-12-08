@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 
 from app.services import terminology
-from app.services.terminology import NONPROFIT, PROTECTED_WORDS, Terms
+from app.services.terminology import CONSTRUCTION, NONPROFIT, PROTECTED_WORDS, Terms
 
 ROOT = Path(__file__).resolve().parent.parent
 TERMS_JS = ROOT / "app/static/js/terms.js"
@@ -26,6 +26,13 @@ def _js_dictionary() -> dict:
     src = TERMS_JS.read_text(encoding="utf-8")
     m = re.search(r"const TERMS_NONPROFIT = (\{.*?\});", src, re.S)
     assert m, "TERMS_NONPROFIT literal not found in terms.js"
+    return json.loads(m.group(1))
+
+
+def _js_construction_dictionary() -> dict:
+    src = TERMS_JS.read_text(encoding="utf-8")
+    m = re.search(r"const TERMS_CONSTRUCTION = (\{.*?\});", src, re.S)
+    assert m, "TERMS_CONSTRUCTION literal not found in terms.js"
     return json.loads(m.group(1))
 
 
@@ -49,6 +56,57 @@ def test_keys_are_business_words_and_values_differ():
     for key, value in NONPROFIT.items():
         assert key != value, key
         assert key[0].isupper(), key
+
+
+# ---------------------------------------------------------------------------
+# Construction dictionary — the same rules as the nonprofit one
+# ---------------------------------------------------------------------------
+
+
+def test_js_and_python_construction_dictionaries_agree():
+    assert _js_construction_dictionary() == CONSTRUCTION
+
+
+def test_construction_dictionary_obeys_every_rule():
+    for word in PROTECTED_WORDS:
+        assert word not in CONSTRUCTION, word
+    for key, value in CONSTRUCTION.items():
+        assert key != value, key
+        assert key[0].isupper(), key
+        assert not key.startswith("Sales "), key
+
+
+def test_has_words_gates_every_non_business_mode():
+    assert not Terms("business").has_words
+    assert Terms("nonprofit").has_words
+    assert Terms("construction").has_words
+
+
+def test_construction_mode_speaks_its_words():
+    t = Terms("construction")
+    assert t.is_construction
+    assert not t.is_nonprofit
+    assert t.has_words
+    assert t("Subcontractor") == "Sub"
+    assert t("Subcontractors") == "Subs"
+    assert t("subcontractor") == "sub"
+    # a contractor keeps every other business word
+    assert t("Invoice") == "Invoice"
+    assert t("Customer") == "Customer"
+    assert t("Job") == "Job"
+    # prose swap keeps case and leaves protected words alone
+    assert t.text("Pay the subcontractor") == "Pay the sub"
+    assert t.text("Sales Tax Report") == "Sales Tax Report"
+
+
+def test_company_type_round_trips_construction(client, db_session):
+    r = client.put("/api/settings", json={"company_type": "construction"})
+    assert r.status_code == 200, r.text
+    assert r.json()["company_type"] == "construction"
+    assert terminology.terms_from_db(db_session).is_construction
+    r = client.put("/api/settings", json={"company_type": "banana"})
+    assert r.status_code == 422
+    assert client.get("/api/settings").json()["company_type"] == "construction"
 
 
 # ---------------------------------------------------------------------------
@@ -106,9 +164,12 @@ def _shell_texts():
     ):
         inner = re.sub(r"<span[^>]*>.*?</span>", "", m.group(0), flags=re.S)
         texts.append(re.sub(r"<[^>]+>", "", inner).strip())
-    texts += re.findall(
-        r'<button class="tb-btn" data-action="[^"]*">([^<]+)</button>', html
-    )
+    # the Fast Rack's shipped new-document buttons (#912), a line to a span
+    for m in re.finditer(
+        r'<button class="tb-btn fr-btn"[^>]* data-action="[^"]*">(.*?)</button>', html
+    ):
+        texts.append(re.sub(r"<[^>]+>", "", m.group(1)).strip())
+    assert len(texts) > 3 and "Create Invoice" in texts, texts
     return [t.replace("&amp;", "&") for t in texts]
 
 
@@ -123,7 +184,12 @@ def test_shell_loads_terms_before_pages():
     html = INDEX.read_text(encoding="utf-8")
     assert html.index("terms.js") < html.index("customers.js")
     app_js = (ROOT / "app/static/js/app.js").read_text(encoding="utf-8")
-    assert "App.loadCompanySettings().then(" in app_js
+    # the first page waits for the settings (and the sign-in's state) since 2.24.0
+    # (and the Fast Rack's list, #912, read alongside)
+    assert (
+        "Promise.all([App.loadCompanySettings(), App.initSystemInfo(), rack]).then("
+        in app_js
+    )
     assert "App.applyTerminology();" in app_js
 
 
@@ -145,6 +211,32 @@ def test_company_type_round_trips_and_rejects_unknown_values(client):
     assert client.get("/api/settings").json()["company_type"] == "nonprofit"
     r = client.put("/api/settings", json={"company_type": "business"})
     assert r.json()["company_type"] == "business"
+
+
+def test_entity_type_round_trips_and_rejects_unknown_values(client):
+    # unset by default so existing companies see no change (#488)
+    assert client.get("/api/settings").json()["entity_type"] == ""
+    r = client.put("/api/settings", json={"entity_type": "s_corp"})
+    assert r.status_code == 200, r.text
+    assert r.json()["entity_type"] == "s_corp"
+    # the empty string is a valid value: it clears the setting
+    assert client.put("/api/settings", json={"entity_type": ""}).status_code == 200
+    r = client.put("/api/settings", json={"entity_type": "sole_prop"})
+    assert r.status_code == 422
+
+
+def test_llc_tax_election_round_trips_and_rejects_unknown_values(client):
+    assert client.get("/api/settings").json()["llc_tax_election"] == ""
+    # the election is only meaningful for an LLC and is cleared otherwise (#488)
+    r = client.put(
+        "/api/settings",
+        json={"entity_type": "llc", "llc_tax_election": "disregarded"},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["llc_tax_election"] == "disregarded"
+    assert client.put("/api/settings", json={"llc_tax_election": ""}).status_code == 200
+    r = client.put("/api/settings", json={"llc_tax_election": "banana"})
+    assert r.status_code == 422
 
 
 def test_terms_from_db_follow_the_setting(client, db_session):
@@ -278,7 +370,7 @@ def test_report_pdf_filenames_and_dashboard_follow_company_type(client, seed_acc
     )
     widgets = client.get("/api/dashboard/widgets").json()
     titles = {w["id"]: w["title"] for w in widgets["widgets"]}
-    assert titles["receivables"] == "Pledges Receivable"
+    assert titles["receivables"] == "Pledges & Invoices Receivable"
     assert titles["active_customers"] == "Active Donors"
     assert titles["pnl_month"].startswith("Activities:")
     assert "open_pos" not in widgets["default_order"]
@@ -346,7 +438,7 @@ _SWEEP_EXEMPT = {
 }
 _SWEEP_WORDS = re.compile(
     r"\b(Customers?|Invoices?|Sales Receipts?|Class(?:es)?|Jobs?|Net Income|"
-    r"Profit & Loss|P&L|Balance Sheet|Equity|Income|A/R|Receivables?)\b"
+    r"Profit & Loss|P&L|Balance Sheet|Equity|Income|A/R|Receivables?|Subcontractors?)\b"
 )
 
 
@@ -402,16 +494,28 @@ def test_no_unwrapped_business_words_in_spa_text():
     """Every hit must be an App.routes label (rewritten at boot by
     applyTerminology — see test_route_labels_are_rewritten_at_boot); anything
     else is a leak the nonprofit switch will show."""
-    keys = set(NONPROFIT)
+    keys = set(NONPROFIT) | set(CONSTRUCTION)
     # the App.routes table: from "routes: {" to the first line that closes
     # it at the object's indent (the table grows as pages get addresses)
     lines = (ROOT / "app/static/js/app.js").read_text(encoding="utf-8").splitlines()
     start = next(i for i, ln in enumerate(lines, 1) if ln.strip() == "routes: {")
     end = next(i for i, ln in enumerate(lines, 1) if i > start and ln == "    },")
+    # the Fast Rack's catalog (#912): its labels are put in the company's
+    # words where they are drawn (FastRack.label, Terms.text)
+    rack = (ROOT / "app/static/js/fast_rack.js").read_text(encoding="utf-8")
+    assert "Terms.text(item.label)" in rack
+    rack_lines = rack.splitlines()
+    rack_start = next(
+        i for i, ln in enumerate(rack_lines, 1) if ln.strip() == "CATALOG: ["
+    )
+    rack_end = next(
+        i for i, ln in enumerate(rack_lines, 1) if i > rack_start and ln == "    ],"
+    )
     leaks = [
         h
         for h in _sweep_hits()
         if not (h[0] == "app.js" and start < h[1] < end and h[2] in keys)
+        and not (h[0] == "fast_rack.js" and rack_start < h[1] < rack_end)
     ]
     assert leaks == [], "unwrapped business words in SPA text:\n" + "\n".join(
         f"  {f}:{n}: {t}" for f, n, t in leaks
@@ -421,8 +525,9 @@ def test_no_unwrapped_business_words_in_spa_text():
 def test_every_T_call_resolves_to_a_dictionary_key():
     """T('Job name') is not a key, so it rendered "Job name" for a nonprofit —
     the wrapper looked right and did nothing (2.9.1 audit). Every argument
-    must be a key, or a singular/plural of one, case-insensitively."""
-    keys = {k.lower() for k in NONPROFIT}
+    must be a key, or a singular/plural of one, case-insensitively, in one
+    of the company-type dictionaries (nonprofit or construction)."""
+    keys = {k.lower() for k in {**NONPROFIT, **CONSTRUCTION}}
 
     def resolves(arg):
         a = arg.lower()

@@ -1,7 +1,10 @@
 #!/bin/bash
-set -e
+# pipefail: the boot self-check below pipes pytest through tail, and
+# without it the `if` read tail's exit code, so a failed check never
+# stopped the container (2.31.3).
+set -eo pipefail
 
-echo "Slowbooks Pro 2026 — Starting up..."
+echo "SlowBooks Pro 2026 — Starting up..."
 
 # Wait for PostgreSQL (max 30 seconds)
 echo "Waiting for PostgreSQL..."
@@ -43,7 +46,13 @@ if [ -z "${SKIP_BOOT_SELFCHECK:-}" ] && python -c "import pytest" 2>/dev/null; t
     fi
 fi
 
-echo "Starting Slowbooks Pro 2026 on port ${APP_PORT:-3001}..."
+echo "Starting SlowBooks Pro 2026 on port ${APP_PORT:-3001}..."
+
+# Reverse-proxy client-IP trust needs no flag here: uvicorn reads
+# FORWARDED_ALLOW_IPS from the environment on its own (default 127.0.0.1, so
+# set it to the proxy's address or CIDR behind a proxy) and --proxy-headers is
+# on by default. A directly reachable deploy never trusts a spoofable header.
+
 # Multi-worker production mode.
 # uvloop + httptools come from uvicorn[standard], explicit for clarity.
 # APP_WORKERS defaults to 2 (tunable via docker-compose env or .env).

@@ -15,10 +15,19 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 
+from app.services.terminology import said
 from app.database import get_db
 from app.models.attachments import Attachment
-from app.schemas.attachments import AttachmentResponse
-from app.services import file_store
+from app.models.bills import Bill
+from app.models.contacts import Customer, Vendor
+from app.models.estimates import Estimate
+from app.models.field_tickets import FieldTicket
+from app.models.invoices import Invoice
+from app.models.purchase_orders import PurchaseOrder
+from app.models.vendor_credits import VendorCredit
+from app.models.transactions import Transaction
+from app.schemas.attachments import AttachmentResponse, PendingAttachmentResponse
+from app.services import file_store, pending_attachments
 
 router = APIRouter(prefix="/api/attachments", tags=["attachments"])
 
@@ -41,6 +50,16 @@ _ENTITY_TYPE_DIRS = {
     # to equity — an Expense can only be paid from an asset or liability),
     # and its receipt belongs in the company file with it (#281).
     "journal_entry": "journal_entry",
+    # A check, deposit or card charge typed straight into a register has its
+    # receipt too, keyed by the entry's id, so it need not be re-entered as
+    # an Expense just to hold the file (#600).
+    "bank_entry": "bank_entry",
+    # A charge entered on Credit Card Charges: its receipt is kept with it,
+    # attached before the first save or after (#796).
+    "cc_charge": "cc_charge",
+    # A field ticket's photo of the signed paper (construction mode): v1's
+    # signature is the typed name and date plus this.
+    "field_ticket": "field_ticket",
 }
 
 # Whitelist of MIME types we accept for attachments. An attachment is served
@@ -107,6 +126,66 @@ def _entity_type(entity_type: str) -> str:
     return type_dir
 
 
+# The table a record type's id is a row of, and the record's name in the
+# 404. A register entry, an expense and a journal entry are transactions,
+# checked by their source below.
+_RECORD_TABLES = {
+    "invoice": (Invoice, "Invoice"),
+    "bill": (Bill, "Bill"),
+    "estimate": (Estimate, "Estimate"),
+    "purchase_order": (PurchaseOrder, "Purchase order"),
+    "vendor_credit": (VendorCredit, "Vendor credit"),
+    "vendor": (Vendor, "Vendor"),
+    "customer": (Customer, "Customer"),
+    "field_ticket": (FieldTicket, "Field ticket"),
+}
+
+
+# The record types that are a transaction: an expense and a card charge of
+# their own kind, a journal entry any transaction.
+_TRANSACTION_LABELS = {
+    "expense": "Expense",
+    "cc_charge": "Card charge",
+    "journal_entry": "Journal entry",
+}
+
+
+def _check_record(db: Session, entity_type: str, entity_id: int) -> None:
+    """A register entry's id must be a register entry's: 404 for any other
+    transaction (an invoice's posting, a transfer) or none at all."""
+    if entity_type != "bank_entry":
+        return
+    found = (
+        db.query(Transaction.id)
+        .filter(Transaction.id == entity_id, Transaction.source_type == "bank_entry")
+        .first()
+    )
+    if not found:
+        raise HTTPException(status_code=404, detail="Bank entry not found")
+
+
+def _check_upload_record(db: Session, entity_type: str, entity_id: int) -> None:
+    """A file is attached only to a record that is there: 404 otherwise. A
+    file accepted for a record not yet made was shown on the next record
+    given that id (a field ticket's, #731). Existence only: a void record
+    still takes a file. An expense or a journal entry is a transaction of
+    its kind."""
+    _check_record(db, entity_type, entity_id)
+    if entity_type in _TRANSACTION_LABELS:
+        query = db.query(Transaction.id).filter(Transaction.id == entity_id)
+        if entity_type in ("expense", "cc_charge"):
+            query = query.filter(Transaction.source_type == entity_type)
+        if query.first() is None:
+            label = _TRANSACTION_LABELS[entity_type]
+            raise HTTPException(status_code=404, detail=f"{label} not found")
+        return
+    if entity_type not in _RECORD_TABLES:
+        return
+    table, label = _RECORD_TABLES[entity_type]
+    if db.query(table.id).filter(table.id == entity_id).first() is None:
+        raise HTTPException(status_code=404, detail=f"{label} not found")
+
+
 def _record_attachment(db: Session, attachment_id: int) -> Attachment | None:
     """An attachment on a record — never an employee document. Those share
     the table, and this route has none of their admin-only rule: a read-only
@@ -122,6 +201,59 @@ def _record_attachment(db: Session, attachment_id: int) -> Attachment | None:
     )
 
 
+async def _read_upload(file: UploadFile) -> tuple[str, bytes]:
+    """The upload's safe name and bytes, or the 400 that says what is wrong
+    with it: the same refusals for a saved record and a form not yet saved."""
+    safe_filename = _sanitize_filename(file.filename or "")
+    extension = Path(safe_filename).suffix.lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(
+            status_code=400,
+            detail=said("File extension '{}' not allowed", extension),
+        )
+    if file.content_type not in ALLOWED_MIME_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=said("MIME type '{}' not allowed", file.content_type),
+        )
+
+    content = await file.read()
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large (max 50MB)")
+    return safe_filename, content
+
+
+# A file for a new bill, expense or card charge, before its first save
+# (#796): held until the create call names its id, then attached to the
+# record it made. Declared above the catch-all routes, like download below.
+@router.post("/pending", response_model=PendingAttachmentResponse, status_code=201)
+async def upload_pending_attachment(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+):
+    safe_filename, content = await _read_upload(file)
+    row = pending_attachments.hold(
+        db, filename=safe_filename, content_type=file.content_type, data=content
+    )
+    db.commit()
+    return PendingAttachmentResponse(
+        id=row.token,
+        filename=row.original_name,
+        mime_type=row.content_type,
+        file_size=row.size,
+        expires_at=pending_attachments.expires_at(row),
+    )
+
+
+@router.delete("/pending/{pending_id}")
+def discard_pending_attachment(pending_id: str, db: Session = Depends(get_db)):
+    """Taken off the form before it was saved, or the form was cancelled.
+    Idempotent: a file already gone (saved, swept) is not an error."""
+    pending_attachments.discard(db, pending_id)
+    db.commit()
+    return {"status": "deleted"}
+
+
 @router.post(
     "/{entity_type}/{entity_id}", response_model=AttachmentResponse, status_code=201
 )
@@ -132,23 +264,8 @@ async def upload_attachment(
     db: Session = Depends(get_db),
 ):
     _entity_type(entity_type)
-
-    safe_filename = _sanitize_filename(file.filename or "")
-    extension = Path(safe_filename).suffix.lower()
-    if extension not in ALLOWED_EXTENSIONS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"File extension '{extension}' not allowed",
-        )
-    if file.content_type not in ALLOWED_MIME_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"MIME type '{file.content_type}' not allowed",
-        )
-
-    content = await file.read()
-    if len(content) > 50 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="File too large (max 50MB)")
+    _check_upload_record(db, entity_type, entity_id)
+    safe_filename, content = await _read_upload(file)
 
     # A row of its own every time: a second "receipt.pdf" on the same record
     # is a second file, and the first is kept.
@@ -183,6 +300,7 @@ def download_attachment(attachment_id: int, db: Session = Depends(get_db)):
 @router.get("/{entity_type}/{entity_id}", response_model=list[AttachmentResponse])
 def list_attachments(entity_type: str, entity_id: int, db: Session = Depends(get_db)):
     _entity_type(entity_type)
+    _check_record(db, entity_type, entity_id)
     return (
         db.query(Attachment)
         .filter(

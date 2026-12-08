@@ -28,7 +28,7 @@ concurrency:
 jobs:
   build:
     name: Build unsigned macOS arm64 app
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -63,7 +63,10 @@ jobs:
           APP_VERSION="$(python -c 'from app import __version__; print(__version__)')"
           [[ "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            test "$GITHUB_REF_NAME" = "v$APP_VERSION"
+            # A pre-release tag (v2.33.0-rc.1, v2.32.0-beta.1) builds the
+            # version it is a pre-release OF: only "-rc.<number>" or
+            # "-beta.<number>" may follow the version.
+            [[ "${GITHUB_REF_NAME}" =~ ^v${APP_VERSION//./\\.}(-(rc|beta)\.[0-9]+)?$ ]]
           fi
           echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
           echo "APP_BUILD_SHA=$GITHUB_SHA" >> "$GITHUB_ENV"
@@ -90,9 +93,9 @@ jobs:
       - name: Build the application icon
         run: |
           python packaging/macos/build_icon.py \
-            assets/icon-256.png "$RUNNER_TEMP/SlowBooksPro.iconset"
+            assets/icon-1024.png "$RUNNER_TEMP/SlowBooksPro.iconset"
           iconutil -c icns "$RUNNER_TEMP/SlowBooksPro.iconset" \
-            -o packaging/macos/slowbookspro.icns
+            -o packaging/macos/slowbookspro-sbp.icns
 
       - name: Build the app with PyInstaller
         run: |
@@ -123,8 +126,19 @@ jobs:
           bundle_version="$(plutil -extract CFBundleVersion raw -o - "$app/Contents/Info.plist")"
           test "$bundle_version" = "${APP_VERSION}+${GITHUB_SHA:0:12}"
           test "$bundle_version" != "$APP_VERSION"
-          test "$(plutil -extract LSMinimumSystemVersion raw -o - \
-            "$app/Contents/Info.plist")" = "14.0"
+          min_os="$(plutil -extract LSMinimumSystemVersion raw -o - \
+            "$app/Contents/Info.plist")"
+          test "$min_os" = "15.0"
+          # A bundled library built for a newer macOS than the bundle
+          # declares crashes the app at launch on the older one (2.25.0's
+          # Homebrew libraries were macOS 14, built on macos-14). vtool
+          # reads one file per call.
+          highest="$(find "$app" -type f \( -name '*.dylib' -o -name '*.so' \) -print0 \
+            | xargs -0 -n1 vtool -show-build 2>/dev/null \
+            | awk '/minos/{print $2}' | sort -V | tail -1)"
+          echo "Declared minimum macOS $min_os; highest library minimum $highest"
+          test -n "$highest"
+          test "$(printf '%s\n%s\n' "$highest" "$min_os" | sort -V | tail -1)" = "$min_os"
           test "$(lipo -archs "$app/Contents/MacOS/SlowBooksPro")" = "arm64"
           codesign --verify --deep --strict --verbose=2 "$app"
           python packaging/macos/audit_bundle.py "$app" \
@@ -147,7 +161,13 @@ jobs:
           else
             echo "No launcher.log was written."
           fi
-          exit "$status"
+          if [[ "$status" -ne 0 ]]; then
+            exit "$status"
+          fi
+          # Build identity (#816): the running bundle names the commit it was
+          # built from, the same <version>+<sha> as CFBundleVersion, About and
+          # Contact support's diagnostics.
+          grep -F "smoke: version ${APP_VERSION}+${GITHUB_SHA:0:12}" "$log"
 
       - name: Package unsigned transport artifacts and provenance
         run: |
@@ -161,12 +181,34 @@ jobs:
             "$artifact_dir/${BUILD_BASENAME}-unsigned-app.zip"
           ditto "$app" "$stage/SlowBooks Pro.app"
           ln -s /Applications "$stage/Applications"
-          hdiutil create -volname "SlowBooks Pro" \
-            -srcfolder "$stage" -ov -format UDZO \
-            "$artifact_dir/${BUILD_BASENAME}-unsigned.dmg"
+          # hdiutil create fails with "Resource busy" now and then on
+          # GitHub's macOS runners right after a large copy like the ditto
+          # above (run 40800371868, 2026-10-28; a known runner flake). Let
+          # the copy settle, and give the create a few tries.
+          sync
+          for attempt in 1 2 3 4 5; do
+            if hdiutil create -volname "SlowBooks Pro" \
+                -srcfolder "$stage" -ov -format UDZO \
+                "$artifact_dir/${BUILD_BASENAME}-unsigned.dmg"; then
+              break
+            fi
+            if [ "$attempt" = 5 ]; then echo "hdiutil create failed 5 times"; exit 1; fi
+            echo "hdiutil create failed (attempt $attempt of 5); retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
 
           unzip -tq "$artifact_dir/${BUILD_BASENAME}-unsigned-app.zip"
-          hdiutil verify "$artifact_dir/${BUILD_BASENAME}-unsigned.dmg"
+          # hdiutil verify blips the same way ("Resource temporarily
+          # unavailable" right after the image was written, run 42697156611;
+          # #758), so it gets the same tries.
+          for attempt in 1 2 3 4 5; do
+            if hdiutil verify "$artifact_dir/${BUILD_BASENAME}-unsigned.dmg"; then
+              break
+            fi
+            if [ "$attempt" = 5 ]; then echo "hdiutil verify failed 5 times"; exit 1; fi
+            echo "hdiutil verify failed (attempt $attempt of 5); retrying in $((attempt * 5))s"
+            sleep $((attempt * 5))
+          done
           cp "$RUNNER_TEMP/native-linkage.txt" "$artifact_dir/native-linkage.txt"
           python -m pip freeze --all > "$artifact_dir/pip-freeze.txt"
           brew list --versions pango fontconfig gobject-introspection \
@@ -212,7 +254,7 @@ jobs:
     needs: build
     # Signing secrets exist only in the canonical repo; forks build unsigned.
     if: github.repository == 'VonHoltenCodes/SlowBooks-Pro-2026'
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -263,6 +305,20 @@ jobs:
             --apple-id "$APPLE_ID" \
             --team-id "$APPLE_TEAM_ID" \
             --password "$APPLE_APP_PASSWORD"
+
+      # xcrun stapler fetches and checks the notarization ticket from Apple's
+      # CloudKit over HTTP/3 (UDP 443) once the first response advertises it,
+      # and that path drops on GitHub-hosted macOS runners: "The network
+      # connection was lost" after ~7 s, stapler exit 68, on every other
+      # call (four sign jobs in a row on 2026-10-28; GitHub reproduced it,
+      # actions/runner-images#14924). Refusing UDP 443 for this job makes
+      # stapler fall back to HTTPS over TCP, which works every time.
+      # notarytool, the timestamp service and the artifact upload are TCP
+      # and unaffected. Product issue #634.
+      - name: Keep stapler on TCP (actions/runner-images#14924)
+        run: |
+          echo "block return out quick proto udp from any to any port 443" | sudo pfctl -f -
+          sudo pfctl -E
 
       - name: Sign, notarize, and staple via release.py
         run: |
@@ -335,6 +391,8 @@ jobs:
       - name: Attach to release
         uses: softprops/action-gh-release@v2
         with:
+          # a -rc.N or -beta.N tag's release is a pre-release (see windows.yml)
+          prerelease: ${{ contains(github.ref_name, '-rc.') || contains(github.ref_name, '-beta.') }}
           files: |
             dist/SlowBooksPro-*-macos-arm64.dmg
             dist/SlowBooksPro-macos-arm64.dmg

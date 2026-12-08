@@ -17,6 +17,7 @@ from sqlalchemy import (
     Enum,
     Boolean,
     Numeric,
+    Date,
     DateTime,
     Text,
     ForeignKey,
@@ -32,6 +33,12 @@ class ItemType(str, enum.Enum):
     SERVICE = "service"  # itService
     MATERIAL = "material"  # itNonInventory — renamed for clarity
     LABOR = "labor"  # itOtherCharge — labor/hourly billing
+
+
+# The item types that can hold stock, matching the form's Inventory Tracking
+# fieldset. A service or labor item with track_inventory forced on via the API
+# is not one of these, so it never posts an opening movement or value.
+TRACKABLE_ITEM_TYPES = (ItemType.PRODUCT, ItemType.MATERIAL)
 
 
 class MovementType(str, enum.Enum):
@@ -50,6 +57,9 @@ class Item(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     name = Column(String(200), nullable=False)
+    # A short code the item is found by ("2x6-16"), optional and unique when
+    # set (#445). The routes also refuse one that differs only in capitals.
+    code = Column(String(50), nullable=True, unique=True, index=True)
     item_type = Column(Enum(ItemType), nullable=False)
     description = Column(Text, nullable=True)
     rate = Column(Numeric(17, 4), default=0)  # unit price, to 4 places
@@ -60,6 +70,12 @@ class Item(Base):
     expense_account_id = Column(Integer, ForeignKey("accounts.id"), nullable=True)
     is_taxable = Column(Boolean, default=True)
     is_active = Column(Boolean, default=True)
+    # A discount or concession item (#639): a line on it may carry a
+    # negative price, which comes off the item's income account. The item a
+    # QuickBooks Online discount came in on was marked the same way by the
+    # migration that added the column (d2f7a9c4e6b1), so one rule covers
+    # both: services/discount_items.py.
+    allows_negative_price = Column(Boolean, default=False, nullable=False)
 
     # ---- Phase 11: inventory tracking ----
     # Only items with track_inventory=True hit the inventory ledger; the rest
@@ -112,8 +128,38 @@ class InventoryMovement(Base):
         Integer, ForeignKey("transactions.id"), nullable=True
     )  # COGS/inventory JE
     memo = Column(Text, nullable=True)
+    # A VOID movement names the SALE movement it reverses (#622), so a later
+    # reversal knows exactly what each posting has left and comes off the
+    # same accounts at the same cost. A credit memo's RETURN_IN names the
+    # SALE posting its cost comes back against, and the memo's void names
+    # the RETURN_IN it takes out (#641). Null on rows from before 2.30.
+    reverses_movement_id = Column(
+        Integer, ForeignKey("inventory_movements.id"), nullable=True, index=True
+    )
 
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     item = relationship("Item", back_populates="movements")
+    transaction = relationship("Transaction", foreign_keys=[transaction_id])
+
+
+class InventoryAdjustment(Base):
+    """One inventory adjustment of several items (#801): a count that moves
+    twenty items is one adjustment, with one journal entry for the lot.
+    Its lines are its movements, source_type "inventory_adjustment" and
+    source_id this id, one per item, so an item's history names the
+    adjustment it was part of. A one-item adjustment made on the item
+    (POST /api/items/{id}/adjust) is not one of these: it keeps its own
+    source_type "adjustment", as before."""
+
+    __tablename__ = "inventory_adjustments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    date = Column(Date, nullable=False)
+    memo = Column(Text, nullable=True)
+    # the entry the adjustment posted; None when every line moved stock at
+    # no cost, so there was nothing to post
+    transaction_id = Column(Integer, ForeignKey("transactions.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
     transaction = relationship("Transaction", foreign_keys=[transaction_id])

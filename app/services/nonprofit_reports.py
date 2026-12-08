@@ -42,17 +42,28 @@ from sqlalchemy.orm import Session
 from app.models.accounts import Account, AccountType
 from app.models.classes import FUNCTIONS, TxnClass
 from app.models.transactions import Transaction, TransactionLine
+from app.services import cash_basis
 from app.services.accounting import (
+    NONPROFIT_ACCOUNTS,
     _q,
-    get_net_assets_with_restriction_id,
-    get_net_assets_without_restriction_id,
+    find_nonprofit_account,
 )
 from app.services.classes_service import (
+    UNCATEGORIZED_NAME,
     class_attribution,
+    find_uncategorized_class_id,
     restricted_class_ids,
-    uncategorized_class_id,
 )
 from app.services.csv_export import _SafeWriter
+from app.services.statement_layout import (
+    account_chart,
+    account_path,
+    bs_group_totals,
+    bs_groups,
+    bs_print_details,
+    mark_bs_lines,
+    family_rows,
+)
 
 _DEBIT_NORMAL = {AccountType.ASSET, AccountType.EXPENSE, AccountType.COGS}
 _EXPENSE_TYPES = (AccountType.EXPENSE, AccountType.COGS)
@@ -71,7 +82,11 @@ def _f(v) -> float:
 
 
 def _account_totals(
-    db: Session, acct_type: AccountType, start: Optional[date], end: Optional[date]
+    db: Session,
+    acct_type: AccountType,
+    start: Optional[date],
+    end: Optional[date],
+    basis: str = "accrual",
 ) -> list[dict]:
     """Per-account natural-balance totals (mirror of the balance sheet's
     helper, kept here so the statements never depend on a route module)."""
@@ -80,6 +95,7 @@ def _account_totals(
             Account.id,
             Account.name,
             Account.account_number,
+            Account.detail_type,
             sqlfunc.coalesce(sqlfunc.sum(TransactionLine.debit), 0),
             sqlfunc.coalesce(sqlfunc.sum(TransactionLine.credit), 0),
         )
@@ -93,9 +109,13 @@ def _account_totals(
     if end is not None:
         q = q.filter(Transaction.date <= end)
     rows = []
-    for acct_id, name, number, dr, cr in q.group_by(
-        Account.id, Account.name, Account.account_number
-    ).all():
+    for acct_id, name, number, detail, dr, cr in (
+        q.group_by(
+            Account.id, Account.name, Account.account_number, Account.detail_type
+        )
+        .execution_options(**cash_basis.reading(basis))
+        .all()
+    ):
         dr, cr = Decimal(str(dr)), Decimal(str(cr))
         amount = (dr - cr) if acct_type in _DEBIT_NORMAL else (cr - dr)
         rows.append(
@@ -103,6 +123,7 @@ def _account_totals(
                 "account_id": acct_id,
                 "account_name": name,
                 "account_number": number,
+                "detail_type": detail,
                 "amount": _f(amount),
             }
         )
@@ -116,10 +137,11 @@ def _class_totals(
     start: Optional[date],
     end: Optional[date],
     account_id: Optional[int] = None,
+    basis: str = "accrual",
 ) -> list[tuple]:
     """(class_id, account_id, account_name, account_number, account_type,
     debit, credit) grouped by the fund a line belongs to."""
-    uncat = uncategorized_class_id(db)
+    uncat = find_uncategorized_class_id(db)
     cls = class_attribution(uncat).label("cls")
     q = (
         db.query(
@@ -143,20 +165,27 @@ def _class_totals(
         q = q.filter(Transaction.date >= start)
     if end is not None:
         q = q.filter(Transaction.date <= end)
-    return q.group_by(
-        cls, Account.id, Account.name, Account.account_number, Account.account_type
-    ).all()
+    return (
+        q.group_by(
+            cls, Account.id, Account.name, Account.account_number, Account.account_type
+        )
+        .execution_options(**cash_basis.reading(basis))
+        .all()
+    )
 
 
 def _income_by_restriction(
-    db: Session, start: Optional[date], end: Optional[date]
+    db: Session,
+    start: Optional[date],
+    end: Optional[date],
+    basis: str = "accrual",
 ) -> tuple[Decimal, Decimal, dict]:
     """(without, with, per-account {id: {name, number, without, with}})."""
     restricted = restricted_class_ids(db)
     per: dict[int, dict] = {}
     tot_without = tot_with = ZERO
     for cls_id, acct_id, name, number, _t, dr, cr in _class_totals(
-        db, (AccountType.INCOME,), start, end
+        db, (AccountType.INCOME,), start, end, basis=basis
     ):
         amt = Decimal(str(cr)) - Decimal(str(dr))
         row = per.setdefault(
@@ -178,10 +207,17 @@ def _income_by_restriction(
     return tot_without, tot_with, per
 
 
-def _net_releases(db: Session, start: Optional[date], end: Optional[date]) -> Decimal:
+def _net_releases(
+    db: Session,
+    start: Optional[date],
+    end: Optional[date],
+    basis: str = "accrual",
+) -> Decimal:
     """Net debits on Net Assets With Donor Restrictions in the period —
     releases, less any voided ones."""
-    with_id = get_net_assets_with_restriction_id(db)
+    with_acct = find_nonprofit_account(db, "3400")
+    if with_acct is None:
+        return ZERO
     q = (
         db.query(
             sqlfunc.coalesce(
@@ -190,53 +226,72 @@ def _net_releases(db: Session, start: Optional[date], end: Optional[date]) -> De
         )
         .select_from(Transaction)
         .join(TransactionLine, TransactionLine.transaction_id == Transaction.id)
-        .filter(TransactionLine.account_id == with_id)
+        .filter(TransactionLine.account_id == with_acct.id)
     )
     if start is not None:
         q = q.filter(Transaction.date >= start)
     if end is not None:
         q = q.filter(Transaction.date <= end)
-    return _dec(q.scalar())
+    return _dec(q.execution_options(**cash_basis.reading(basis)).scalar())
 
 
 # ── Statement of Financial Position ──────────────────────────────────────
 
 
-def statement_of_financial_position(db: Session, as_of: date) -> dict:
-    with_id = get_net_assets_with_restriction_id(db)
-    without_id = get_net_assets_without_restriction_id(db)
-    assets = _account_totals(db, AccountType.ASSET, None, as_of)
-    liabilities = _account_totals(db, AccountType.LIABILITY, None, as_of)
-    equity = _account_totals(db, AccountType.EQUITY, None, as_of)
+def _net_asset_account(db: Session, number: str) -> tuple:
+    """(id, name, number) of a net-asset account, 3300 or 3400. While the
+    chart has none (a read never adds it, #662) it is the row the account
+    would be, with no id: its name, and its number unless the chart uses it."""
+    acct = find_nonprofit_account(db, number)
+    if acct is not None:
+        return acct.id, acct.name, acct.account_number
+    name = next(n for num, n, _t in NONPROFIT_ACCOUNTS if num == number)
+    taken = db.query(Account.id).filter(Account.account_number == number).first()
+    return None, name, None if taken else number
+
+
+def statement_of_financial_position(
+    db: Session, as_of: date, basis: str = "accrual"
+) -> dict:
+    with_id, with_name, with_number = _net_asset_account(db, "3400")
+    without_id, without_name, without_number = _net_asset_account(db, "3300")
+    # a default-typed sub-account prints in its parent's group, as on the
+    # Balance Sheet (2.28.0): display only
+    placed = bs_print_details(db)
+    assets = mark_bs_lines(
+        _account_totals(db, AccountType.ASSET, None, as_of, basis), placed
+    )
+    liabilities = mark_bs_lines(
+        _account_totals(db, AccountType.LIABILITY, None, as_of, basis), placed
+    )
+    equity = _account_totals(db, AccountType.EQUITY, None, as_of, basis)
 
     real = {r["account_id"]: Decimal(str(r["amount"])) for r in equity}
     other_equity = [r for r in equity if r["account_id"] not in (with_id, without_id)]
     other_total = sum((Decimal(str(r["amount"])) for r in other_equity), ZERO)
 
-    income_without, income_with, _ = _income_by_restriction(db, None, as_of)
+    income_without, income_with, _ = _income_by_restriction(db, None, as_of, basis)
     expenses = sum(
         (
             Decimal(str(r["amount"]))
-            for r in _account_totals(db, AccountType.EXPENSE, None, as_of)
+            for r in _account_totals(db, AccountType.EXPENSE, None, as_of, basis)
         ),
         ZERO,
     ) + sum(
         (
             Decimal(str(r["amount"]))
-            for r in _account_totals(db, AccountType.COGS, None, as_of)
+            for r in _account_totals(db, AccountType.COGS, None, as_of, basis)
         ),
         ZERO,
     )
     without_composed = real.get(without_id, ZERO) + income_without - expenses
     with_composed = real.get(with_id, ZERO) + income_with
 
-    with_acct = db.get(Account, with_id)
-    without_acct = db.get(Account, without_id)
     net_assets = list(other_equity) + [
         {
             "account_id": without_id,
-            "account_name": without_acct.name,
-            "account_number": without_acct.account_number,
+            "account_name": without_name,
+            "account_number": without_number,
             "amount": _f(without_composed),
             "detail": {
                 "opening": _f(real.get(without_id, ZERO)),
@@ -245,8 +300,8 @@ def statement_of_financial_position(db: Session, as_of: date) -> dict:
         },
         {
             "account_id": with_id,
-            "account_name": with_acct.name,
-            "account_number": with_acct.account_number,
+            "account_name": with_name,
+            "account_number": with_number,
             "amount": _f(with_composed),
             "detail": {
                 "opening": _f(real.get(with_id, ZERO)),
@@ -259,8 +314,21 @@ def statement_of_financial_position(db: Session, as_of: date) -> dict:
     net_without = other_total + without_composed
     return {
         "as_of_date": as_of.isoformat(),
+        "basis": basis,
+        "basis_note": cash_basis.receivable_note(db, as_of, basis),
         "assets": assets,
         "liabilities": liabilities,
+        # Current / Fixed / Other Assets, Current / Long Term Liabilities
+        # (#390), as the Balance Sheet groups them; Net Assets as before
+        "groups": {
+            side: [
+                {"heading": heading, "total_key": key, "lines": lines}
+                for heading, key, lines in bs_groups(rows, side)
+            ]
+            for side, rows in (("assets", assets), ("liabilities", liabilities))
+        },
+        **bs_group_totals(assets, "assets"),
+        **bs_group_totals(liabilities, "liabilities"),
         "net_assets": net_assets,
         "total_assets": _f(total_assets),
         "total_liabilities": _f(total_liabilities),
@@ -276,8 +344,10 @@ def statement_of_financial_position(db: Session, as_of: date) -> dict:
 # ── Statement of Activities ──────────────────────────────────────────────
 
 
-def statement_of_activities(db: Session, start: date, end: date) -> dict:
-    inc_without, inc_with, per = _income_by_restriction(db, start, end)
+def statement_of_activities(
+    db: Session, start: date, end: date, basis: str = "accrual"
+) -> dict:
+    inc_without, inc_with, per = _income_by_restriction(db, start, end, basis)
     revenue = [
         {
             "account_id": r["account_id"],
@@ -291,10 +361,10 @@ def statement_of_activities(db: Session, start: date, end: date) -> dict:
             per.values(), key=lambda r: (r["account_number"] or "", r["account_name"])
         )
     ]
-    releases = _net_releases(db, start, end)
-    expense_rows = _account_totals(db, AccountType.COGS, start, end) + _account_totals(
-        db, AccountType.EXPENSE, start, end
-    )
+    releases = _net_releases(db, start, end, basis)
+    expense_rows = _account_totals(
+        db, AccountType.COGS, start, end, basis
+    ) + _account_totals(db, AccountType.EXPENSE, start, end, basis)
     expenses = [
         {
             "account_id": r["account_id"],
@@ -309,23 +379,60 @@ def statement_of_activities(db: Session, start: date, end: date) -> dict:
     total_expenses = sum((Decimal(str(r["amount"])) for r in expense_rows), ZERO)
     change_without = inc_without + releases - total_expenses
     change_with = inc_with - releases
-    return {
-        "start_date": start.isoformat(),
-        "end_date": end.isoformat(),
-        "revenue": revenue,
-        "releases": {"without": _f(releases), "with": _f(-releases), "total": 0.0},
-        "expenses": expenses,
-        "totals": {
-            "revenue_without": _f(inc_without),
-            "revenue_with": _f(inc_with),
-            "revenue": _f(inc_without + inc_with),
-            "releases": _f(releases),
-            "expenses": _f(total_expenses),
-            "change_without": _f(change_without),
-            "change_with": _f(change_with),
-            "change_total": _f(change_without + change_with),
+    return _activities_layout(
+        db,
+        {
+            "start_date": start.isoformat(),
+            "end_date": end.isoformat(),
+            "basis": basis,
+            "basis_note": cash_basis.receivable_note(db, end, basis),
+            "revenue": revenue,
+            "releases": {"without": _f(releases), "with": _f(-releases), "total": 0.0},
+            "expenses": expenses,
+            "totals": {
+                "revenue_without": _f(inc_without),
+                "revenue_with": _f(inc_with),
+                "revenue": _f(inc_without + inc_with),
+                "releases": _f(releases),
+                "expenses": _f(total_expenses),
+                "change_without": _f(change_without),
+                "change_with": _f(change_with),
+                "change_total": _f(change_without + change_with),
+            },
         },
+    )
+
+
+def _activities_layout(db: Session, data: dict) -> dict:
+    """Sub-accounts beneath their parents (#416): `tree` holds the revenue
+    and expense lines as printed rows, a family total under each parent,
+    for the screen and the PDF; each line also carries its full
+    `account_path` ("Travel: Hotel") for the flat CSV. A parent of the
+    other side (an expense under an income account) does not gather it."""
+    chart = account_chart(db)
+    side = {
+        aid: ("revenue" if atype == AccountType.INCOME else "expenses")
+        for aid, atype in db.query(Account.id, Account.account_type)
+        if atype in (AccountType.INCOME,) + _EXPENSE_TYPES
     }
+    keys = ("without", "with", "total")
+    if data.get("compare") == "prior_year":
+        keys += ("prior_total", "change")
+    data["tree"] = {}
+    for key in ("revenue", "expenses"):
+        for line in data[key]:
+            line["account_path"] = (
+                account_path(chart, line["account_id"]) or line["account_name"]
+            )
+        data["tree"][key] = family_rows(
+            data[key],
+            chart,
+            lambda aid, key=key: side.get(aid) == key,
+            keys,
+            lambda aid: (chart[aid]["number"], chart[aid]["name"]),
+            numbered=False,
+        )
+    return data
 
 
 # ── Fund balances ────────────────────────────────────────────────────────
@@ -334,8 +441,9 @@ def statement_of_activities(db: Session, start: date, end: date) -> dict:
 def _periodized_by_class(
     db: Session, amount_expr, filters: list, start: date, end: date
 ) -> dict[int, tuple[Decimal, Decimal]]:
-    """{class_id: (before start, within period)} for a signed line amount."""
-    uncat = uncategorized_class_id(db)
+    """{class_id: (before start, within period)} for a signed line amount;
+    None for untagged lines while the company has no default class."""
+    uncat = find_uncategorized_class_id(db)
     cls = class_attribution(uncat).label("cls")
     before = sqlfunc.coalesce(
         sqlfunc.sum(case((Transaction.date < start, amount_expr), else_=0)), 0
@@ -357,12 +465,12 @@ def _periodized_by_class(
         .filter(Transaction.date <= end, *filters)
         .group_by(cls)
     )
-    return {int(c): (_dec(b), _dec(w)) for c, b, w in q.all()}
+    return {(None if c is None else int(c)): (_dec(b), _dec(w)) for c, b, w in q.all()}
 
 
 def fund_balances(db: Session, start: date, end: date) -> dict:
     restricted = restricted_class_ids(db)
-    with_id = get_net_assets_with_restriction_id(db)
+    with_acct = find_nonprofit_account(db, "3400")
     income = _periodized_by_class(
         db,
         TransactionLine.credit - TransactionLine.debit,
@@ -377,12 +485,16 @@ def fund_balances(db: Session, start: date, end: date) -> dict:
         start,
         end,
     )
-    released = _periodized_by_class(
-        db,
-        TransactionLine.debit - TransactionLine.credit,
-        [TransactionLine.account_id == with_id],
-        start,
-        end,
+    released = (
+        _periodized_by_class(
+            db,
+            TransactionLine.debit - TransactionLine.credit,
+            [TransactionLine.account_id == with_acct.id],
+            start,
+            end,
+        )
+        if with_acct is not None
+        else {}
     )
     names = {c.id: c for c in db.query(TxnClass).all()}
     funds = []
@@ -473,8 +585,10 @@ def fund_balances(db: Session, start: date, end: date) -> dict:
 # ── Statement of Functional Expenses ─────────────────────────────────────
 
 
-def functional_expenses(db: Session, start: date, end: date) -> dict:
-    uncat = uncategorized_class_id(db)
+def functional_expenses(
+    db: Session, start: date, end: date, basis: str = "accrual"
+) -> dict:
+    uncat = find_uncategorized_class_id(db)
     cls = class_attribution(uncat)
     fn = sqlfunc.coalesce(TransactionLine.function, TxnClass.default_function).label(
         "fn"
@@ -500,8 +614,10 @@ def functional_expenses(db: Session, start: date, end: date) -> dict:
             Transaction.date <= end,
         )
         .group_by(Account.id, Account.name, Account.account_number, fn, "cls")
+        .execution_options(**cash_basis.reading(basis))
     )
     names = {c.id: c.name for c in db.query(TxnClass.id, TxnClass.name).all()}
+    names[None] = UNCATEGORIZED_NAME
     rows: dict[int, dict] = {}
     programs: dict[int, Decimal] = {}
     cols = list(FUNCTIONS) + ["unassigned"]
@@ -534,6 +650,8 @@ def functional_expenses(db: Session, start: date, end: date) -> dict:
     return {
         "start_date": start.isoformat(),
         "end_date": end.isoformat(),
+        "basis": basis,
+        "basis_note": cash_basis.receivable_note(db, end, basis),
         "rows": out_rows,
         "totals": totals,
         "programs": [
@@ -566,16 +684,34 @@ def financial_position_csv(data: dict) -> str:
         ("Net Assets", "net_assets", "total_net_assets"),
     ):
         rows.append([label, ""])
-        for r in data[key]:
-            rows.append([f"  {r['account_name']}", f"{r['amount']:.2f}"])
+        groups = (data.get("groups") or {}).get(key)
+        if groups is None:
+            for r in data[key]:
+                rows.append([f"  {r['account_name']}", f"{r['amount']:.2f}"])
+        for g in groups or ():
+            rows.append([f"  {g['heading']}", ""])
+            for r in g["lines"]:
+                rows.append([f"    {r['account_name']}", f"{r['amount']:.2f}"])
+            rows.append([f"  Total {g['heading']}", f"{data[g['total_key']]:.2f}"])
         rows.append([f"Total {label}", f"{data[total_key]:.2f}"])
     rows.append(
         ["Liabilities + Net Assets", f"{data['total_liabilities_and_net_assets']:.2f}"]
     )
-    return _csv(["", f"As of {data['as_of_date']}"], rows)
+    as_of = f"As of {data['as_of_date']}"
+    if data.get("basis") == "cash":
+        as_of += " (cash basis)"
+    return _csv(["", as_of], rows)
+
+
+def _cell(v) -> Decimal:
+    """A money cell: a Decimal, which the safe writer leaves a number (a
+    "-500.00" string got the formula guard's apostrophe)."""
+    return _dec(v)
 
 
 def activities_csv(data: dict) -> str:
+    """The Statement of Activities as a spreadsheet. Amounts are number
+    cells (_cell), so a negative one stays a number, not guarded text."""
     t = data["totals"]
     cmp = data.get("compare") == "prior_year"
     pt = data.get("prior", {}).get("totals", {}) if cmp else {}
@@ -583,26 +719,26 @@ def activities_csv(data: dict) -> str:
     def ext(total, prior):
         if not cmp:
             return []
-        return [f"{prior or 0:.2f}", f"{(total or 0) - (prior or 0):.2f}"]
+        return [_cell(prior or 0), _cell((total or 0) - (prior or 0))]
 
     blank = [""] * 2 if cmp else []
     rows = [["Revenue & Support", "", "", ""] + blank]
     for r in data["revenue"]:
         rows.append(
             [
-                f"  {r['account_name']}",
-                f"{r['without']:.2f}",
-                f"{r['with']:.2f}",
-                f"{r['total']:.2f}",
+                f"  {r.get('account_path') or r['account_name']}",  # #416
+                _cell(r["without"]),
+                _cell(r["with"]),
+                _cell(r["total"]),
             ]
             + ext(r["total"], r.get("prior_total"))
         )
     rows.append(
         [
             "Total Revenue & Support",
-            f"{t['revenue_without']:.2f}",
-            f"{t['revenue_with']:.2f}",
-            f"{t['revenue']:.2f}",
+            _cell(t["revenue_without"]),
+            _cell(t["revenue_with"]),
+            _cell(t["revenue"]),
         ]
         + ext(t["revenue"], pt.get("revenue"))
     )
@@ -610,9 +746,9 @@ def activities_csv(data: dict) -> str:
     rows.append(
         [
             "Net assets released from restrictions",
-            f"{rl['without']:.2f}",
-            f"{rl['with']:.2f}",
-            "0.00",
+            _cell(rl["without"]),
+            _cell(rl["with"]),
+            _cell(0),
         ]
         + ext(0, 0)
     )
@@ -620,27 +756,32 @@ def activities_csv(data: dict) -> str:
     for r in data["expenses"]:
         rows.append(
             [
-                f"  {r['account_name']}",
-                f"{r['without']:.2f}",
-                "0.00",
-                f"{r['total']:.2f}",
+                f"  {r.get('account_path') or r['account_name']}",  # #416
+                _cell(r["without"]),
+                _cell(0),
+                _cell(r["total"]),
             ]
             + ext(r["total"], r.get("prior_total"))
         )
     rows.append(
-        ["Total Expenses", f"{t['expenses']:.2f}", "0.00", f"{t['expenses']:.2f}"]
+        ["Total Expenses", _cell(t["expenses"]), _cell(0), _cell(t["expenses"])]
         + ext(t["expenses"], pt.get("expenses"))
     )
     rows.append(
         [
             "Change in Net Assets",
-            f"{t['change_without']:.2f}",
-            f"{t['change_with']:.2f}",
-            f"{t['change_total']:.2f}",
+            _cell(t["change_without"]),
+            _cell(t["change_with"]),
+            _cell(t["change_total"]),
         ]
         + ext(t["change_total"], pt.get("change_total"))
     )
-    header = ["", "Without Donor Restrictions", "With Donor Restrictions", "Total"]
+    header = [
+        "(cash basis)" if data.get("basis") == "cash" else "",
+        "Without Donor Restrictions",
+        "With Donor Restrictions",
+        "Total",
+    ]
     if cmp:
         header += [f"Prior year ({data['prior']['start_date'][:4]})", "Change"]
     return _csv(header, rows)
@@ -705,7 +846,7 @@ def functional_expenses_csv(data: dict) -> str:
     )
     rows.append(["Total"] + [f"{data['totals'][k]:.2f}" for k in keys] + total_ext)
     header = [
-        "Expense",
+        "Expense (cash basis)" if data.get("basis") == "cash" else "Expense",
         "Total (A)",
         "Program services (B)",
         "Management and general (C)",
@@ -757,11 +898,13 @@ def _merge_prior(
     return out
 
 
-def statement_of_activities_compared(db: Session, start: date, end: date) -> dict:
+def statement_of_activities_compared(
+    db: Session, start: date, end: date, basis: str = "accrual"
+) -> dict:
     """The statement with a prior-year column: same dates one year earlier."""
-    cur = statement_of_activities(db, start, end)
+    cur = statement_of_activities(db, start, end, basis)
     p_start, p_end = _shift_year(start), _shift_year(end)
-    prior = statement_of_activities(db, p_start, p_end)
+    prior = statement_of_activities(db, p_start, p_end, basis)
     cur["revenue"] = _merge_prior(
         cur["revenue"], prior["revenue"], "account_id", "total"
     )
@@ -775,13 +918,15 @@ def statement_of_activities_compared(db: Session, start: date, end: date) -> dic
         "releases": prior["releases"],
     }
     cur["compare"] = "prior_year"
-    return cur
+    return _activities_layout(db, cur)
 
 
-def functional_expenses_compared(db: Session, start: date, end: date) -> dict:
-    cur = functional_expenses(db, start, end)
+def functional_expenses_compared(
+    db: Session, start: date, end: date, basis: str = "accrual"
+) -> dict:
+    cur = functional_expenses(db, start, end, basis)
     p_start, p_end = _shift_year(start), _shift_year(end)
-    prior = functional_expenses(db, p_start, p_end)
+    prior = functional_expenses(db, p_start, p_end, basis)
     cur["rows"] = _merge_prior(cur["rows"], prior["rows"], "account_id", "total")
     cur["prior"] = {
         "start_date": p_start.isoformat(),

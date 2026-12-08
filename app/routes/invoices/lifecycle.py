@@ -18,36 +18,70 @@ from app.services.accounting import (
     create_journal_entry,
     get_ar_account_id,
     _q,
-    void_line_memo,
+    reversing_lines,
 )
 from app.services.jobs_service import own_job
 from app.services.numbering import next_invoice_number
+from app.services.payment_terms import DocumentTerms, due_for
 from app.services.settings_service import get_all_settings as get_settings
 from app.services.closing_date import check_closing_date
 
 from app.routes.invoices._router import router
 from app.routes.invoices.helpers import (
-    _due_date_from_terms,
+    fill_last_emailed,
+    invoice_customer_name,
     _post_invoice_journal,
+    confirm_credit_limit,
     confirm_zero_total,
     opening_status,
+    refuse_negative_sale,
 )
-from app.services.donor_documents import document_label
-from app.services.terminology import document_reference, terms_from_db
+from app.services.donor_documents import document_label, invoice_name
+from app.services.sub_customers import invoice_addresses
+from app.services.terminology import document_reference, said, terms_from_db
 
 
 @router.post("/{invoice_id}/void", response_model=InvoiceResponse)
 def void_invoice(invoice_id: int, db: Session = Depends(get_db)):
-    """Void — creates a reversing journal entry."""
+    """Void — creates a reversing journal entry. A pay application's invoice
+    is voided with the application."""
+    invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
+    if not invoice:
+        raise HTTPException(status_code=404, detail="Invoice not found")
+    if invoice.pay_application_id is not None:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "invoice_belongs_to_pay_application",
+                "message": (
+                    "This invoice was created by a pay application; void the "
+                    "pay application to void it."
+                ),
+            },
+        )
+    return void_invoice_unchecked(invoice_id, db)
+
+
+def void_invoice_unchecked(invoice_id: int, db: Session, commit: bool = True):
+    """The void itself, without the pay-application guard (the application's
+    own void calls this). With `commit=False` the work is flushed and left
+    for the caller to commit, so it can be undone with the caller's."""
     invoice = db.query(Invoice).filter(Invoice.id == invoice_id).first()
     if not invoice:
         raise HTTPException(status_code=404, detail="Invoice not found")
     if invoice.status == InvoiceStatus.VOID:
+<<<<<<< HEAD
         raise HTTPException(status_code=400, detail="Invoice already voided")
     # bsq: its billable costs can be billed again
     from app.services.billable_costs import release_invoice
 
     release_invoice(db, invoice.id)
+=======
+        raise HTTPException(
+            status_code=400,
+            detail=said("{} already voided", invoice_name(invoice, terms_from_db(db))),
+        )
+>>>>>>> v2.32.3
     # Voiding an invoice with payments applied would reverse the full A/R
     # while the payment's cash-receipt JE + allocations stay on the books —
     # double-counting cash and reversing A/R twice. Require the payment(s)
@@ -55,12 +89,29 @@ def void_invoice(invoice_id: int, db: Session = Depends(get_db)):
     if (invoice.amount_paid or Decimal("0")) > 0:
         raise HTTPException(
             status_code=400,
-            detail=(
-                "Cannot void an invoice with payments applied. Void the "
-                "payment(s) first, then void the invoice."
+            # no article before the noun: a company that calls it a pledge
+            # read "an pledge"; the document by its own name, which the
+            # boundary's vocabulary swap leaves (a program-fee invoice is
+            # no pledge)
+            detail=said(
+                "This {doc} has payments applied and cannot be voided. "
+                "Void the payment(s) first, then void the {doc}.",
+                doc=invoice_name(invoice, terms_from_db(db)).lower(),
             ),
         )
-    check_closing_date(db, invoice.date)
+    check_closing_date(
+        db,
+        invoice.date,
+        # the document's own name, filled in as data so the error body's
+        # vocabulary swap leaves it: a nonprofit's program-fee invoice is
+        # "Invoice 1004", not "Pledge 1004" (a business's sales receipt
+        # still reads "Sales Receipt 1021")
+        document=said(
+            "{} {}",
+            document_label(invoice, terms_from_db(db)),
+            invoice.invoice_number,
+        ),
+    )
 
     # An invoice or sales receipt the QuickBooks Online import created has
     # no posting of its own: the ledger import's posting for it is reversed
@@ -73,6 +124,13 @@ def void_invoice(invoice_id: int, db: Session = Depends(get_db)):
         db, invoice, document_label(invoice, terms_from_db(db)).lower()
     )
 
+    # An invoice the QuickBooks Online import carried onto 1100 with no
+    # posting: its balance moves off 1100 to QuickBooks' receivable, so the
+    # aging still equals 1100 (#704)
+    from app.services.qbo_export_import import void_carried_posting
+
+    notice = void_carried_posting(db, invoice=invoice)
+
     # Create reversing journal entry if original had one
     if invoice.transaction_id:
         from app.models.transactions import TransactionLine
@@ -80,18 +138,15 @@ def void_invoice(invoice_id: int, db: Session = Depends(get_db)):
         original_lines = (
             db.query(TransactionLine)
             .filter(TransactionLine.transaction_id == invoice.transaction_id)
+            .order_by(TransactionLine.id)
             .all()
         )
-        reverse_lines = []
-        for ol in original_lines:
-            reverse_lines.append(
-                {
-                    "account_id": ol.account_id,
-                    "debit": ol.credit,  # swap debit/credit
-                    "credit": ol.debit,
-                    "description": void_line_memo(ol.description),
-                }
-            )
+        # Each line's own dimensions come over (job, class, cost code, cost
+        # type, function), as a credit memo's and a bill's void carry them:
+        # a coded line's revenue comes off its own code and type, so the
+        # job's Cost Detail nets to zero on every row (NEW-262), not on the
+        # code's row plus a negative "Revenue with no cost code".
+        reverse_lines = reversing_lines(original_lines)
         if reverse_lines:
             create_journal_entry(
                 db,
@@ -104,6 +159,58 @@ def void_invoice(invoice_id: int, db: Session = Depends(get_db)):
                 job_id=invoice.job_id,
                 reference=invoice.invoice_number,
             )
+
+    # A late fee posts its own A/R debit (source_type="late_fee") on top of
+    # the invoice, so the void above leaves it open with nothing to apply it
+    # to. Reverse every late-fee posting for this invoice in the same
+    # transaction, with the invoice-void audit shape, so A/R (and the job's
+    # A/R) tie back to zero.
+    from app.models.transactions import Transaction, TransactionLine
+
+    fee_txns = (
+        db.query(Transaction)
+        .filter(
+            Transaction.source_type == "late_fee",
+            Transaction.source_id == invoice.id,
+        )
+        .all()
+    )
+    from app.services.qbo_documents import reversed_already
+
+    for fee_txn in fee_txns:
+        # A fee already voided in the journal is off A/R; reversing it again
+        # would leave A/R at minus the fee.
+        if reversed_already(db, fee_txn):
+            continue
+        fee_lines = (
+            db.query(TransactionLine)
+            .filter(TransactionLine.transaction_id == fee_txn.id)
+            .all()
+        )
+        # Each line's own job and class (and other dimensions) carried over,
+        # as a journal void does: a fee posted before fees carried the job,
+        # or before the invoice's job changed, comes off where it went on
+        # and never credits another job's A/R.
+        reverse_fee_lines = reversing_lines(fee_lines)
+        if reverse_fee_lines:
+            # On the fee's own date, as the invoice's reversal sits on the
+            # invoice's: the fee came off the day it went on.
+            create_journal_entry(
+                db,
+                fee_txn.date,
+                f"VOID late fee - {document_label(invoice, terms_from_db(db))} #{invoice.invoice_number}",
+                reverse_fee_lines,
+                source_type="invoice_void",
+                source_id=invoice.id,
+                class_id=fee_txn.class_id,
+                job_id=fee_txn.job_id,
+                reference=invoice.invoice_number,
+            )
+
+    # T&M tickets billed on this invoice are free to bill again (construction).
+    from app.services.field_tickets import release_invoice
+
+    release_invoice(db, invoice)
 
     # ---- Phase 11: reverse inventory movements ----
     # Pass the ORIGINAL (invoice, id) so reverse_sale looks up the sale's
@@ -130,11 +237,17 @@ def void_invoice(invoice_id: int, db: Session = Depends(get_db)):
 
     invoice.status = InvoiceStatus.VOID
     invoice.balance_due = Decimal("0")
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     db.refresh(invoice)
     resp = InvoiceResponse.model_validate(invoice)
+    DocumentTerms(db, "invoice").fill(resp, invoice)
     if invoice.customer:
-        resp.customer_name = invoice.customer.name
+        resp.customer_name = invoice_customer_name(invoice)
+    resp.notice = notice
+    fill_last_emailed(db, [resp])
     return resp
 
 
@@ -152,8 +265,10 @@ def mark_invoice_sent(invoice_id: int, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(invoice)
     resp = InvoiceResponse.model_validate(invoice)
+    DocumentTerms(db, "invoice").fill(resp, invoice)
     if invoice.customer:
-        resp.customer_name = invoice.customer.name
+        resp.customer_name = invoice_customer_name(invoice)
+    fill_last_emailed(db, [resp])
     return resp
 
 
@@ -227,19 +342,26 @@ def apply_late_fees(db: Session = Depends(get_db)):
         if fee_amount <= 0:
             continue
 
-        # Create journal entry: DR A/R, CR Late Fee Income
+        # Create journal entry: DR A/R, CR Late Fee Income. A fee on a
+        # job-costed invoice carries that job on both lines (and the header),
+        # so the job's A/R ties out and the void can reverse it cleanly —
+        # the same way the invoice's own posting and void reversal do.
         journal_lines = [
             {
                 "account_id": ar_id,
                 "debit": fee_amount,
                 "credit": Decimal("0"),
                 "description": f"Late fee - {document_label(inv, words)} #{inv.invoice_number}",
+                "job_id": inv.job_id,
+                "class_id": inv.class_id,
             },
             {
                 "account_id": late_fee_account.id,
                 "debit": Decimal("0"),
                 "credit": fee_amount,
                 "description": f"Late fee - {document_label(inv, words)} #{inv.invoice_number}",
+                "job_id": inv.job_id,
+                "class_id": inv.class_id,
             },
         ]
         create_journal_entry(
@@ -250,6 +372,7 @@ def apply_late_fees(db: Session = Depends(get_db)):
             source_type="late_fee",
             source_id=inv.id,
             class_id=inv.class_id,
+            job_id=inv.job_id,
         )
 
         # Update invoice totals (add to subtotal too so total == subtotal + tax_amount)
@@ -273,22 +396,47 @@ def _post_write_off(db: Session, inv: Invoice, when: dt_date, amount: Decimal, m
     Bad Debt Expense / CR A/R, applied to the invoice at once, so the A/R
     subledger, the statement and the aging all agree. The caller commits,
     so a batch posts all of its memos or none. Undone by voiding the memo."""
+    from app.services.accounting import get_bad_debt_account_id
+
+    memo = (
+        memo
+        or f"Write-off: {document_label(inv, terms_from_db(db))} #{inv.invoice_number}"
+    )
+    return post_applied_credit(
+        db, inv, when, amount, memo, get_bad_debt_account_id(db), "write-off of"
+    )
+
+
+def post_applied_credit(
+    db: Session,
+    inv: Invoice,
+    when: dt_date,
+    amount: Decimal,
+    memo: str,
+    account_id: int,
+    what: str,
+    discount_payment_id: int | None = None,
+    class_id: int | None = None,
+):
+    """A credit memo for `amount` applied to `inv` at once, flushed and not
+    committed: DR `account_id` / CR A/R. A write-off (Bad Debt Expense) and
+    an early-payment discount (#664: the account the payment named, and
+    the payment it was taken with) are both this. `what` names it in the
+    entry's description ("write-off of"). `class_id`, a discount's payment's
+    class (#686), goes on the memo and its two lines in place of the
+    invoice's; the header keeps the invoice's, so the cash-basis lines read
+    the invoice's lines as they did."""
     from app.models.credit_memos import (
         CreditApplication,
         CreditMemo,
         CreditMemoLine,
         CreditMemoStatus,
     )
-    from app.services.accounting import get_bad_debt_account_id
+    from app.services import cash_basis
     from app.services.numbering import next_credit_memo_number
 
     balance = Decimal(str(inv.balance_due or 0))
     ar_id = get_ar_account_id(db)
-    bad_debt_id = get_bad_debt_account_id(db)
-    memo = (
-        memo
-        or f"Write-off: {document_label(inv, terms_from_db(db))} #{inv.invoice_number}"
-    )
     cm = None
     for _ in range(10):
         cm = CreditMemo(
@@ -303,10 +451,11 @@ def _post_write_off(db: Session, inv: Invoice, when: dt_date, amount: Decimal, m
             amount_applied=amount,
             balance_remaining=Decimal("0"),
             notes=memo,
-            class_id=inv.class_id,
+            class_id=class_id or inv.class_id,
             job_id=inv.job_id,
             status=CreditMemoStatus.APPLIED,
-            is_write_off=True,
+            is_write_off=discount_payment_id is None,
+            discount_payment_id=discount_payment_id,
         )
         try:
             # a savepoint: a taken memo number rolls back this memo only,
@@ -336,24 +485,33 @@ def _post_write_off(db: Session, inv: Invoice, when: dt_date, amount: Decimal, m
     txn = create_journal_entry(
         db,
         when,
-        f"Credit Memo {cm.memo_number} - write-off of "
+        f"Credit Memo {cm.memo_number} - {what} "
         + document_reference(
             document_label(inv, terms_from_db(db)), inv.invoice_number
         ),
         [
             {
-                "account_id": bad_debt_id,
+                "account_id": account_id,
                 "debit": amount,
                 "credit": Decimal("0"),
                 "description": memo,
+                "class_id": class_id,
             },
             {
                 "account_id": ar_id,
                 "debit": Decimal("0"),
                 "credit": amount,
                 "description": memo,
+                "class_id": class_id,
             },
-        ],
+        ]
+        # An early-payment discount reads on the cash basis too (#664):
+        # it settles that part of the invoice as a payment would.
+        + (
+            cash_basis.discount_cash_lines(db, ar_id, inv, amount, account_id, memo)
+            if discount_payment_id is not None
+            else []
+        ),
         source_type="credit_memo",
         source_id=cm.id,
         class_id=inv.class_id,
@@ -367,6 +525,22 @@ def _post_write_off(db: Session, inv: Invoice, when: dt_date, amount: Decimal, m
     return cm
 
 
+def _locked_invoice(db: Session, invoice_id: int):
+    """The invoice, row-locked for the read-check-write a write-off is, as
+    the payment path locks it (#501): a payment landing at the same moment
+    waits for the write-off, or the write-off for it, and reads the balance
+    the other left. Without the lock both read the same balance and the
+    later write lost the other's (A/R off by the payment). populate_existing
+    refreshes a copy already in the session. No-op lock on SQLite."""
+    return (
+        db.query(Invoice)
+        .filter(Invoice.id == invoice_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
+
+
 @router.post(
     "/{invoice_id}/write-off", response_model=CreditMemoResponse, status_code=201
 )
@@ -378,11 +552,14 @@ def write_off_invoice(
     posting DR Bad Debt Expense / CR A/R and applied to the invoice at
     once. Any company, since 2.22.2 (#255); undo it by voiding the memo."""
     check_closing_date(db, data.date)
-    inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
+    inv = _locked_invoice(db, invoice_id)
     if not inv:
         raise HTTPException(status_code=404, detail="Invoice not found")
     if inv.status == InvoiceStatus.VOID:
-        raise HTTPException(status_code=400, detail="Invoice is void")
+        raise HTTPException(
+            status_code=400,
+            detail=said("{} is void", invoice_name(inv, terms_from_db(db))),
+        )
     balance = Decimal(str(inv.balance_due or 0))
     if balance <= 0:
         raise HTTPException(
@@ -397,7 +574,7 @@ def write_off_invoice(
     db.commit()
     db.refresh(cm)
     resp = CreditMemoResponse.model_validate(cm)
-    resp.customer_name = inv.customer.name if inv.customer else None
+    resp.customer_name = invoice_customer_name(inv)
     return resp
 
 
@@ -429,13 +606,17 @@ def _small_balances(db: Session, under: Decimal, as_of: dt_date) -> list:
                 "id": inv.id,
                 "invoice_number": inv.invoice_number,
                 "customer_id": inv.customer_id,
-                "customer_name": inv.customer.name if inv.customer else "",
+                "customer_name": invoice_customer_name(inv) or "",
                 "date": inv.date.isoformat(),
                 "due_date": inv.due_date.isoformat() if inv.due_date else None,
                 "days_overdue": (
                     max((as_of - inv.due_date).days, 0) if inv.due_date else 0
                 ),
                 "balance_due": str(_q(bal)),
+                # which document it is, so a nonprofit's list names a pledge
+                # a Pledge and a program-fee invoice an Invoice
+                "is_pledge": bool(inv.is_pledge),
+                "is_sales_receipt": bool(inv.is_sales_receipt),
             }
         )
     rows.sort(key=lambda r: ((r["customer_name"] or "").lower(), r["date"], r["id"]))
@@ -476,7 +657,7 @@ def write_off_batch(data: WriteOffBatchRequest, db: Session = Depends(get_db)):
 
     written, skipped = [], []
     for invoice_id in dict.fromkeys(data.invoice_ids):
-        inv = db.query(Invoice).filter(Invoice.id == invoice_id).first()
+        inv = _locked_invoice(db, invoice_id)
         if not inv:
             skipped.append({"invoice_id": invoice_id, "reason": "not found"})
             continue
@@ -495,7 +676,7 @@ def write_off_batch(data: WriteOffBatchRequest, db: Session = Depends(get_db)):
         written.append(
             {
                 **row,
-                "customer_name": inv.customer.name if inv.customer else "",
+                "customer_name": invoice_customer_name(inv) or "",
                 "amount": str(_q(balance)),
                 "credit_memo_id": cm.id,
                 "memo_number": cm.memo_number,
@@ -515,7 +696,9 @@ def duplicate_invoice(
     sent yet. The copy carries what the original says about the sale: its
     currency and the rate it was booked at, the job, class and PO number,
     and each line's item, job, class and cost code. Each line's tax is the
-    customer's as they stand today. It posts the way a new invoice does.
+    customer's as they stand today, and the copy is billed as of today
+    too: the Bill To is the payer's now and the ship-to the customer's now
+    (2.31.1 gate, W-73). It posts the way a new invoice does.
 
     The copy used to drop the currency and rate, so a EUR 850.00 invoice's
     duplicate was a $850.00 invoice (and posted $850 where the original
@@ -531,15 +714,39 @@ def duplicate_invoice(
         raise HTTPException(status_code=404, detail="Invoice not found")
 
     today = date.today()
-    copied = taxed_copy_lines(original.lines, original.customer)
+    # the copy keeps the original's Tax exempt switch (#864)
+    from app.services.tax_exemption import settle_tax_exempt
+
+    exempt = settle_tax_exempt(
+        db, bool(original.tax_exempt), original.customer, original.job_id
+    )
+    copied = taxed_copy_lines(original.lines, original.customer, exempt)
     subtotal, tax_amount, total = compute_line_totals(copied, original.tax_rate)
     noun = document_label(original, words).lower()
+    # an invoice stored before this check, or brought by an import, can
+    # already be past its lines; refused in a sentence, not a 500 at the
+    # posting
+    refuse_negative_sale(copied, original.tax_rate, total, noun)
     confirm_zero_total(
         total,
         bool(data and data.allow_zero_total),
         noun,
         "duplicating it",
         question=f"This {noun} adds up to $0.00. Duplicate it anyway?",
+    )
+    # Past the payer's credit limit? Asked as a new invoice is (2.31.1
+    # gate, W-79): the same 409 "credit_limit", and the copy is made with
+    # allow_over_credit_limit, as create takes it. The copy owes its whole
+    # total, at the rate it carries.
+    from app.services.contact_balances import home_amount
+
+    confirm_credit_limit(
+        db,
+        original.customer,
+        home_amount(total, original.exchange_rate),
+        bool(data and data.allow_over_credit_limit),
+        noun,
+        ask="Duplicate it anyway?",
     )
 
     left_off: list[str] = []
@@ -548,19 +755,12 @@ def duplicate_invoice(
         customer_id=original.customer_id,
         status=opening_status(total),
         date=today,
-        due_date=_due_date_from_terms(today, original.terms),
+        # the copy keeps the term the original was saved under (#664), or
+        # the old reading of its text when it was saved under none
+        due_date=due_for(db, today, original.payment_term_id, original.terms),
         terms=original.terms,
+        payment_term_id=original.payment_term_id,
         po_number=original.po_number,
-        bill_address1=original.bill_address1,
-        bill_address2=original.bill_address2,
-        bill_city=original.bill_city,
-        bill_state=original.bill_state,
-        bill_zip=original.bill_zip,
-        ship_address1=original.ship_address1,
-        ship_address2=original.ship_address2,
-        ship_city=original.ship_city,
-        ship_state=original.ship_state,
-        ship_zip=original.ship_zip,
         subtotal=subtotal,
         tax_rate=original.tax_rate,
         tax_amount=tax_amount,
@@ -573,10 +773,17 @@ def duplicate_invoice(
         fair_value_description=original.fair_value_description,
         notes=original.notes,
         class_id=original.class_id,
+        tax_exempt=exempt,
         # The copy carries the customer's jobs only; another customer's job
         # stored on the original (books from before the rule) is left off,
         # and the response says which (NEW-36).
         job_id=own_job(db, original.customer_id, original.job_id, left_off),
+        # A new invoice, billed as of now (2.31.1 gate, W-73): the Bill To
+        # whole is the payer's today, the street with the name and country,
+        # and the ship-to the customer's today. The original's frozen block
+        # is what was sent then: a tenant moved since would get a copy on
+        # the new property's account printing the old one's street.
+        **(invoice_addresses(db, original.customer) if original.customer else {}),
     )
     db.add(new_invoice)
     db.flush()
@@ -594,6 +801,7 @@ def duplicate_invoice(
             job_id=own_job(db, original.customer_id, oline.job_id, left_off),
             class_id=oline.class_id,
             cost_code_id=oline.cost_code_id,
+            cost_type=oline.cost_type,
             is_taxable=cline.is_taxable,
             line_order=oline.line_order,
         )
@@ -603,11 +811,11 @@ def duplicate_invoice(
     # The posting a new invoice gets: DR A/R, CR income per line with its
     # job / class / cost code, CR sales tax — converted to home currency at
     # the copy's rate.
-    customer = original.customer
     txn = _post_invoice_journal(
-        db, new_invoice, new_lines, customer.name if customer else ""
+        db, new_invoice, new_lines, invoice_customer_name(original) or ""
     )
-    new_invoice.transaction_id = txn.id
+    # A duplicated $0.00 invoice posts no journal, so it keeps no transaction.
+    new_invoice.transaction_id = txn.id if txn is not None else None
 
     # Phase 11 (audit fix): a duplicated invoice is a FRESH sale, so it
     # must hit the inventory ledger just like create_invoice does.
@@ -618,7 +826,20 @@ def duplicate_invoice(
     db.commit()
     db.refresh(new_invoice)
     resp = InvoiceResponse.model_validate(new_invoice)
+    DocumentTerms(db, "invoice").fill(resp, new_invoice)
     if new_invoice.customer:
-        resp.customer_name = new_invoice.customer.name
+        resp.customer_name = invoice_customer_name(new_invoice)
     resp.jobs_left_off = left_off
+    # the copy is a new sale: its answer says what a new invoice's says
+    # about a missing or expired exemption certificate
+    from app.services.tax_exemption import note_certificate
+
+    note_certificate(
+        db,
+        resp,
+        new_invoice.customer,
+        new_invoice.date,
+        new_invoice.job_id,
+        bool(new_invoice.tax_exempt),
+    )
     return resp

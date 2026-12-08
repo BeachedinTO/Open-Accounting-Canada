@@ -8,10 +8,12 @@ from typing import Optional
 from decimal import Decimal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from app.services.terminology import said, terms_from_db
 from app.schemas.common import StrictModel
 from sqlalchemy.orm import Session, joinedload
 
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.models.payroll import Employee
 from app.models.time_entries import TimeEntry, TimeEntryStatus
 from app.schemas.time_entries import (
@@ -26,6 +28,7 @@ from app.services.safe_errors import safe_message
 router = APIRouter(prefix="/api/time-entries", tags=["time-entries"])
 
 
+<<<<<<< HEAD
 # ── bsq: weekly timesheet, as QuickBooks' Timesheet ───────────────────────
 # One employee, one week (Monday to Sunday). Each row is a Customer:Job, a
 # service item, a payroll item, notes and a Billable tick, with hours on
@@ -219,6 +222,17 @@ def save_timesheet(data: TimesheetIn, db: Session = Depends(get_db)):
         db.add(te)
     db.commit()
     return _timesheet(db, data.employee_id, start)
+=======
+def _acting_user(db: Session) -> str:
+    """Who is approving, as the audit log names them.
+
+    get_db stamps the signed-in principal on the Session's info dict — the
+    same name every audit row for this request carries. In desktop
+    single-user mode a session may have no username, so get_db falls back
+    to "operator"; we fall back the same way here so the approver on the
+    entry and the audit trail never disagree."""
+    return db.info.get("acting_username") or "operator"
+>>>>>>> v2.32.3
 
 
 def _resp(entry: TimeEntry) -> TimeEntryResponse:
@@ -263,11 +277,15 @@ def post_entries_to_job(data: PostToJobRequest, db: Session = Depends(get_db)):
             )
         except ValueError as exc:
             db.rollback()
+            # what the grant's Time tab toasts: in the company's words, as
+            # the one-entry route's refusal reads (app/main.py's boundary)
             results.append(
                 {
                     "id": entry_id,
                     "ok": False,
-                    "error": safe_message(exc, "post time entry to job"),
+                    "error": terms_from_db(db).worded(
+                        safe_message(exc, "post time entry to job")
+                    ),
                 }
             )
     return {"results": results, "posted": sum(1 for r in results if r["ok"])}
@@ -292,7 +310,9 @@ def list_time_entries(
         try:
             q = q.filter(TimeEntry.status == TimeEntryStatus(status))
         except ValueError:
-            raise HTTPException(status_code=400, detail=f"Invalid status: {status}")
+            raise HTTPException(
+                status_code=400, detail=said("Invalid status: {}", status)
+            )
     return [_resp(e) for e in q.order_by(TimeEntry.date.desc()).all()]
 
 
@@ -319,17 +339,39 @@ def update_time_entry(
             status_code=400,
             detail="Time entry is locked to a pay run and cannot be edited",
         )
+<<<<<<< HEAD
     if entry.billed_invoice_line_id is not None:
         raise HTTPException(
             status_code=400,
             detail="This time is billed on an invoice. Take it off the invoice first.",
         )
     fields = data.model_dump(exclude_unset=True)
+=======
+    # Already posted to its job as labor cost: editing the hours or
+    # the job here would leave the job's posted cost out of step with the
+    # entry behind it. Reject the edit, mirroring the pay-run lock above.
+    if entry.job_cost_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Time entry is costed to a job and cannot be edited",
+        )
+    fields = reject_null_updates(TimeEntry, data.model_dump(exclude_unset=True))
+    # Status is not a plain field to overwrite: a straight PUT to
+    # "approved" sidestepped /submit and /approve (and the approver the
+    # approve route records). The field is still accepted so a client can
+    # round-trip the whole entry, but only to resend the current status —
+    # any real change must go through /submit, /approve or /reject.
+>>>>>>> v2.32.3
     if "status" in fields:
-        try:
-            fields["status"] = TimeEntryStatus(fields["status"])
-        except ValueError:
-            raise HTTPException(status_code=400, detail="Invalid status")
+        requested = fields.pop("status")
+        if requested != entry.status.value:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Status cannot be changed here. Use submit, approve or "
+                    "reject to move a time entry through its workflow."
+                ),
+            )
     for key, val in fields.items():
         setattr(entry, key, val)
     db.commit()
@@ -347,10 +389,20 @@ def delete_time_entry(entry_id: int, db: Session = Depends(get_db)):
             status_code=400,
             detail="Time entry is locked to a pay run and cannot be deleted",
         )
+<<<<<<< HEAD
     if entry.billed_invoice_line_id is not None:
         raise HTTPException(
             status_code=400,
             detail="This time is billed on an invoice. Take it off the invoice first.",
+=======
+    # Posted to its job as labor cost: deleting it would orphan the
+    # job's posted cost. Reject or reverse by rejecting the entry first
+    # (which voids the job cost), the same as the pay-run lock above.
+    if entry.job_cost_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Time entry is costed to a job and cannot be deleted",
+>>>>>>> v2.32.3
         )
     db.delete(entry)
     db.commit()
@@ -376,7 +428,10 @@ def approve_time_entry(
     if not entry:
         raise HTTPException(status_code=404, detail="Time entry not found")
     entry.status = TimeEntryStatus.APPROVED
-    entry.approved_by = data.approved_by
+    # The approver is the signed-in principal, not whatever the body claimed
+    # . data.approved_by is still accepted for backward compatibility
+    # but ignored, so a caller cannot stamp an approval in someone else's name.
+    entry.approved_by = _acting_user(db)
     entry.approved_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(entry)

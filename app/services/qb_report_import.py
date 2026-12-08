@@ -18,10 +18,12 @@
 # customer.
 # ============================================================================
 
+import calendar
 import csv
 import io
 import logging
-from datetime import datetime
+import re
+from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from sqlalchemy import or_
@@ -125,6 +127,121 @@ def _cell(row: list[str], cols: dict, name: str) -> str:
     if idx is None or idx >= len(row):
         return ""
     return (row[idx] or "").strip()
+
+
+# ---------------------------------------------------------------------------
+# The report's period (#568). QuickBooks prints it in the title block above
+# the column headers ("January through December 2024", "January 1, 2023
+# through December 31, 2024") and, on the Transaction Detail reports, once
+# more in the first cell under them ("Jan 1, '23 - Dec 31, '24"). For a range
+# over more than 12 months QuickBooks prints the balance sheet accounts for
+# the whole range but the income and expense accounts for its last year only,
+# so every earlier sale and expense would arrive without its other half. That
+# is a warning, not a refusal: a July-June fiscal year spans two calendar
+# years and imports fine, and a half-complete file already fails the "does
+# not balance" check.
+# ---------------------------------------------------------------------------
+
+_MONTHS = (
+    "jan",
+    "feb",
+    "mar",
+    "apr",
+    "may",
+    "jun",
+    "jul",
+    "aug",
+    "sep",
+    "oct",
+    "nov",
+    "dec",
+)
+_RANGE_JOIN = re.compile(r"\s+(?:through|thru|to|-|\u2013)\s+", re.IGNORECASE)
+_WORD_DATE = re.compile(
+    r"^([A-Za-z]+)\.?(?:\s+(\d{1,2}))?(?:,?\s+(?:((?:19|20)\d{2})|'(\d{2})))?$"
+)
+
+
+def _period_end(half: str):
+    """One end of a printed period as (year|None, month, day|None): "December
+    31, 2024", "Dec 31, '24", "12/31/2024", "December 2024" or "April 9" (no
+    year: it takes the other end's). Not a date at all returns None."""
+    half = half.strip().rstrip(".")
+    parsed = _parse_date(half)
+    if parsed is not None:
+        return parsed.year, parsed.month, parsed.day
+    m = _WORD_DATE.match(half)
+    if m is None or m.group(1)[:3].lower() not in _MONTHS:
+        return None
+    month = _MONTHS.index(m.group(1)[:3].lower()) + 1
+    day = int(m.group(2)) if m.group(2) else None
+    if m.group(3):
+        year = int(m.group(3))
+    elif m.group(4):
+        year = 2000 + int(m.group(4))
+    else:
+        year = None
+    return year, month, day
+
+
+def _period_range(text: str):
+    """The (start, end) dates a printed period covers, or None when the text
+    is not a date range ("All Transactions", a company name, a time). A bare
+    month starts on its first day and ends on its last."""
+    parts = _RANGE_JOIN.split(text.strip(), maxsplit=1)
+    if len(parts) != 2:
+        return None
+    start, end = (_period_end(p) for p in parts)
+    if start is None or end is None or end[0] is None:
+        return None
+    ey, em, ed = end
+    if ed is None:
+        ed = calendar.monthrange(ey, em)[1]
+    sy, sm, sd = start
+    sd = sd or 1
+    try:
+        last = date(ey, em, ed)
+        # a start with no year is the latest such date not after the end
+        if sy is None:
+            sy = ey if date(ey, sm, sd) <= last else ey - 1
+        return date(sy, sm, sd), last
+    except ValueError:
+        return None
+
+
+def _over_twelve_months(start: date, end: date) -> bool:
+    """True when the range runs a year or more past its first day, so a
+    calendar year (Jan 1 - Dec 31) and a fiscal year (Jul 1 - Jun 30) are
+    both one year."""
+    try:
+        return end >= start.replace(year=start.year + 1)
+    except ValueError:  # a Feb 29 start
+        return end >= date(start.year + 1, 3, 1)
+
+
+def long_period(rows: list[list[str]], header_at: int):
+    """The period as the report prints it when it covers more than 12
+    months, else None. Only the title block above the column headers and
+    the range cell right under them are read, never the data."""
+    candidates = [cell for row in rows[:header_at] for cell in row if cell.strip()]
+    if header_at + 1 < len(rows) and rows[header_at + 1]:
+        candidates.append(rows[header_at + 1][0])
+    for text in candidates:
+        span = _period_range(text)
+        if span and _over_twelve_months(*span):
+            return text.strip()
+    return None
+
+
+def long_period_note(period: str) -> str:
+    return (
+        f"This report covers {period}, more than 12 months. For a range over "
+        "a year QuickBooks prints the balance sheet accounts for the whole "
+        "range but the income and expense accounts for its last year only, so "
+        "the earlier years can come across half-complete. Export one year "
+        "per file (the same filters and columns) and import the files one at "
+        "a time, oldest year first."
+    )
 
 
 _AR_NAMES = frozenset({"accounts receivable", "a/r", "accounts receivable (a/r)"})
@@ -339,7 +456,16 @@ def import_sales_receipt_report(db: Session, csv_text: str) -> dict:
                 continue
 
             cust_name = (rec["customer"] or "Walk-In Customer")[:200]
-            customer = db.query(Customer).filter(Customer.name == cust_name).first()
+            # a bare name is a top-level customer, never a sub-customer
+            # that shares it (#638)
+            customer = (
+                db.query(Customer)
+                .filter(
+                    Customer.name == cust_name,
+                    Customer.parent_customer_id.is_(None),
+                )
+                .first()
+            )
             if not customer:
                 customer = Customer(name=cust_name, is_active=True)
                 db.add(customer)
@@ -570,37 +696,14 @@ _SETTLED = {InvoiceStatus.PAID, InvoiceStatus.PARTIAL} | {
 
 
 def _report_class(db: Session, name: str, warnings=None):
-    """The class a report row names (its Class column): exact, then
-    case-insensitive; a class the books do not have is created, as a
-    customer or a job named in a report is, and the result says so once
-    (2.23.1, #308: the column was read into the index and never used, so
-    a file whose entities are its classes arrived with every posting
-    under Uncategorized)."""
-    from app.models.classes import TxnClass
-    from app.services.classes_service import resolve_class_id
+    """The class a report row names (its Class column): the one resolver
+    every QuickBooks report import shares, classes_service.report_class_id
+    (2.23.1, #308: the column was read into the index and never used, so a
+    file whose entities are its classes arrived with every posting under
+    Uncategorized; #722 moved it there for the ledger import too)."""
+    from app.services.classes_service import report_class_id
 
-    name = (name or "").strip()
-    if not name:
-        return None
-    class_id = resolve_class_id(db, name)
-    if class_id is not None:
-        return class_id
-    limit = TxnClass.__table__.c.name.type.length
-    if len(name) > limit:
-        raise DataProblem(
-            f"class '{name}' is over the {limit}-character limit; shorten it in "
-            "the report or create it under Settings → Classes first"
-        )
-    row = TxnClass(name=name)
-    db.add(row)
-    db.flush()
-    if warnings is not None:
-        note = (
-            f"Class '{name}' is named in the report and was not in your books: created"
-        )
-        if note not in warnings:
-            warnings.append(note)
-    return row.id
+    return report_class_id(db, name, warnings)
 
 
 def _line_classes(db: Session, block: dict, warnings) -> int | None:
@@ -1297,10 +1400,23 @@ def _sale_kinds(rows, header_idx, cols, ar_names=_AR_NAMES) -> set:
 
 
 def detect_report_type(csv_text: str, db: Session | None = None) -> str | None:
-    """Identify which QB report a CSV is, by column signature; a Transaction
+    """Identify QB reports by grouping and column signature; a Transaction
     Detail export is receipts, invoices, or both, by what its header rows
     post to (#291)."""
     rows = _csv_rows(csv_text)
+    from app.services.qb_ledger_import import (
+        LEDGER_COLUMNS,
+        has_account_sections,
+        is_ledger_header,
+    )
+
+    ledger_at, ledger_cols = _find_header_for(rows, LEDGER_COLUMNS)
+    if (
+        ledger_cols
+        and "Account" in ledger_cols
+        and has_account_sections(rows, ledger_at, ledger_cols)
+    ):
+        return "ledger"
     header_idx, cols = _find_header_for(rows, REQUIRED_COLUMNS)
     if header_idx is not None:
         kinds = _sale_kinds(rows, header_idx, cols, _ar_names(db))
@@ -1313,24 +1429,47 @@ def detect_report_type(csv_text: str, db: Session | None = None) -> str | None:
         return "checks"
     if _find_header_for(rows, DEPOSIT_COLUMNS)[0] is not None:
         return "deposits"
-    from app.services.qb_ledger_import import LEDGER_COLUMNS, is_ledger_header
-
-    if is_ledger_header(_find_header_for(rows, LEDGER_COLUMNS)[1]):
+    if is_ledger_header(ledger_cols):
         return "ledger"
     from app.services.qb_time_import import TIME_COLUMNS, is_time_header
 
     if is_time_header(_find_header_for(rows, TIME_COLUMNS)[1]):
         return "time"
+    from app.services.categorized_import import is_categorized
+
+    if is_categorized(rows):
+        return "categorized"
     return None
 
 
-def import_qb_report(db: Session, csv_text: str) -> dict:
+def import_qb_report(
+    db: Session,
+    csv_text: str,
+    adjusting_only: bool = False,
+    posted_by: str = None,
+    outflow_positive: bool = False,
+    answers: dict | None = None,
+    file_sha: str | None = None,
+    add_employees: bool = True,
+    may_add_employees: bool = True,
+) -> dict:
     """Import any supported QB report CSV, auto-detected by its columns.
 
-    Detection order (receipts, checks, deposits) is cosmetic: the three
-    column signatures are mutually exclusive on exact cell matches — the
+    Account-grouped ledgers are checked before document reports because an
+    added Account column overlaps the sales signature. For the remaining
+    receipts, checks and deposits, exact column names distinguish them — the
     deposit signature's bare "Amount" never appears in a check header
     ("Original Amount"/"Paid Amount" are distinct cells). (#62 review)
+
+    ``answers`` (#663) are a person's answers to a Transaction Detail by
+    Account file's problems (qb_ledger_import.read_answers), and
+    ``file_sha`` the file's sha256, which a list of them names; the other
+    reports take neither.
+
+    ``add_employees`` (W-138) is whether a time report's people not on the
+    Employees list are added, or their entries left out and named;
+    ``may_add_employees`` whether the caller may add them (the words of the
+    warning). The other reports add no employees.
     """
     kind = detect_report_type(csv_text, db)
     base = {
@@ -1345,6 +1484,8 @@ def import_qb_report(db: Session, csv_text: str) -> dict:
         "checks": 0,
         "journals": 0,
         "time_entries": 0,
+        "posted": 0,
+        "splits": 0,
         "report": None,
         "duplicates_skipped": 0,
         "errors": [],
@@ -1353,9 +1494,21 @@ def import_qb_report(db: Session, csv_text: str) -> dict:
     if kind is None:
         base["errors"].append(
             "Unrecognized report layout. Supported exports: Transaction "
-            "Detail (filtered to Sales Receipt or Invoice), Deposit Detail, "
-            "Check Detail, Transaction Detail by Account and Time by Name by "
-            "Job detail — keep the report's default columns."
+            "Detail (filtered to Sales Receipt or Invoice) and Transaction "
+            "Detail by Account, each with Debit and Credit ticked under "
+            "Customize Report > Display (Amount may stay); Deposit Detail, "
+            "Check Detail and Time by Name by Job detail with their default "
+            "columns; or a categorized bank sheet (Bank Account, Transaction "
+            "Date, Memo, Payee, Account, Amount)."
+        )
+        return base
+    if adjusting_only and kind != "ledger":
+        # an accountant's adjustments come on Transaction Detail by Account
+        # filtered to journal entries (#344); any other report is not that
+        base["errors"].append(
+            "The adjusting-entries import takes QuickBooks Desktop's Transaction "
+            "Detail by Account report filtered to Transaction Type = Journal; this "
+            "file is a different report. Nothing was posted."
         )
         return base
     if kind in ("sales_receipts", "invoices", "sales_and_invoices"):
@@ -1382,15 +1535,71 @@ def import_qb_report(db: Session, csv_text: str) -> dict:
 
         rows = _csv_rows(csv_text)
         header_at, cols = _find_header_for(rows, LEDGER_COLUMNS)
-        sub = import_ledger_report(db, rows, header_at, cols)
+        if "Account" in cols:
+            base["errors"].append(
+                "This appears to be Transaction Detail by Account with an added "
+                "Account column. Nothing was imported. Export again without the "
+                "Account column, with Debit and Credit ticked under Customize "
+                "Report > Display; set Customize Report > Filters > Account > "
+                "All accounts rather than adding an Account column."
+            )
+            return base
+        # a range over 12 months is a warning (#568), never on the adjusting
+        # import: an accountant's file for a fiscal year imports as it is
+        period = None if adjusting_only else long_period(rows, header_at)
+        sub = import_ledger_report(
+            db,
+            rows,
+            header_at,
+            cols,
+            adjusting_only=adjusting_only,
+            posted_by=posted_by,
+            answers=answers,
+            file_sha=file_sha,
+        )
         base["journals"] = sub.pop("journals", 0)
+        base["adjusting"] = sub.pop("adjusting", False)
+        # a file with problems answers with them and posts nothing (#663)
+        for key in (
+            "ready",
+            "problems",
+            "problem_notes",
+            "account_types",
+            "accepted",
+            "left_out",
+            "differences_account",
+            "file_sha256",
+            "class_lines",
+            "classes_new",
+            "classes_text",
+        ):
+            if key in sub:
+                base[key] = sub.pop(key)
+    elif kind == "categorized":
+        # a categorized bank sheet (#328): posted transactions, not a feed
+        from app.services.categorized_import import import_sheet
+
+        sub = import_sheet(db, _csv_rows(csv_text), outflow_positive=outflow_positive)
+        base["posted"] = sub.pop("posted", 0)
+        base["splits"] = sub.pop("splits", 0)
+        base["report"] = sub.pop("report", None)
+        base["payees_added"] = sub.pop("payees_added", [])
     elif kind == "time":
         from app.services.qb_time_import import TIME_COLUMNS, import_time_report
 
         rows = _csv_rows(csv_text)
         header_at, cols = _find_header_for(rows, TIME_COLUMNS)
-        sub = import_time_report(db, rows, header_at, cols)
+        sub = import_time_report(
+            db,
+            rows,
+            header_at,
+            cols,
+            add_employees=add_employees,
+            may_add_employees=may_add_employees,
+        )
         base["time_entries"] = sub.pop("time_entries", 0)
+        base["people_left_out"] = sub.pop("people_left_out", [])
+        base["entries_left_out"] = sub.pop("entries_left_out", 0)
         base["report"] = sub.pop("report", None)
     elif kind == "deposits":
         sub = import_deposit_report(db, csv_text)
@@ -1401,4 +1610,15 @@ def import_qb_report(db: Session, csv_text: str) -> dict:
     base["duplicates_skipped"] = sub.get("duplicates_skipped", 0)
     base["errors"] = sub.get("errors", [])
     base["warnings"] = sub.get("warnings", [])
+    if kind == "ledger" and period:
+        notes = base.get("problem_notes") or {}
+        if "unbalanced" in notes:
+            # the likely reason, beside the transactions it explains
+            notes["unbalanced"] += " " + long_period_note(period)
+        else:
+            base["warnings"].append(long_period_note(period))
+    # the payments it created get their cash-basis lines now (#483)
+    from app.services.cash_basis import backfill_after_import
+
+    backfill_after_import(db)
     return base

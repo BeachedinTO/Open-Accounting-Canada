@@ -99,17 +99,8 @@ def test_split_lines_must_add_up_and_take_the_sign_and_no_bank_among_them(
         },
     )
     assert short.status_code == 400 and "must agree" in short.json()["detail"]
-    sign = client.post(
-        "/api/banking/transactions",
-        json={
-            **base,
-            "splits": [
-                {"category_account_id": seed_accounts["6300"].id, "amount": "-620.00"},
-                {"category_account_id": seed_accounts["6000"].id, "amount": "120.00"},
-            ],
-        },
-    )
-    assert sign.status_code == 400 and "sign" in sign.json()["detail"]
+    # a line against the entry's sign is allowed since #387 (a fee on a
+    # deposit, a refund netted against a check): test_register_split_deposits
     transfer = client.post(
         "/api/banking/transactions",
         json={
@@ -139,7 +130,7 @@ def test_the_register_reads_oldest_first_and_takes_entries_in_place():
     js = (ROOT / "app/static/js/banking.js").read_text(encoding="utf-8")
     assert "reg.entries.slice().reverse()" not in js
     assert 'id="reg-quick-entry"' in js and "postQuickEntry" in js
-    assert "API.post('/banking/transactions', data)" in js
+    assert "API.post('/banking/transactions', data, q ? { query: q } : undefined)" in js
 
 
 # ---------------------------------------------------------------- #331
@@ -169,6 +160,33 @@ def test_hidden_menu_items_are_a_setting_the_shell_applies(client, db_session):
     assert "section:${li.textContent.trim()}" in app_js
     settings_js = (ROOT / "app/static/js/settings.js").read_text(encoding="utf-8")
     assert (
-        "data-hide-menu" in settings_js
+        "data-show-menu" in settings_js
         and "hidden_menu = JSON.stringify" in settings_js
     )
+
+
+def test_the_hidden_list_round_trips_and_a_save_keeps_earlier_choices(
+    client, db_session
+):
+    """#457: the setting is the list of HIDDEN keys (its meaning since #334, so
+    a list saved before the upgrade still works); a second save with more
+    items stores the whole list the Settings page now sends, and showing one
+    again takes only that one off."""
+    first = ["reseller-permits", "estimates", "purchase-orders", "hr-deductions"]
+    r = client.put("/api/settings", json={"hidden_menu": json.dumps(first)})
+    assert r.status_code == 200, r.text
+    assert json.loads(client.get("/api/settings").json()["hidden_menu"]) == first
+    both = first + ["vendor-credits", "batch-payments"]
+    r = client.put("/api/settings", json={"hidden_menu": json.dumps(both)})
+    assert r.status_code == 200, r.text
+    assert json.loads(client.get("/api/settings").json()["hidden_menu"]) == both
+    less = [k for k in both if k != "estimates"]
+    client.put("/api/settings", json={"hidden_menu": json.dumps(less)})
+    assert json.loads(client.get("/api/settings").json()["hidden_menu"]) == less
+    client.put("/api/settings", json={"hidden_menu": "[]"})
+    settings_js = (ROOT / "app/static/js/settings.js").read_text(encoding="utf-8")
+    # the list offers the menu-hidden items (unticked: a tick means shown),
+    # and Save keeps the stored keys the page did not offer
+    assert "if (d.hiddenKind || d.hiddenRole) return;" in settings_js
+    assert "_hiddenMenuToSave(menuBoxes)" in settings_js
+    assert "set.has(key) ? '' : 'checked'" in settings_js

@@ -16,11 +16,13 @@ function page() {
         formatCurrency: value => `$${Number(value || 0).toFixed(2)}`,
     };
     vm.createContext(context);
+    // the line's item picker (#445)
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/item_quick_add.js'), 'utf8'), context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/invoices.js'), 'utf8'), context);
     return context.window.InvoicesPage;
 }
 
-const rateBox = html => html.match(/<input class="line-rate"[^>]*>/)?.[0];
+const rateBox = html => html.match(/<input class="line-rate[ "][^>]*>/)?.[0];
 const items = [{ id: 7, name: 'Discount' }, { id: 8, name: 'Catering' }];
 
 test('a discount line takes its negative price, on its Discount item', () => {

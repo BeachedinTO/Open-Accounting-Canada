@@ -12,7 +12,7 @@ removed or hidden**:
     interface could not do.
 
 That is the same wrong flag 2.10.2 found hiding the Edit button, in a second
-place. The gate is the control-account registry: fifteen numbers the posting
+place. The gate is the control-account registry: sixteen numbers the posting
 code resolves literally and a document that cannot find one is #119. Those
 can be renamed, never removed. The other forty-two are ordinary accounts.
 """
@@ -102,7 +102,15 @@ def test_an_account_in_use_elsewhere_names_where(client, db_session, seed_accoun
     """A reference that is not a posting — an item's income account. The old
     message said only 'referenced by other records', which does not tell the
     operator where to go and undo it."""
-    acct = _seeded_ordinary(db_session)
+    # a seeded income account: an item's account is never a bank account (#1038)
+    acct = (
+        db_session.query(Account)
+        .filter(Account.is_system.is_(True))
+        .filter(Account.account_number.notin_(list(control_accounts.CONTROL_ACCOUNTS)))
+        .filter(Account.account_type == "income")
+        .first()
+    )
+    assert acct is not None, "no seeded income account to test with"
     r = client.post(
         "/api/items",
         json={
@@ -142,7 +150,7 @@ def test_the_reference_scan_is_derived_from_the_schema_not_a_list():
 def test_deactivating_hides_an_account_without_deleting_it(
     client, db_session, seed_accounts
 ):
-    """The answer for anything that cannot be deleted, including all fifteen
+    """The answer for anything that cannot be deleted, including all sixteen
     control accounts. It was supported by the API and had no control on the
     page, which is why the delete error's advice was unfollowable."""
     acct = _seeded_ordinary(db_session)
@@ -160,7 +168,7 @@ def test_deactivating_hides_an_account_without_deleting_it(
 def test_a_control_account_can_be_deactivated_and_renamed(
     client, db_session, seed_accounts
 ):
-    """What the reporter is actually offered for the fifteen: they stay, but
+    """What the reporter is actually offered for the sixteen: they stay, but
     they can carry his names and drop out of the pickers."""
     ar = seed_accounts["1100"]
     assert (
@@ -192,7 +200,8 @@ def test_the_page_offers_deactivate_reactivate_and_delete():
     # did not parse, so the button never fired. A test of a string is not a
     # test of a document — see tests/test_onclick_attributes_parse.py.
     assert (
-        "JSON.stringify" not in js.split("renderAccounts()")[1].split("saveAccount")[0]
+        "JSON.stringify"
+        not in js.split("async renderAccounts() {")[1].split("saveAccount")[0]
     ), "a stringified value in the accounts row markup again"
     assert "API.del(" in js, "API exposes del(), not delete()"
     # A deactivated account must stay reachable, or deactivating is one-way.

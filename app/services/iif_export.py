@@ -31,11 +31,12 @@ from app.models.contacts import Customer, Vendor
 from app.models.items import Item
 from app.models.invoices import Invoice, InvoiceLine, InvoiceStatus
 from app.models.payments import Payment, PaymentAllocation
-from app.models.estimates import Estimate, EstimateLine
+from app.models.estimates import Estimate, EstimateLine, EstimateStatus
 from app.services.addresses import city_line
-from app.services.csv_export import _csv_safe
+from app.services.csv_export import _Identifier, _csv_safe
 from app.services.currency import convert_lines, to_home
 from app.services.iif_common import account_to_iif_type, item_to_iif_type
+from app.services.entry_text import is_bank_entry_placeholder
 
 
 def _iif_date(d: date) -> str:
@@ -72,14 +73,43 @@ def _iif_text(value) -> str:
     export neutralises a cell: people edit IIF files in Excel (it is the
     documented way to fix one before import), and a customer named
     `=HYPERLINK(...)` would run there. The leading apostrophe makes it
-    text; the importer takes it off again. Only text goes through here —
-    an amount like -850.00 must stay a number."""
-    return _csv_safe(_iif_clean(value))
+    text; the importer takes it off again. Only names, memos and the like go
+    through here — never an amount (those are written as numbers directly) —
+    so a memo that reads "-0001" keeps its apostrophe rather than opening as
+    -1 if the file is edited in Excel (reviewer, #410)."""
+    return _csv_safe(_Identifier(_iif_clean(value)))
+
+
+def _iif_verbatim(value) -> str:
+    """A phone, fax, email, terms or tax id: a value QuickBooks Desktop
+    stores as typed, or matches against its Terms list, and it does not take
+    Excel's apostrophe off. So only a leading "=" or "@" is guarded, which
+    no real phone, email or terms starts with; "+15551234567" and "-0001"
+    go out as typed and reach QuickBooks clean (owner decision on #449).
+    Names keep _iif_text's full guard (#410). The importer takes the
+    apostrophe off again, as it does for a name."""
+    s = _iif_clean(value)
+    if s[:1] in ("=", "@"):
+        return "'" + s
+    return s
 
 
 # Letters with no Windows-1252 form and no accent to drop (NFKD leaves
 # them whole), spelled the way a person would type them without the key.
-_ANSI_PLAIN = {"Ł": "L", "ł": "l", "Đ": "D", "đ": "d", "ı": "i", "Ħ": "H", "ħ": "h"}
+_ANSI_PLAIN = {
+    "Ł": "L",
+    "ł": "l",
+    "Đ": "D",
+    "đ": "d",
+    "ı": "i",
+    "Ħ": "H",
+    "ħ": "h",
+    # the app's own transfer memo ("Savings → Checking") and the like
+    "→": "->",
+    "←": "<-",
+    "↔": "<->",
+    "⇒": "=>",
+}
 
 
 def _ansi_char(ch: str) -> str:
@@ -249,7 +279,7 @@ def _item_fields(il, rate: Decimal = Decimal("1"), home_amount=None) -> list[str
 def _customer_job(db: Session, customer, job_id) -> str:
     """QuickBooks' NAME for a sale, raw: "Customer" or "Customer:Job" (the
     caller cleans it as it does any name)."""
-    name = customer.name if customer else ""
+    name = customer.qb_name if customer else ""
     if job_id:
         from app.models.jobs import Job
 
@@ -273,12 +303,14 @@ def _resolve_account_name(db: Session, account_id: int) -> str:
 def _full_account_name(db: Session, acct: Account) -> str:
     """Build colon-separated parent:child account name for QB convention.
     Neutralised as text (see _iif_text): the list row and every transaction
-    that names the account go through here, so they still match."""
-    if acct.parent_id:
-        parent = db.query(Account).filter(Account.id == acct.parent_id).first()
-        if parent:
-            return _iif_text(f"{_full_account_name(db, parent)}:{acct.name}")
-    return _iif_text(acct.name)
+    that names the account go through here, so they still match. Stops at
+    a repeat, so a parent loop saved before Testing #101 can't recurse."""
+    names, seen, cur = [], set(), acct
+    while cur is not None and cur.id not in seen:
+        seen.add(cur.id)
+        names.append(cur.name)
+        cur = db.get(Account, cur.parent_id) if cur.parent_id else None
+    return _iif_text(":".join(reversed(names)))
 
 
 # ============================================================================
@@ -354,6 +386,18 @@ def export_customers(db: Session) -> str:
     customers = (
         db.query(Customer).filter(Customer.is_active).order_by(Customer.name).all()
     )
+    # A sub-customer (#638) goes out as QuickBooks' "Parent:Sub", right
+    # after its parent so the parent is on file first. The top-level rows
+    # keep the database's name order, as they always have: a company with
+    # no sub-customers exports exactly as before.
+    position = {c.id: i for i, c in enumerate(customers)}
+    customers.sort(
+        key=lambda c: (
+            position.get(c.parent_customer_id, position[c.id]),
+            c.parent_customer_id is not None,
+            position[c.id],
+        )
+    )
 
     lines = header
     for c in customers:
@@ -371,7 +415,7 @@ def export_customers(db: Session) -> str:
         lines += _iif_line(
             [
                 "CUST",
-                _iif_text(c.name),
+                _iif_text(c.qb_name),
                 _iif_text(c.company),
                 _iif_text(first),
                 _iif_text(last),
@@ -380,11 +424,15 @@ def export_customers(db: Session) -> str:
                 _iif_text(addr3),
                 _iif_text(city_st_zip),
                 "",  # ADDR5
-                c.phone or "",
-                c.mobile or "",
-                c.email or "",
-                c.terms or "",
-                c.tax_id or "",
+                # Contact fields: a phone or email a file carries as
+                # `=HYPERLINK(...)` would run in Excel the same as a name
+                # would, so a leading = or @ is guarded; "+1 555..." and
+                # "-0001" reach QuickBooks as typed (see _iif_verbatim).
+                _iif_verbatim(c.phone),
+                _iif_verbatim(c.mobile),
+                _iif_verbatim(c.email),
+                _iif_verbatim(c.terms),
+                _iif_verbatim(c.tax_id),
                 str(c.credit_limit) if c.credit_limit else "",
             ]
         )
@@ -392,9 +440,15 @@ def export_customers(db: Session) -> str:
         # QuickBooks "Customer:Job" — every job goes out as a CUST row under
         # its customer, which is exactly what the importer splits back.
         for job in sorted(getattr(c, "jobs", None) or [], key=lambda j: j.name):
+<<<<<<< HEAD
             if (job.name or "").lower() == (c.name or "").lower():
                 continue  # bsq: the customer's own job is the customer row
             lines += _iif_line(["CUST", _iif_text(f"{c.name}:{job.name}")] + [""] * 14)
+=======
+            lines += _iif_line(
+                ["CUST", _iif_text(f"{c.qb_name}:{job.name}")] + [""] * 14
+            )
+>>>>>>> v2.32.3
     return lines
 
 
@@ -435,11 +489,11 @@ def export_vendors(db: Session) -> str:
                 _iif_text(addr3),
                 _iif_text(city_st_zip),
                 "",  # ADDR5
-                v.phone or "",
-                v.fax or "",
-                v.email or "",
-                v.terms or "",
-                v.tax_id or "",
+                _iif_verbatim(v.phone),
+                _iif_verbatim(v.fax),
+                _iif_verbatim(v.email),
+                _iif_verbatim(v.terms),
+                _iif_verbatim(v.tax_id),
             ]
         )
 
@@ -511,7 +565,9 @@ def export_invoices(db: Session, date_from: date = None, date_to: date = None) -
     lines = header
     for inv in invoices:
         cls = _class_name(db, getattr(inv, "class_id", None))
-        cust_name = _iif_text(inv.customer.name) if inv.customer else ""
+        # every NAME is QuickBooks' spelling: "Parent:Sub" for a
+        # sub-customer (#638), on the SPL rows as on the TRNS row
+        cust_name = _iif_text(_customer_job(db, inv.customer, None))
         # the TRNS row names the Customer:Job, so the job survives the trip
         header_name = _iif_text(
             _customer_job(db, inv.customer, getattr(inv, "job_id", None))
@@ -532,7 +588,7 @@ def export_invoices(db: Session, date_from: date = None, date_to: date = None) -
                 str(total_home),
                 inv.invoice_number or "",
                 due_date,
-                inv.terms or "",
+                _iif_verbatim(inv.terms),
                 "",
                 cls,
             ]
@@ -656,7 +712,8 @@ def export_payments(db: Session, date_from: date = None, date_to: date = None) -
         if receipt_part and amount <= 0:
             continue
         cls = _class_name(db, getattr(pmt, "class_id", None))
-        cust_name = _iif_text(pmt.customer.name) if pmt.customer else ""
+        # "Parent:Sub" for a sub-customer's payment (#638)
+        cust_name = _iif_text(_customer_job(db, pmt.customer, None))
         pmt_date = _iif_date(pmt.date)
         pay_rate = _rate(pmt)
 
@@ -760,6 +817,8 @@ def export_estimates(db: Session) -> str:
             joinedload(Estimate.customer),
             joinedload(Estimate.lines).joinedload(EstimateLine.item),
         )
+        # a void estimate stays home, as a void invoice does (#1128)
+        .filter(Estimate.status.is_distinct_from(EstimateStatus.VOID))
         .order_by(Estimate.date, Estimate.id)
         .all()
     )
@@ -767,7 +826,8 @@ def export_estimates(db: Session) -> str:
     lines = header
     for est in estimates:
         cls = _class_name(db, getattr(est, "class_id", None))
-        cust_name = _iif_text(est.customer.name) if est.customer else ""
+        # "Parent:Sub" for a sub-customer's estimate (#638)
+        cust_name = _iif_text(_customer_job(db, est.customer, None))
         est_date = _iif_date(est.date)
         total = Decimal(str(est.total or 0))
 
@@ -871,7 +931,7 @@ def _row(
             str(amount),
             _iif_clean(docnum),
             due,
-            terms,
+            _iif_verbatim(terms),
             _iif_text(memo),
             cls,
         ]
@@ -1084,7 +1144,8 @@ def export_sales_receipts(
     lines = _txn_header(_TXN_COLUMNS, _SPL_ITEM_COLUMNS)
     for inv in q.order_by(Invoice.date, Invoice.id).all():
         cls = _class_name(db, inv.class_id)
-        cust = inv.customer.name if inv.customer else ""
+        # "Parent:Sub" for a sub-customer's receipt (#638), on every row
+        cust = _customer_job(db, inv.customer, None)
         header_name = _customer_job(db, inv.customer, getattr(inv, "job_id", None))
         pay = (
             db.query(Payment)
@@ -1154,8 +1215,314 @@ def export_sales_receipts(
     return lines
 
 
+# ── The rest of the ledger (#344) ────────────────────────────────────────
+# Until 2.24.0 the export stopped at deposits: checks, expenses, card
+# charges, transfers, bill payments and journal entries stayed behind, so
+# an accountant reviewing in QuickBooks Desktop saw part of the books. Each
+# goes out now in the block QuickBooks keeps it in.
+
+
+def _is_card(acct) -> bool:
+    kind = str(getattr(acct, "bank_kind", "") or "").lower()
+    return "card" in kind or kind in ("cc", "credit")
+
+
+def _register_side(db: Session, txn):
+    """The line on the bank or card account of a register entry, and the
+    other lines; None when no line is on such an account."""
+    from app.models.accounts import Account
+
+    lines = sorted(txn.lines, key=lambda ln: ln.id)
+    accounts = {
+        a.id: a
+        for a in db.query(Account)
+        .filter(Account.id.in_({ln.account_id for ln in lines}))
+        .all()
+    }
+    on_register = [
+        ln for ln in lines if getattr(accounts.get(ln.account_id), "bank_kind", None)
+    ]
+    if not on_register:
+        return None, lines, accounts
+    side = on_register[0]
+    return side, [ln for ln in lines if ln.id != side.id], accounts
+
+
+def _dated(q, model, date_from, date_to):
+    if date_from:
+        q = q.filter(model.date >= date_from)
+    if date_to:
+        q = q.filter(model.date <= date_to)
+    return q
+
+
+def _signed(ln) -> Decimal:
+    """A line's amount as QuickBooks writes it: a debit positive, a credit
+    negative."""
+    return Decimal(str(ln.debit or 0)) - Decimal(str(ln.credit or 0))
+
+
+def export_register_entries(
+    db: Session, date_from: date = None, date_to: date = None
+) -> str:
+    """Register entries (source_type bank_entry, check, cc_charge) as the
+    block QuickBooks keeps each in: money out of a bank account is a CHECK,
+    money into one a DEPOSIT, a charge on a card account a CREDIT CARD.
+    TRNS = the register account's line, SPL = each category line, each
+    with its sign (a debit positive, a credit negative)."""
+    from app.models.transactions import Transaction
+
+    q = _dated(
+        db.query(Transaction).filter(
+            Transaction.source_type.in_(("bank_entry", "check", "cc_charge"))
+        ),
+        Transaction,
+        date_from,
+        date_to,
+    )
+    lines = _txn_header(_TXN_COLUMNS_SHORT)
+    for txn in q.order_by(Transaction.date, Transaction.id).all():
+        side, others, accounts = _register_side(db, txn)
+        if side is None or not others:
+            continue
+        acct = accounts.get(side.account_id)
+        amount = _signed(side)
+        if _is_card(acct):
+            trnstype = "CREDIT CARD"
+        elif amount < 0:
+            trnstype = "CHECK"
+        else:
+            trnstype = "DEPOSIT"
+        cls = _class_name(db, txn.class_id)
+        # the register stores the payee as the entry's description; a card
+        # charge's posting prefixes it
+        # a register entry typed with no payee carries a placeholder there,
+        # which is no one's name
+        name = (
+            ""
+            if is_bank_entry_placeholder(txn)
+            else (txn.description or "").removeprefix("CC Charge: ").strip()
+        )
+        memo = _memo_text(
+            side.description
+            or ("" if is_bank_entry_placeholder(txn) else txn.description)
+        )
+        lines += _iif_line(
+            [
+                "TRNS",
+                trnstype,
+                _iif_date(txn.date),
+                _resolve_account_name(db, side.account_id),
+                _iif_text(name),
+                str(amount),
+                _iif_clean(txn.reference or ""),
+                _iif_text(memo),
+                cls,
+            ]
+        )
+        for ln in others:
+            lines += _iif_line(
+                [
+                    "SPL",
+                    trnstype,
+                    _iif_date(txn.date),
+                    _resolve_account_name(db, ln.account_id),
+                    _iif_text(name),
+                    str(_signed(ln)),
+                    _iif_clean(txn.reference or ""),
+                    _iif_text(ln.description or ""),
+                    _class_name(db, getattr(ln, "class_id", None)) or cls,
+                ]
+            )
+        lines += _iif_line(["ENDTRNS"])
+    return lines
+
+
+def export_transfers(db: Session, date_from: date = None, date_to: date = None) -> str:
+    """Transfers between bank and card accounts as TRANSFER blocks: TRNS =
+    the account the money left (negative), SPL = the one it reached."""
+    from app.models.transactions import Transaction
+
+    q = _dated(
+        db.query(Transaction).filter(Transaction.source_type == "transfer"),
+        Transaction,
+        date_from,
+        date_to,
+    )
+    lines = _txn_header(_TXN_COLUMNS_SHORT)
+    for txn in q.order_by(Transaction.date, Transaction.id).all():
+        credits = [ln for ln in txn.lines if ln.credit and ln.credit > 0]
+        debits = [ln for ln in txn.lines if ln.debit and ln.debit > 0]
+        if not credits or not debits:
+            continue
+        cls = _class_name(db, txn.class_id)
+        memo = _memo_text(txn.description)
+        ref = _iif_clean(txn.reference or "")
+        src = credits[0]
+        lines += _iif_line(
+            [
+                "TRNS",
+                "TRANSFER",
+                _iif_date(txn.date),
+                _resolve_account_name(db, src.account_id),
+                "",
+                str(-Decimal(str(src.credit))),
+                ref,
+                _iif_text(memo),
+                cls,
+            ]
+        )
+        for ln in debits:
+            lines += _iif_line(
+                [
+                    "SPL",
+                    "TRANSFER",
+                    _iif_date(txn.date),
+                    _resolve_account_name(db, ln.account_id),
+                    "",
+                    str(Decimal(str(ln.debit))),
+                    ref,
+                    _iif_text(ln.description or memo),
+                    cls,
+                ]
+            )
+        lines += _iif_line(["ENDTRNS"])
+    return lines
+
+
+def export_bill_payments(
+    db: Session, date_from: date = None, date_to: date = None
+) -> str:
+    """Bill payments as BILLPMT blocks: TRNS = the bank account paid from
+    (negative), SPL = Accounts Payable with the vendor (positive), at the
+    amount the ledger booked."""
+    from app.models.bills import BillPayment
+    from app.services.control_accounts import find
+
+    ap_name = _resolve_account_name(db, find(db, "2000")) or "Accounts Payable"
+    q = _dated(
+        db.query(BillPayment)
+        .options(joinedload(BillPayment.vendor))
+        .filter(BillPayment.is_voided.isnot(True)),
+        BillPayment,
+        date_from,
+        date_to,
+    )
+    lines = _txn_header(_TXN_COLUMNS_SHORT)
+    for bp in q.order_by(BillPayment.date, BillPayment.id).all():
+        vendor = bp.vendor.name if bp.vendor else ""
+        txn = bp.transaction
+        # what the ledger booked (home currency), else the payment's amount
+        if txn is not None and txn.lines:
+            paid = sum((Decimal(str(ln.credit or 0)) for ln in txn.lines), Decimal("0"))
+        else:
+            paid = Decimal(str(bp.amount or 0))
+        if paid == 0:
+            continue
+        bank = (
+            _resolve_account_name(db, bp.pay_from_account_id)
+            if bp.pay_from_account_id
+            else ""
+        )
+        ref = _iif_clean(bp.check_number or "")
+        memo = _iif_text(bp.notes or "")
+        # the payment's class (#686) on both rows, as a transfer's
+        cls = _class_name(db, bp.class_id)
+        lines += _iif_line(
+            [
+                "TRNS",
+                "BILLPMT",
+                _iif_date(bp.date),
+                bank or "Checking",
+                _iif_text(vendor),
+                str(-paid),
+                ref,
+                memo,
+                cls,
+            ]
+        )
+        lines += _iif_line(
+            [
+                "SPL",
+                "BILLPMT",
+                _iif_date(bp.date),
+                ap_name,
+                _iif_text(vendor),
+                str(paid),
+                ref,
+                memo,
+                cls,
+            ]
+        )
+        lines += _iif_line(["ENDTRNS"])
+    return lines
+
+
+def journal_source_types() -> tuple:
+    """The source types the Journal Entries page lists: what goes out as
+    GENERAL JOURNAL."""
+    from app.routes.migration import SOURCES
+    from app.services.qb_ledger_import import SOURCE_TYPE as QB_LEDGER
+
+    return ("manual", "qbo_journal", "iif_import", QB_LEDGER) + tuple(
+        source_type for _, _, source_type in SOURCES.values()
+    )
+
+
+def export_journal_entries(
+    db: Session, date_from: date = None, date_to: date = None
+) -> str:
+    """Journal entries as GENERAL JOURNAL blocks: the first line is the
+    TRNS row, the rest SPL rows, each with its sign (a debit positive, a
+    credit negative), the entry's reference as DOCNUM, its description and
+    each line's memo. A voided entry and its reversal both stay home."""
+    from app.models.transactions import Transaction
+    from app.services.qbo_documents import REVERSALS
+
+    voided = {
+        source_id
+        for (source_id,) in db.query(Transaction.source_id).filter(
+            Transaction.source_type.in_(REVERSALS), Transaction.source_id.isnot(None)
+        )
+    }
+    q = _dated(
+        db.query(Transaction).filter(
+            Transaction.source_type.in_(journal_source_types())
+        ),
+        Transaction,
+        date_from,
+        date_to,
+    )
+    lines = _txn_header(_TXN_COLUMNS_SHORT)
+    for txn in q.order_by(Transaction.date, Transaction.id).all():
+        if txn.id in voided:
+            continue
+        posted = sorted(txn.lines, key=lambda ln: ln.id)
+        if len(posted) < 2:
+            continue
+        cls = _class_name(db, txn.class_id)
+        ref = _iif_clean(txn.reference or "")
+        memo = _memo_text(txn.description)
+        for i, ln in enumerate(posted):
+            lines += _iif_line(
+                [
+                    "TRNS" if i == 0 else "SPL",
+                    "GENERAL JOURNAL",
+                    _iif_date(txn.date),
+                    _resolve_account_name(db, ln.account_id),
+                    "",
+                    str(_signed(ln)),
+                    ref,
+                    _iif_text(ln.description or memo),
+                    _class_name(db, getattr(ln, "class_id", None)) or cls,
+                ]
+            )
+        lines += _iif_line(["ENDTRNS"])
+    return lines
+
+
 def export_all(db: Session) -> str:
-    """Export all Slowbooks data as a single IIF file.
+    """Export all SlowBooks data as a single IIF file.
 
     Order matters — QB2003 imports lists before transactions,
     and accounts must exist before items can reference them.
@@ -1172,5 +1539,10 @@ def export_all(db: Session) -> str:
         export_payments(db),
         export_bills(db),
         export_deposits(db),
+        # the rest of the ledger (#344)
+        export_register_entries(db),
+        export_transfers(db),
+        export_bill_payments(db),
+        export_journal_entries(db),
     ]
     return "\r\n".join(s for s in sections if s.strip())

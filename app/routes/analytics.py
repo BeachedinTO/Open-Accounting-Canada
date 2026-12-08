@@ -1,5 +1,5 @@
 # ============================================================================
-# Slowbooks Pro 2026 — Analytics API
+# SlowBooks Pro 2026 — Analytics API
 # Built 2026-04-14; integrated 2026-04-15; enhanced 2026-04-15 (Phase 1).
 #
 # Read-only endpoints powered by AnalyticsEngine. Every endpoint accepts a
@@ -23,13 +23,16 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import Field
 
+from app.services.terminology import said
 from app.schemas.common import StrictModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
+from app.services.fiscal_year import fiscal_year_start
 from app.routes._roles import require_admin
 from app.services.rate_limit import limiter
 from app.services.analytics import AnalyticsEngine
+from app.services.csv_export import _csv_safe as _shared_csv_safe
 from app.services.ai_service import (
     AIProviderError,
     CLOUDFLARE_ACCOUNT_ID_RE,
@@ -82,17 +85,16 @@ def _csv_safe(value: str) -> str:
     Spreadsheet apps (Excel, LibreOffice, Google Sheets) interpret cells that
     start with =, +, -, @, TAB, or CR as formulas. Prefixing with ' causes
     them to be treated as plain text without altering the displayed value.
+    Same rule as the shared CSV writer (a plain signed number is left alone).
     """
-    s = str(value)
-    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
-        return "'" + s
-    return s
+    return _shared_csv_safe(str(value))
 
 
 def _resolve_period(
     period: Optional[str],
     start_date: Optional[date],
     end_date: Optional[date],
+    db: Optional[Session] = None,
 ) -> Tuple[date, date, str]:
     """Resolve period name or explicit dates to `(start, end, label)`.
 
@@ -102,9 +104,14 @@ def _resolve_period(
     resolved. Default is month-to-date.
     """
     today = date.today()
+    # "year" is the company's fiscal year when one is set (#444); without a
+    # session (direct callers in tests) it is the calendar year.
+    fy_start = (
+        fiscal_year_start(db, today) if db is not None else date(today.year, 1, 1)
+    )
 
     if start_date or end_date:
-        s = start_date or date(today.year, 1, 1)
+        s = start_date or fy_start
         e = end_date or today
         return s, e, "custom"
 
@@ -115,7 +122,7 @@ def _resolve_period(
         q_start_month = ((today.month - 1) // 3) * 3 + 1
         return today.replace(month=q_start_month, day=1), today, "quarter"
     if p in ("year", "ytd"):
-        return today.replace(month=1, day=1), today, "year"
+        return fy_start, today, "year"
     # Unrecognised: fall back to MTD, report the label we actually used.
     return today.replace(day=1), today, "month"
 
@@ -139,14 +146,26 @@ def get_dashboard(
     semantics (trend = last 12 months, aging = open balances as of today,
     cash_forecast = next 90 days).
     """
-    s, e, label = _resolve_period(period, start_date, end_date)
+    s, e, label = _resolve_period(period, start_date, end_date, db)
     payload = AnalyticsEngine(db).get_dashboard(start_date=s, end_date=e)
     payload["period"] = {
         "name": label,
         "start": s.isoformat(),
         "end": e.isoformat(),
     }
+    note = _revenue_trend_note(db)
+    if note:
+        payload["revenue_trend_note"] = note
     return payload
+
+
+def _revenue_trend_note(db: Session) -> Optional[str]:
+    """The trend's caption in construction mode, where a WIP schedule can be
+    posted: the same words as the dashboard's Monthly Revenue card (#805)."""
+    from app.services.dashboard_widgets import MONTHLY_REVENUE_WIP_NOTE
+    from app.services.terminology import terms_from_db
+
+    return MONTHLY_REVENUE_WIP_NOTE if terms_from_db(db).is_construction else None
 
 
 @router.get("/revenue")
@@ -157,13 +176,17 @@ def get_revenue(
     db: Session = Depends(get_db),
 ):
     """Revenue by customer (windowed) + 12-month trend."""
-    s, e, label = _resolve_period(period, start_date, end_date)
+    s, e, label = _resolve_period(period, start_date, end_date, db)
     engine = AnalyticsEngine(db)
-    return {
+    out = {
         "period": {"name": label, "start": s.isoformat(), "end": e.isoformat()},
         "by_customer": engine.revenue_by_customer(s, e),
         "trend": engine.revenue_trend(),
     }
+    note = _revenue_trend_note(db)
+    if note:
+        out["trend_note"] = note
+    return out
 
 
 @router.get("/expenses")
@@ -174,7 +197,7 @@ def get_expenses(
     db: Session = Depends(get_db),
 ):
     """Expense breakdown by account number (windowed)."""
-    s, e, label = _resolve_period(period, start_date, end_date)
+    s, e, label = _resolve_period(period, start_date, end_date, db)
     return {
         "period": {"name": label, "start": s.isoformat(), "end": e.isoformat()},
         "by_category": AnalyticsEngine(db).expenses_by_category(s, e),
@@ -220,7 +243,7 @@ def export_csv(
     One row per (section, key, subkey, value) tuple. Loads into Excel,
     Google Sheets, or any BI tool without ceremony.
     """
-    s, e, label = _resolve_period(period, start_date, end_date)
+    s, e, label = _resolve_period(period, start_date, end_date, db)
 
     # Single DB round-trip for all metrics (reviewer fix: was 8 separate calls)
     snap = AnalyticsEngine(db).get_dashboard(start_date=s, end_date=e)
@@ -234,7 +257,7 @@ def export_csv(
     # Branded header — written as comment-style rows above the data table.
     # Excel/Sheets will treat them as text rows above the headerline. The
     # _csv_safe wrapping prevents formula-injection on company_name.
-    writer.writerow(["# Slowbooks Pro 2026 — Analytics Snapshot"])
+    writer.writerow(["# SlowBooks Pro 2026 — Analytics Snapshot"])
     writer.writerow([f"# Company: {_csv_safe(company_name)}"])
     writer.writerow([f"# Period: {label} ({s.isoformat()} to {e.isoformat()})"])
     writer.writerow([f"# Generated: {datetime.now(timezone.utc).isoformat()}"])
@@ -328,7 +351,7 @@ def export_pdf(
     # on `from app.routes import analytics`.
     from app.services.pdf_service import generate_analytics_pdf
 
-    s, e, label = _resolve_period(period, start_date, end_date)
+    s, e, label = _resolve_period(period, start_date, end_date, db)
     engine = AnalyticsEngine(db)
     dashboard = engine.get_dashboard(start_date=s, end_date=e)
 
@@ -548,7 +571,7 @@ def _ai_error_detail(exc: AIProviderError) -> str:
 
 
 # Tiny in-process cache so the UI can poll without hammering paid APIs.
-# Keyed by (provider, model, period_name) → (expiry_epoch, payload_dict).
+# Keyed by (company, provider, model, period_name) → (expiry_epoch, payload_dict).
 # Cache TTL is 10 minutes. Cleared on config changes.
 _AI_CACHE: dict = {}
 _AI_CACHE_TTL_SECONDS = 600
@@ -658,8 +681,11 @@ def put_ai_config(
     if provider and provider not in AI_PROVIDERS:
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown AI provider '{provider}'. Valid: "
-            f"{sorted(AI_PROVIDERS.keys())}",
+            detail=said(
+                "Unknown AI provider '{}'. Valid: {}",
+                provider,
+                sorted(AI_PROVIDERS.keys()),
+            ),
         )
 
     model = (payload.model or "").strip()
@@ -668,7 +694,7 @@ def put_ai_config(
     endpoint_url_raw = (payload.endpoint_url or "").strip()
 
     # SSRF guard #1: CF account_id must be exactly 32 hex chars.
-    if account_id and not CLOUDFLARE_ACCOUNT_ID_RE.match(account_id):
+    if account_id and not CLOUDFLARE_ACCOUNT_ID_RE.fullmatch(account_id):
         raise HTTPException(
             status_code=400,
             detail="cloudflare_account_id must be exactly 32 lowercase hex characters",
@@ -767,7 +793,9 @@ def _list_models_for(db: Session, overrides: dict) -> dict:
             detail="Pick a provider first, then list its models.",
         )
     if provider not in AI_PROVIDERS:
-        raise HTTPException(status_code=400, detail=f"Unknown AI provider: {provider}")
+        raise HTTPException(
+            status_code=400, detail=said("Unknown AI provider: {}", provider)
+        )
     # a typed key is the form's; the saved one counts only for the provider
     # it was saved with (a provider picked in the form but not saved yet has
     # no key of its own)
@@ -899,10 +927,13 @@ def ai_insights(
     _require_model(cfg)
     model = cfg["model"]
 
-    s, e, label = _resolve_period(period, start_date, end_date)
+    s, e, label = _resolve_period(period, start_date, end_date, db)
 
     # Cache check
-    cache_key = (provider, model, label, s.isoformat(), e.isoformat())
+    # the company's too: a Server Edition server serves several (#358)
+    from app.database import current_url
+
+    cache_key = (current_url(), provider, model, label, s.isoformat(), e.isoformat())
     now = time.time()
     if not force and cache_key in _AI_CACHE:
         expiry, cached_payload = _AI_CACHE[cache_key]
@@ -992,7 +1023,7 @@ def run_ai_action(
     if action_key not in AI_ACTIONS:
         raise HTTPException(
             status_code=404,
-            detail=f"Unknown analysis action '{action_key}'.",
+            detail=said("Unknown analysis action '{}'.", action_key),
         )
 
     cfg = _read_ai_config(db)
@@ -1008,7 +1039,7 @@ def run_ai_action(
     # Period is only meaningful for actions that declared uses_period=True;
     # actions that don't use it just ignore the dates. Always resolve so
     # the response can echo back what window the user was looking at.
-    s, e, label = _resolve_period(period, start_date, end_date)
+    s, e, label = _resolve_period(period, start_date, end_date, db)
 
     try:
         result = ai_run_action(

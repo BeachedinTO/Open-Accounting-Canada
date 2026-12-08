@@ -79,8 +79,8 @@ const EmployeesPage = {
                         </select></div>
                     <div class="form-group"><label>Pay Rate</label>
                         <input name="pay_rate" type="number" step="0.01" min="0" value="${emp.pay_rate}"></div>
-                    <div class="form-group"><label>Job cost rate ($/hr)</label>
-                        <input name="cost_rate" type="number" step="0.01" value="${emp.cost_rate ?? ''}" placeholder="blank = pay rate (salary ÷ 2080)" title="Loaded hourly cost used when time posts to a job"></div>
+                    <div class="form-group"><label>${Terms.text('Job cost rate ($/hr)')}</label>
+                        <input name="cost_rate" type="number" step="0.01" value="${emp.cost_rate ?? ''}" placeholder="blank = pay rate (salary ÷ 2080)" title="${Terms.text('Loaded hourly cost used when time posts to a job')}"></div>
                     <div class="form-group"><label>Burden %</label>
                         <input name="burden_pct" type="number" step="0.01" value="${emp.burden_pct ?? ''}" placeholder="blank = Labor cost type's" title="Overrides the labor cost type's burden % for this employee"></div>
                     <div class="form-group"><label>Benefit group</label>
@@ -194,20 +194,40 @@ const EmployeesPage = {
         } catch (err) { toast(err.message, 'error'); }
     },
 
+    // The dialog's teaching lines, behind one tortoise beside its first
+    // heading (#977): three sections each carried one, so the dialog would
+    // show three. Portal URL's line joins the note when a link is shown.
+    _detailHints(id) {
+        return hintList('Employee', [
+            {
+                name: 'Portal URL', id: `emp-portal-url-hint-${id}`, hidden: true,
+                text: "opens in the employee's browser — the address must be reachable from where they are (this machine only for a desktop install; the LAN or your public name for Server Edition)",
+            },
+            { name: 'E-Verify', id: `emp-everify-hint-${id}`, text: 'Record-keeping only — submit cases via the federal E-Verify portal.' },
+            {
+                name: 'Opening YTD', id: `emp-opening-hint-${id}`,
+                text: `What the old payroll paid this year before the first SlowBooks pay run, quarter by quarter,
+                    through the day before it (a May switch fills Q1 and Q2 to date). Enter the old system's
+                    taxable wages too: the Social Security, Medicare, FUTA and SUTA wage bases start from them.
+                    No journal entry is made: the old system booked that payroll.`,
+            },
+        ]);
+    },
+
     async viewDetails(id) {
         const emp = await API.get(`/employees/${id}`);
         const fullName = `${escapeHtml(emp.first_name)} ${escapeHtml(emp.last_name)}`;
 
         const html = `
             <div style="max-width:700px;margin:0 auto">
-                <h4>Overview</h4>
+                <div style="display:flex;gap:4px;align-items:center;"><h4 style="margin:0;">Overview</h4>${EmployeesPage._detailHints(id)}</div>
                 <dl class="detail-list" style="display:grid;grid-template-columns:1fr 1fr;gap:4px 16px">
                     <dt>Name</dt><dd>${fullName}</dd>
                     <dt>Email</dt><dd>${escapeHtml(emp.email || '—')}</dd>
                     <dt>SSN Last 4</dt><dd>${escapeHtml(emp.ssn_last_four || '—')}</dd>
                     <dt>Pay Type</dt><dd>${emp.pay_type}</dd>
                     <dt>Pay Rate</dt><dd>${formatCurrency(emp.pay_rate)}${emp.pay_type==='hourly'?'/hr':'/yr'}</dd>
-                    <dt>Job cost rate</dt><dd>${emp.cost_rate ? formatCurrency(emp.cost_rate) + '/hr' : 'pay rate'}${emp.burden_pct ? ` + ${emp.burden_pct}% burden` : ''}</dd>
+                    <dt>${Terms.text('Job cost rate')}</dt><dd>${emp.cost_rate ? formatCurrency(emp.cost_rate) + '/hr' : 'pay rate'}${emp.burden_pct ? ` + ${emp.burden_pct}% burden` : ''}</dd>
                     <dt>Pay Frequency</dt><dd>${emp.pay_frequency || '—'}</dd>
                     <dt>Filing Status</dt><dd>${emp.filing_status}</dd>
                     <dt>Hire Date</dt><dd>${formatDate(emp.hire_date)}</dd>
@@ -248,6 +268,12 @@ const EmployeesPage = {
                 </div>
 
                 <hr>
+                <h4>Opening YTD</h4>
+                <div id="emp-opening-section-${id}">
+                    <p>Loading opening balance…</p>
+                </div>
+
+                <hr>
                 <h4>Bank Accounts</h4>
                 <div id="emp-bank-section-${id}">
                     <p>Loading bank accounts…</p>
@@ -266,6 +292,7 @@ const EmployeesPage = {
         EmployeesPage._loadPortal(id);
         EmployeesPage._loadEverify(id);
         EmployeesPage._loadYTD(id);
+        EmployeesPage._loadOpening(id);
         EmployeesPage._loadBankAccounts(id);
         EmployeesPage._loadDocuments(id);
     },
@@ -310,10 +337,7 @@ const EmployeesPage = {
                 ${data.closed_at ? `&nbsp;·&nbsp;Closed ${escapeHtml(data.closed_at.slice(0, 10))}` : ''}
             </p>
             ${data.notes ? `<p style="font-size:12px;color:var(--text-muted);margin:0 0 6px 0;white-space:pre-wrap">${escapeHtml(data.notes)}</p>` : ''}
-            <button class="btn btn-sm btn-secondary" onclick="EmployeesPage._showEverifyForm(${id})">Update E-Verify case</button>
-            <p style="font-size:11px;color:var(--text-muted);margin-top:6px">
-                Record-keeping only — submit cases via the federal E-Verify portal.
-            </p>`;
+            <button class="btn btn-sm btn-secondary" onclick="EmployeesPage._showEverifyForm(${id})">Update E-Verify case</button>`;
     },
 
     async _showEverifyForm(id) {
@@ -372,9 +396,17 @@ const EmployeesPage = {
                 API.get(`/employees/${id}/portal-access?limit=10`).catch(() => []),
             ]);
             el.innerHTML = EmployeesPage._renderPortalSection(id, token, access);
+            // the Portal URL line of the dialog's note, while a link is shown
+            Hints.showEntry(`emp-portal-url-hint-${id}`, !!token.portal_url);
         } catch (err) {
-            el.innerHTML = `<p class="text-muted">Portal token unavailable: ${escapeHtml(err.message)}</p>
-                <button class="btn btn-sm btn-secondary" onclick="EmployeesPage._regeneratePortalToken(${id})">Generate Token</button>`;
+            // A role the portal is not open to (403: an employee's login is
+            // an administrator's) gets the sentence and no button it can't
+            // use (2.31.2 gate, W-89); any other failure keeps the way to
+            // make one, for the roles that may write.
+            el.innerHTML = err.status === 403
+                ? '<p class="text-muted">Only an administrator can see or make an employee\'s portal link.</p>'
+                : `<p class="text-muted">Portal token unavailable: ${escapeHtml(err.message)}</p>
+                <button class="btn btn-sm btn-secondary" data-write onclick="EmployeesPage._regeneratePortalToken(${id})">Generate Token</button>`;
         }
     },
 
@@ -391,13 +423,16 @@ const EmployeesPage = {
         // A link whose saved copy this install can't open still works; it
         // just can't be shown or copied until the employee uses it again.
         if (!url) {
+            // No link yet (a read never makes one, #659): Make Link does. The
+            // server says so; a link that exists but can't be shown (an old
+            // one with no expiry) must keep Rotate Token, which warns.
+            const none = token.has_link === false;
             return `<p style="margin:0 0 6px 0">${escapeHtml(token.note || 'This link can’t be shown here.')}</p>
-                <button class="btn btn-sm btn-secondary" onclick="EmployeesPage._regeneratePortalToken(${id})">Rotate Token</button>`;
+                <button class="btn btn-sm ${none ? 'btn-primary' : 'btn-secondary'}" data-write onclick="EmployeesPage._regeneratePortalToken(${id})">${none ? 'Make Link' : 'Rotate Token'}</button>`;
         }
 
         let html = `
-            <p style="margin:0 0 4px 0">Portal URL: <a href="${escapeHtml(url)}" target="_blank" rel="noopener">${escapeHtml(url)}</a>
-                <span style="font-size:11px;color:var(--gray-400);">opens in the employee's browser — the address must be reachable from where they are (this machine only for a desktop install; the LAN or your public name for Server Edition)</span></p>
+            <p style="margin:0 0 4px 0">Portal URL: <a href="${escapeHtml(url)}" target="_blank" rel="noopener" aria-describedby="emp-portal-url-hint-${id}">${escapeHtml(url)}</a></p>
             <p style="font-size:12px;color:var(--text-muted);margin:0 0 4px 0">
                 <span ${expiryClass}>Expires ${expires ? expires.toISOString().slice(0,10) : 'never'}${daysUntilExpiry !== null ? ` (${daysUntilExpiry} days)` : ''}</span>
                 &nbsp;·&nbsp;
@@ -441,7 +476,7 @@ const EmployeesPage = {
         // a page with outbound links. The actual portal claim flow swaps the
         // token for an HttpOnly cookie on first hit, so the exposure window
         // is one request. Still worth the heads-up in the mailto body.
-        const subject = encodeURIComponent('Your Slowbooks employee portal link');
+        const subject = encodeURIComponent('Your SlowBooks employee portal link');
         const body = encodeURIComponent(
             'Hi,\n\nUse the link below to access your pay stubs, W-4, and ' +
             'time-off requests:\n\n' + url + '\n\nThe link is personal — please ' +
@@ -454,7 +489,7 @@ const EmployeesPage = {
     async _regeneratePortalToken(id) {
         try {
             await API.post(`/employees/${id}/portal-token`, {});
-            toast('Portal token rotated');
+            toast('Portal link ready');
             // Re-fetch + re-render to pick up the new expires_at and reset last_used
             EmployeesPage._loadPortal(id);
         } catch (err) {
@@ -472,7 +507,22 @@ const EmployeesPage = {
         const el = document.getElementById(`emp-ytd-section-${id}`);
         if (!el) return;
         try {
-            const ytd = await API.get(`/employees/${id}/ytd`);
+            const [ytd, opening] = await Promise.all([
+                API.get(`/employees/${id}/ytd`),
+                API.get(`/employees/${id}/opening-ytd`).catch(() => null),
+            ]);
+            // The YTD counts the opening balance (#433); say how much of it
+            // is the old system's
+            const o = opening && opening.opening;
+            const stateWh = o ? o.states.reduce((t, st) => t + (st.withholding || 0), 0) : 0;
+            const openingRow = o ? `<tr style="color:var(--text-muted);font-size:12px">
+                        <td class="amount" title="of which opening balance, as of ${escapeHtml(o.as_of)}">of which opening balance: ${formatCurrency(o.gross)}</td>
+                        <td class="amount">${formatCurrency(o.federal_tax)}</td>
+                        <td class="amount">${formatCurrency(stateWh)}</td>
+                        <td class="amount">${formatCurrency(o.ss_tax)}</td>
+                        <td class="amount">${formatCurrency(o.medicare_tax)}</td>
+                        <td class="amount">${formatCurrency(o.net)}</td>
+                    </tr>` : '';
             el.innerHTML = `
                 <table>
                     <thead><tr><th scope="col">Gross</th><th scope="col" class="amount">Federal</th><th scope="col" class="amount">State</th><th scope="col" class="amount">SS</th><th scope="col" class="amount">Medicare</th><th scope="col" class="amount">Net</th></tr></thead>
@@ -483,10 +533,230 @@ const EmployeesPage = {
                         <td class="amount">${formatCurrency(ytd.ss)}</td>
                         <td class="amount">${formatCurrency(ytd.medicare)}</td>
                         <td class="amount">${formatCurrency(ytd.net)}</td>
-                    </tr></tbody>
+                    </tr>${openingRow}</tbody>
                 </table>`;
         } catch (err) {
             el.innerHTML = `<p class="text-muted">YTD data unavailable: ${escapeHtml(err.message)}</p>`;
+        }
+    },
+
+    // ---- Opening YTD (#433) -------------------------------------------------
+    // What the old payroll paid this year before the first SlowBooks run.
+    // Counted by the YTD, the wage bases, the 941, 940 and W-2; never by
+    // deposits, remittances or the journal. Locked once a run in the year is
+    // processed: a change then is a correction, and asks for a reason.
+    OPENING_FIELDS: [
+        ['gross', 'Gross'], ['federal_tax', 'Federal withholding'],
+        ['ss_wages', 'SS wages'], ['ss_tax', 'SS tax'], ['employer_ss_tax', 'Employer SS tax'],
+        ['medicare_wages', 'Medicare wages'], ['medicare_tax', 'Medicare tax'],
+        ['employer_medicare_tax', 'Employer Medicare tax'],
+        ['futa_wages', 'FUTA wages'], ['futa_tax', 'FUTA tax'],
+        ['pretax_deductions', 'Pre-tax deductions'], ['posttax_deductions', 'Post-tax deductions'],
+        ['garnishments', 'Garnishments'], ['net', 'Net'],
+    ],
+    // Per state, per quarter: SUTA is a state's own wage base.
+    OPENING_STATE_FIELDS: [
+        ['wages', 'Wages'], ['withholding', 'Withholding'],
+        ['suta_wages', 'SUTA wages'], ['suta_tax', 'SUTA tax'],
+        ['other_employee', 'Other (employee)'], ['other_employer', 'Other (employer)'],
+    ],
+
+    async _loadOpening(id, year) {
+        const el = document.getElementById(`emp-opening-section-${id}`);
+        if (!el) return;
+        year = parseInt(year) || new Date().getFullYear();
+        try {
+            const [data, codes] = await Promise.all([
+                API.get(`/employees/${id}/opening-ytd?year=${year}`),
+                API.get('/benefits/codes').catch(() => []),
+            ]);
+            EmployeesPage._openingCodes = codes || [];
+            EmployeesPage._openingLocked = !!data.locked;
+            el.innerHTML = EmployeesPage._renderOpening(id, year, data);
+        } catch (err) {
+            el.innerHTML = `<p class="text-muted">Opening balance unavailable: ${escapeHtml(err.message)}</p>`;
+        }
+    },
+
+    _openingStateRow(st, n) {
+        st = st || {};
+        const q = n ? `Q${n} ` : '';
+        // the inputs size to their cells (.opening-states): seven fixed
+        // 90px ones made the quarter wider than the dialog (W-36)
+        const num = (k, label) => `<input type="number" step="0.01" min="0" data-k="${k}" value="${st[k] ?? ''}" aria-label="${escapeHtml(q + (st.state ? st.state + ' ' : '') + label)}">`;
+        return `<tr data-opening-state>
+            <td><input data-k="state" maxlength="2" value="${escapeHtml(st.state || '')}" style="text-transform:uppercase" aria-label="${q}State"></td>
+            ${EmployeesPage.OPENING_STATE_FIELDS.map(([k, label]) => `<td>${num(k, label)}</td>`).join('')}
+            <td><button type="button" class="btn btn-sm btn-secondary" onclick="this.closest('tr').remove()">Remove</button></td>
+        </tr>`;
+    },
+
+    _openingBenefitRow(b) {
+        b = b || {};
+        const opts = (EmployeesPage._openingCodes || []).map(c =>
+            `<option value="${c.id}"${c.id === b.benefit_code_id ? ' selected' : ''}>${escapeHtml(c.code)} — ${escapeHtml(c.name)}</option>`).join('');
+        const num = (k) => `<input type="number" step="0.01" min="0" data-k="${k}" value="${b[k] ?? ''}" style="width:90px">`;
+        return `<tr data-opening-benefit>
+            <td><select data-k="benefit_code_id" aria-label="Benefit code">${opts}</select></td>
+            <td>${num('employee_amount')}</td><td>${num('employer_amount')}</td>
+            <td><button type="button" class="btn btn-sm btn-secondary" onclick="this.closest('tr').remove()">Remove</button></td>
+        </tr>`;
+    },
+
+    _addOpeningRow(id, kind, quarter) {
+        const body = document.getElementById(kind === 'states'
+            ? `emp-opening-states-${id}-q${quarter}` : `emp-opening-${kind}-${id}`);
+        if (!body) return;
+        if (kind === 'benefits' && !(EmployeesPage._openingCodes || []).length) {
+            toast('No benefit codes yet: add them under Benefits first.', 'error');
+            return;
+        }
+        body.insertAdjacentHTML('beforeend', kind === 'states'
+            ? EmployeesPage._openingStateRow(null, quarter) : EmployeesPage._openingBenefitRow());
+    },
+
+    // One quarter of the old system's figures, the way QuickBooks takes
+    // YTD adjustments: the 941 for the quarter carries only these.
+    _openingQuarter(id, n, q) {
+        q = q || {};
+        const months = ['Jan–Mar', 'Apr–Jun', 'Jul–Sep', 'Oct–Dec'][n - 1];
+        const hidden = `<span class="visually-hidden">Q${n} </span>`;
+        const fields = EmployeesPage.OPENING_FIELDS.map(([k, label]) => `
+            <div class="form-group"><label for="emp-opening-${id}-q${n}-${k}">${hidden}${escapeHtml(label)}</label>
+                <input id="emp-opening-${id}-q${n}-${k}" type="number" step="0.01" min="0" data-k="${k}" value="${q[k] ?? ''}"></div>`).join('');
+        const heads = EmployeesPage.OPENING_STATE_FIELDS.map(([, label]) => `<th scope="col">${escapeHtml(label)}</th>`).join('');
+        return `<fieldset data-opening-quarter="${n}" style="margin:6px 0;border:1px solid var(--panel-border);border-radius:4px;padding:6px 10px">
+            <legend style="font-size:12px;font-weight:600">Q${n} (${months})</legend>
+            <div class="form-grid">${fields}</div>
+            <div class="opening-states-wrap">
+            <table class="data-table opening-states">
+                <colgroup><col class="opening-states__state">${EmployeesPage.OPENING_STATE_FIELDS.map(() => '<col>').join('')}<col class="opening-states__remove"></colgroup>
+                <thead><tr><th scope="col">State</th>${heads}<th scope="col"></th></tr></thead>
+                <tbody id="emp-opening-states-${id}-q${n}">${(q.states || []).map(st => EmployeesPage._openingStateRow(st, n)).join('')}</tbody>
+            </table>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary" onclick="EmployeesPage._addOpeningRow(${id}, 'states', ${n})">Add state<span class="visually-hidden"> to Q${n}</span></button>
+        </fieldset>`;
+    },
+
+    _renderOpening(id, year, data) {
+        const o = data.opening || {};
+        const byQ = {};
+        (o.quarters || []).forEach(q => { byQ[q.quarter] = q; });
+        const quarters = [1, 2, 3, 4].map(n => EmployeesPage._openingQuarter(id, n, byQ[n])).join('');
+        const lock = data.locked
+            ? `<p id="emp-opening-lock-${id}" style="color:var(--text-warning);font-size:12px;margin:0 0 6px 0">Locked: a pay run dated ${escapeHtml(data.first_pay_date)} is processed; changes are corrections with a reason, and As of stays before that run.</p>`
+            : '';
+        return `
+            <form onsubmit="EmployeesPage.saveOpening(event, ${id})" data-opening-form="${id}">
+                ${lock}
+                <div class="form-grid">
+                    <div class="form-group"><label>Year</label>
+                        <input type="number" name="year" value="${year}" min="2000" max="2100"
+                            onchange="EmployeesPage._loadOpening(${id}, this.value)"></div>
+                    <div class="form-group"><label>As of *</label>
+                        <input type="date" name="as_of" value="${escapeHtml(o.as_of || '')}" required></div>
+                </div>
+                <h5 style="margin:8px 0 4px">Quarters</h5>
+                <div id="emp-opening-quarters-${id}">${quarters}</div>
+                <h5 style="margin:8px 0 4px">Benefits (for the year)</h5>
+                <table class="data-table" style="font-size:12px">
+                    <thead><tr><th scope="col">Code</th><th scope="col">Employee</th><th scope="col">Employer</th><th scope="col"></th></tr></thead>
+                    <tbody id="emp-opening-benefits-${id}">${(o.benefits || []).map(b => EmployeesPage._openingBenefitRow(b)).join('')}</tbody>
+                </table>
+                <button type="button" class="btn btn-sm btn-secondary" onclick="EmployeesPage._addOpeningRow(${id}, 'benefits')">Add benefit</button>
+                <div class="form-group" id="emp-opening-reason-wrap-${id}" hidden style="margin-top:8px">
+                    <label for="emp-opening-reason-${id}">Reason for the correction *</label>
+                    <input id="emp-opening-reason-${id}" name="reason" maxlength="300"
+                        placeholder="e.g. QuickBooks' June figures were re-run after the switch">
+                </div>
+                <div id="emp-opening-error-${id}" role="alert" style="color:var(--danger);font-size:12px;margin-top:6px"></div>
+                <div class="form-actions">
+                    ${data.opening ? `<button type="button" data-destructive class="btn btn-danger" onclick="EmployeesPage.deleteOpening(${id}, ${year})">Delete</button>` : ''}
+                    <button type="submit" class="btn btn-primary">Save opening balance</button>
+                </div>
+            </form>`;
+    },
+
+    // A locked balance needs a reason: the first Save shows the reason
+    // field instead of asking with window.prompt, the next one sends it.
+    _openingReason(id) {
+        if (!EmployeesPage._openingLocked) return { ok: true, reason: null };
+        const wrap = document.getElementById(`emp-opening-reason-wrap-${id}`);
+        const input = document.getElementById(`emp-opening-reason-${id}`);
+        const reason = input ? input.value.trim() : '';
+        if (!reason) {
+            if (wrap) wrap.hidden = false;
+            if (input) input.focus();
+            const err = document.getElementById(`emp-opening-error-${id}`);
+            if (err) err.textContent = 'This balance is locked by a processed pay run: give a reason for the correction, then try again.';
+            return { ok: false };
+        }
+        return { ok: true, reason };
+    },
+
+    async saveOpening(e, id) {
+        e.preventDefault();
+        const f = e.target;
+        const r = EmployeesPage._openingReason(id);
+        if (!r.ok) return;
+        const body = { year: parseInt(f.year.value), as_of: f.as_of.value, quarters: [], benefits: [] };
+        // a quarter with nothing typed in it is not sent (a May switch
+        // leaves Q3 and Q4 blank)
+        f.querySelectorAll('[data-opening-quarter]').forEach(box => {
+            const q = { quarter: parseInt(box.dataset.openingQuarter), states: [] };
+            let typed = false;
+            box.querySelectorAll('.form-grid [data-k]').forEach(inp => {
+                if (inp.value !== '') typed = true;
+                q[inp.dataset.k] = parseFloat(inp.value) || 0;
+            });
+            box.querySelectorAll('[data-opening-state]').forEach(tr => {
+                const row = {};
+                tr.querySelectorAll('[data-k]').forEach(inp => {
+                    row[inp.dataset.k] = inp.dataset.k === 'state' ? inp.value.trim().toUpperCase() : (parseFloat(inp.value) || 0);
+                });
+                if (row.state) q.states.push(row);
+            });
+            if (typed || q.states.length) body.quarters.push(q);
+        });
+        f.querySelectorAll('[data-opening-benefit]').forEach(tr => {
+            const row = {};
+            tr.querySelectorAll('[data-k]').forEach(inp => {
+                row[inp.dataset.k] = inp.dataset.k === 'benefit_code_id' ? parseInt(inp.value) : (parseFloat(inp.value) || 0);
+            });
+            if (row.benefit_code_id) body.benefits.push(row);
+        });
+        if (r.reason) body.reason = r.reason;
+        try {
+            const saved = await API.put(`/employees/${id}/opening-ytd`, body);
+            // a year SlowBooks has no Social Security wage base for is
+            // saved, and said (checked against the nearest year's)
+            const warn = (saved && saved.warnings) || [];
+            toast(warn.length ? `Opening balance saved. ${warn.join(' ')}` : 'Opening balance saved', warn.length ? 'warning' : undefined);
+            EmployeesPage._loadOpening(id, body.year);
+            EmployeesPage._loadYTD(id);
+        } catch (err) {
+            const el = document.getElementById(`emp-opening-error-${id}`);
+            if (el) el.textContent = err.message;
+            toast(err.message, 'error');
+        }
+    },
+
+    async deleteOpening(id, year) {
+        const r = EmployeesPage._openingReason(id);
+        if (!r.ok) return;
+        if (!confirm(`Delete the ${year} opening balance?`)) return;
+        const q = new URLSearchParams({ year: String(year) });
+        if (r.reason) q.append('reason', r.reason);
+        try {
+            await API.del(`/employees/${id}/opening-ytd?${q.toString()}`);
+            toast('Opening balance deleted');
+            EmployeesPage._loadOpening(id, year);
+            EmployeesPage._loadYTD(id);
+        } catch (err) {
+            const el = document.getElementById(`emp-opening-error-${id}`);
+            if (el) el.textContent = err.message;
+            toast(err.message, 'error');
         }
     },
 

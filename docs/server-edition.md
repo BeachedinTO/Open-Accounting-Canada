@@ -1,58 +1,108 @@
 # SlowBooks Pro Server Edition — setup guide
 
 One download, two products: the same signed Windows build that runs as a
-single-user desktop app can serve your whole office. Add a second user
-and the deployment *becomes* Server Edition — no separate license, no
-separate download, free either way.
+single-user desktop app can serve your whole office. Run it as a server and
+the deployment *is* Server Edition — no separate license, no separate
+download, free either way.
 
 ## What you get
 
 - One Windows PC hosts the books; everyone else uses a **browser** —
   nothing to install on the other computers.
-- **Users and roles**: admin (everything), bookkeeper (daily books, no
-  admin functions), read-only (reports and lookups). **HR and payroll are
-  admin functions** — pay runs, pay stubs, W-2/941 forms, direct-deposit
-  accounts, portal tokens, benefits, garnishments, onboarding paperwork and
-  employee records are refused to the other two roles, reads included; the
-  employee list stays visible to them as a directory (names, activity,
-  work state) with pay, tax elections and addresses blanked. Time entries
-  and time off remain daily books.
+- **Users and roles**: administrator (everything), bookkeeper (daily books,
+  no administrator functions), accountant (reads everything but payroll, HR
+  and the employee records, posts journal entries, voids its own, attaches
+  support to them and uses Reclassify Transactions — an outside accountant's
+  sign-in, see [working-with-your-accountant.md](working-with-your-accountant.md)),
+  read-only (reports and lookups). **HR and payroll are administrator
+  functions** — pay runs, pay stubs, W-2/941 forms, direct-deposit accounts,
+  portal links, benefits, garnishments, onboarding paperwork and employee
+  records are refused to the other three roles, reads included. The
+  employee list stays visible to bookkeeper and read-only sign-ins as a
+  directory (names, activity, work state) with pay, tax elections and
+  addresses blanked; an accountant's sign-in sees no employee records at
+  all. Time entries and time off remain daily books. **An estimate's cost
+  side is the contractor's own** (#824): a read-only or accountant sign-in
+  reads estimates without each line's unit cost and markup, the packages'
+  cost, the cost of work, the budget cost and the estimate's cost, profit
+  and margin; a bookkeeper reads them.
 - Every change in the audit log says **who** made it.
 - The company stays **one file** — backup is copy, undo is restore.
 
-## Quick trial (no install, stops when you close it)
+## Quick trial (no install)
 
-On the machine that will host:
+On the machine that will host, close the SlowBooks Pro window first (the
+window and the server cannot share port 3001), then from a PowerShell in
+the folder the installer put the app in:
 
 ```powershell
-cd <folder containing SlowBooksPro.exe>
+cd "C:\Program Files\SlowBooks Pro 2026"
 .\SlowBooksPro.exe --serve-lan
 ```
 
 A popup shows the connect URLs (also written to `connect-urls.txt` in the
-data folder). Allow the Windows Firewall prompt. From any other computer
-on the network, browse to `http://<host-name>:3001`.
+data folder, `%LOCALAPPDATA%\SlowBooksPro\data`). Allow the Windows Firewall
+prompt. From any other computer on the network, browse to
+`http://<host-name>:3001`. It serves your own desktop books, as the signed-in
+Windows user, and keeps serving after the popup and the PowerShell window are
+closed: to stop it, end **SlowBooksPro.exe** in Task Manager, or sign out of
+Windows. (Opening the SlowBooks Pro window while it serves is refused with
+"already running".)
 
 ## Permanent install (starts with Windows, no login needed)
 
-From an **elevated** PowerShell in the folder containing the exe:
+This needs SlowBooks installed **for all users** (the installer's first
+page, **Install for all users**, or `/ALLUSERS`), in Program Files: the
+startup task runs as SYSTEM and is an administrator's. From an **elevated**
+PowerShell (right-click → Run as Administrator):
 
 ```powershell
+cd "C:\Program Files\SlowBooks Pro 2026"
 powershell -ExecutionPolicy Bypass -File _internal\scripts\windows\serveredition-install.ps1
 ```
 
-This registers a startup task (runs as SYSTEM before anyone logs in),
-opens the firewall port, sets the data home to
-`C:\ProgramData\SlowBooksPro` (machine-wide, not one user's profile),
-starts the server, and prints your team's connect URLs. If you already
-have desktop-mode books in `%LOCALAPPDATA%\SlowBooksPro`, the script
-copies them (company files, encryption key, uploads, backups) into the
-new data home the first time — your desktop copies are left untouched.
+The script:
 
-Run it from an **elevated** PowerShell (right-click → Run as
-Administrator) and from the installed app's folder — a wrong location
-stops with a "SlowBooksPro.exe not found" message before anything is
-changed.
+- stops any server that is running;
+- sets the data home to `C:\ProgramData\SlowBooksPro` (machine-wide, not one
+  user's profile): the books go in `C:\ProgramData\SlowBooksPro\data`
+  (`companies\`, `companies.json`, `backups\`, `launcher.log`) and the file
+  with the encryption and session keys is `C:\ProgramData\SlowBooksPro\.env`.
+  **Keep that `.env` with your backups**: without it a restored company
+  cannot decrypt its payroll bank numbers or stored credentials;
+- copies your desktop books the first time, if the server has none yet:
+  the company files, manifest, backups and `.env` from
+  `%LOCALAPPDATA%\SlowBooksPro`. Your desktop copies are left untouched.
+  (An install made with a version before 2.31.3 kept the books one folder
+  up and the keys at `C:\ProgramData\.env`; the script moves them into
+  place once, and says so);
+- restricts the data home to SYSTEM and Administrators. Windows lets every
+  local account read what is created under `C:\ProgramData` by default,
+  which here would be every company file and the keys (the grant goes on
+  the folder and the files under it are reset to inherit it, so books that
+  were already there stay readable to the server);
+- opens TCP 3001 in Windows Firewall on **private and domain** networks
+  only, so a laptop host on a network Windows calls Public does not serve the
+  sign-in screen to it. When the host's own network is marked Public, the
+  script says so at the end and prints the `Set-NetConnectionProfile` line
+  that marks it Private;
+- registers the startup task **SlowBooksProServer**, which runs the server
+  as SYSTEM before anyone logs in, with no time limit, on battery as well as
+  mains, and restarted if it dies;
+- starts the server and prints your team's connect URLs.
+
+A wrong location stops with a "SlowBooksPro.exe not found" message before
+anything is changed. Options: `-Port 3010` serves another port, `-DataDir`
+puts the data home elsewhere, `-ExePath` names the exe when the script is not
+run from the install folder.
+
+**If this is a new company, set the administrator password at once**: open
+`http://localhost:3001` on the host as soon as the script finishes. Until it
+is set, the first browser to reach the server could set it.
+
+**Using the host itself:** open `http://localhost:3001` in a browser. The
+desktop shortcut refuses while the server runs ("already running"), which is
+right: the server has the books.
 
 Undo it any time:
 
@@ -60,47 +110,385 @@ Undo it any time:
 powershell -ExecutionPolicy Bypass -File _internal\scripts\windows\serveredition-uninstall.ps1
 ```
 
-Your books survive uninstall — the script never deletes data.
+Your books and keys survive uninstall — the script never deletes data.
+
+## Updating, stopping and starting
+
+**Updating.** Run the new installer on the host. It stops the server to
+replace the program files and, when it finds the SlowBooksProServer task,
+starts it again at the end instead of offering to open the desktop window
+(2.31.3; an older installer left the server stopped until the next reboot,
+and the window it opened then held port 3001). Running the install script
+again does the same and re-registers the task against the installed exe.
+
+**A company file from before 2.29.0.** From 2.32.0 on, the server
+upgrades a company file only from 2.29.0 or later. A file nobody has opened
+since an earlier release is not served, and is left as it is; the console
+and the company picker say: "This company file is from before SlowBooks Pro
+2.29.0. Open it once with 2.31.14, then upgrade:
+https://github.com/VonHoltenCodes/SlowBooks-Pro-2026/releases/tag/v2.31.14".
+Run the 2.31.14 installer, open the file once, then run the current
+installer again. The install guide has the steps:
+[Upgrading a company file from before 2.29.0](../INSTALL.md#upgrading-a-company-file-from-before-2290).
+
+**Stopping and starting**, from an elevated prompt:
+
+```powershell
+schtasks /End /TN SlowBooksProServer
+schtasks /Run /TN SlowBooksProServer
+```
+
+A setting for the server (`COMPANY_FILE_ENCRYPTION_SECRET`,
+`SLOWBOOKS_DB_POOL_SIZE`) goes in `C:\ProgramData\SlowBooksPro\.env`,
+then stop and start the task; a per-user environment variable never reaches
+the SYSTEM task.
+
+**The server switch.** The server's `.env` carries
+`SLOWBOOKS_SERVER_EDITION=1` and `APP_DEBUG=false`, written by the server
+each time it starts (2.32.0). The switch lets the server start on plain
+HTTP, which the office network needs, and nothing else: debug stays off,
+and the checks on the encryption keys still run. Leave both lines as they
+are.
+
+**Upgrading a server set up before 2.32.0.** Its `.env` has `APP_DEBUG=true`
+instead, which was how the server got past the HTTPS check: it also turned
+off every other start-up check. Nothing needs doing: the first start after
+the update rewrites the line to `APP_DEBUG=false` and adds
+`SLOWBOOKS_SERVER_EDITION=1`. A server run some other way (from source, or
+with its own `.env`) that still has `APP_DEBUG=true` keeps starting, but use
+`SLOWBOOKS_SERVER_EDITION=1` instead and take `APP_DEBUG=true` out.
 
 ## Adding your team
 
-On a multi-user install the sign-in screen lists the usernames, so a person picks
-their name and types only their own password — the way desktop bookkeeping software
-has always worked. Names only, never roles, and only before sign-in. Anyone who can
-reach the port can read that list, which is one more reason Server Edition is for
-trusted networks.
+On a multi-user install the sign-in screen lists the usernames, so a person
+picks their name and types only their own password — the way desktop
+bookkeeping software has always worked. Names only, never roles, and only
+before sign-in. Anyone who can reach the port can read that list, which is
+one more reason Server Edition is for trusted networks.
 
-1. Sign in as the admin → **Settings → Users**.
-2. Add each person with a username, password, and role. The moment a
-   second user exists, the login screen gains a username field and the
-   header reads **SERVER EDITION**.
+1. Sign in as the administrator → **Settings → Users and security → Users**.
+2. Add each person with a username, password, and role. The sidebar reads
+   **Server Edition** whenever the host serves the network (`--serve-lan`);
+   the moment a second user exists, the sign-in screen also lists the
+   usernames.
 3. Roles are enforced server-side: a read-only user physically cannot
-   post an entry; a bookkeeper cannot touch Settings, Users, backups, or
-   migrations. The last active admin can never be locked out — the app
-   refuses to demote or deactivate them.
+   post an entry; an accountant posts journal entries, voids their own,
+   attaches support to them and reclassifies, and nothing else; a
+   bookkeeper cannot touch Settings, Users, backups, or migrations, and
+   cannot connect, remap or disconnect a bank feed (those store a
+   credential and wire the books, so they are the administrator's) — but a
+   bookkeeper does run the day-to-day syncs on a feed the administrator has
+   connected. The last active administrator can never be locked out — the
+   app refuses to demote or deactivate them.
+4. **Invite your accountant** (Settings → Users and security → Users) makes a sign-in with a
+   one-time password and shows what to send, once: the address, the username
+   and the password, each with a Copy button of its own. They choose their own
+   password at the first sign-in and nothing else opens until they do. Give
+   the sign-in an end date if the engagement has one: past that day the
+   sign-in is refused with the date, and you can extend it from the Users
+   list, which also shows each person's last sign-in. An administrator's
+   password reset works the same way: the new password is for one use.
+
+## API tokens (programs, not people)
+
+A program (an AI agent, the receipt service, an import tool, a script) signs
+in with an API token instead of a password. An administrator makes one under
+**Settings → Users and security → API Tokens**: a label, a role and, if the program needs it,
+**Can make backups**, **Can run payroll** or **Can import**. The secret (`sbp_…`) is shown once and kept only as a
+SHA-256 hash, with its first ten characters as a hint in the list. The
+program sends it on every request as `Authorization: Bearer sbp_…`; no
+session cookie and no CSRF token are involved. Every change it makes is in
+the audit log as `token:<label>`.
+
+Every JSON answer is UTF-8 and says so (`Content-Type: application/json;
+charset=utf-8`), so a client that would otherwise guess the encoding, such
+as Windows PowerShell 5.1's `Invoke-RestMethod`, reads a dash or an accented
+name as stored. CSV downloads are UTF-8 with a byte-order mark.
+
+**An AI agent** (Claude Desktop, Claude Code or any other program that speaks
+the Model Context Protocol) works the books through **SlowBooks Switchboard**,
+a separate, free program, `sbplive`, run on the agent's computer
+([download](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/releases), [the guide](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/blob/main/docs/GUIDE.md)). A **bookkeeper token** is what
+`sbplive setup` asks for (read-only for an agent that only reports); give
+setup this server's address, `https://` from the internet, or a plain
+`http://` address on the office network only. Switchboard does only what the
+token's role allows and sends nothing anywhere but this server; for Claude on
+the web, `sbplive serve-http` is a self-hosted door behind your own
+Cloudflare Tunnel ([the self-hosted door](https://github.com/VonHoltenCodes/SlowBooks-Switchboard/blob/main/docs/REMOTE.md)), and nothing is reachable
+from outside unless you set it up. Settings → Connections → AI assistants
+has the same links.
+
+**Connect to AI assistant** (v2.32.0, #1087) does it with no second program:
+an administrator presses **Connect to AI assistant** under Settings →
+Connections → AI assistants, and this server links itself to the SlowBooks relay at
+`https://relay.sbplive.com`, makes a bookkeeper API token labelled
+`AI assistant (relay)` and holds the connection open itself. It dials out; no
+port is opened, and there is no account, email or password: linking keeps a
+random credential, with the token, in one file in the data folder readable
+by the server's user only. The panel shows the address to add as a
+connector in Claude or Grok, `https://relay.sbplive.com/mcp`, and a
+one-time sign-in code (ten minutes, once) to type on the relay's sign-in
+page. Disconnect closes the connection, unlinks and revokes every company's token. A
+non-administrator sees the state and nothing to press; no API token can
+reach it. It is made in one company; an administrator of each other
+company adds it there, with the **Add** button in that company's panel
+("Add Smith Plumbing to the AI connection"), and the assistant names which company's books it works in on
+every call. Showing a sign-in code, adding a company and Disconnect belong
+only to someone who is an administrator of every company on the connection:
+on a server that means signing in with the same username and password as an
+administrator of each of them (the company switch's own check; a sign-in
+code is offered only while every one of them can answer now; Disconnect
+skips a company that cannot be opened now only for the person who added it;
+for a connection made in beta.1, the person who made its token). A
+connection reaches up to 200 companies.
+A client
+company's administrator who is not one sees only that company, can take it
+off the connection, and never learns the other companies' names or how many
+there are. A company's access ends at once when the administrator who added
+it is deactivated or demoted there, or that person's sign-in reaches its end
+date; it is added again with **Add** in its own
+panel, by someone who is an administrator of it and of every other company on
+the connection. A token you make whose name starts with "AI assistant"
+(SlowBooks Switchboard's, for example) is held to the same rule. The
+connection's own tokens work only for the connection itself, inside
+SlowBooks Pro on this server: any other program that sends one is refused,
+from another computer or from this one, so a copy of the connection file is
+no use, and neither is a tunnel or a port forward into this server (one that
+reaches the app as `localhost`). When a company turns its token away, the server
+deletes that token's secret from the connection file at once (a moment later
+when another change to the connection is under way). A token reads
+only its own company from the company list and from the sign-in status. The
+sign-in screen itself (no token) still lists every company the server serves
+and their usernames, for the people choosing one: that is why the server
+belongs on a trusted network. The connection stays up while any
+company on it is served; a company that is not served now is said so on the
+panel, and the assistant is told so without anything being sent. On
+PostgreSQL the server serves one company, so the connection reaches only
+that one.
+The relay is free and comes with no guarantee: it may be slow, change, or
+stop, and it may not stay free without donations. A relay that cannot be
+reached never holds the server's start or a request to the books; the
+panel says so and the server keeps trying.
+
+What a token can do:
+
+- Whatever its role allows: **bookkeeper** (daily books), **accountant**
+  (reads everything but payroll, HR and employee records; posts journal
+  entries) or **read-only** (reports and lookups), exactly as for a person
+  with that role. HR and payroll stay closed to all three unless the token
+  is let run payroll (below). An accountant or read-only token reads an
+  estimate (`GET /api/estimates`, `GET /api/estimates/<id>`) without its cost
+  side: the fields `unit_cost`, `markup_pct`, `cost` (under
+  `totals.by_package`), `markup_base`, `budget_cost`, `cost_total`, `profit`
+  and `margin_pct` are left out of the answer; every other field is there.
+  A bookkeeper token gets them (#824).
+- With **Can make backups** ticked: make a backup (`POST /api/backups`), list
+  this company's backups (`GET /api/backups`) and download one
+  (`GET /api/backups/download/<file>`), on top of its role. A backup is the
+  whole company (every record, the sign-ins' password hashes, payroll and HR),
+  so tick it only for a program you would hand the company file to. Only an
+  administrator can tick or clear it, and the token list shows which tokens
+  have it.
+- With **Can run payroll** ticked, on a bookkeeper token only (#755): every
+  method on pay runs, tax forms and their audit history, benefits and
+  deductions; employees listed and read with their pay fields, added and
+  edited, and their year-to-date pay and opening balance. Never a `DELETE`
+  under `/api/employees`, and never the self-service portal login or access,
+  direct-deposit bank accounts, the NACHA direct-deposit file (it carries
+  every employee's full routing and account number), I-9 and other documents,
+  E-Verify or onboarding (a new hire's onboarding checklist is still created,
+  as for any new employee, but the token can't read it): those are credentials
+  and identity papers, and stay with a signed-in administrator. An employee's
+  opening year-to-date figures can be set and replaced (they are what the
+  first pay run counts from), just not deleted. Tax forms include the vendor
+  1099s and the 1096. Running payroll includes its own deletes: a draft pay
+  run discarded, a benefit enrollment or a garnishment removed. Pay stubs and
+  W-2s carry pay and the last four of each Social Security number, so tick it
+  only for a program you would hand payroll to.
+- With **Can import** ticked, on a bookkeeper token only (#755): the migration
+  imports (`/api/migration`: sources, dry run, import). A QuickBooks Online
+  export's Employee Contact List comes in only when the token may also run
+  payroll; otherwise the dry run and the import both leave it out and say so,
+  and `include_employees: true` is refused (403). The same goes for the people
+  a QuickBooks Desktop time report would add to the Employees list
+  (`/api/csv/import/qb-report`, `add_employees`): without the payroll
+  permission their entries are left out and named.
+
+What a token cannot do, whatever its role or permission:
+
+- Be an administrator. A new token is bookkeeper, accountant or read-only;
+  settings, users, tokens and companies stay with a signed-in administrator,
+  and payroll, HR and the migration imports do too unless a bookkeeper token
+  is let run them.
+- Restore a backup. Restoring replaces the whole company, so it is done by an
+  administrator signed in to SlowBooks Pro (Settings → Backups → Backup / Restore, or
+  `POST /api/backups/restore` from that session). A tool that resets the books
+  between runs takes its backups with a token and leaves the restore to a
+  person.
+- Manage users or tokens, its own included.
+- Come back after it is revoked. **Revoke** is final: the token answers
+  `401` with "The API token "<label>" was revoked. Ask an administrator for a
+  new one under Settings, API Tokens.", and it cannot be switched back on.
+  Make a new token for a program that still needs one. A secret that matches
+  no token is answered "Not authenticated", with nothing more.
+
+An administrator token made before 2.29.0 is refused on every request with a
+sentence that says to revoke it and make a bookkeeper, accountant or
+read-only token for the program; Settings, API Tokens flags it in the list
+until it is revoked. No new administrator token can be made.
+
+## Backups
+
+**Settings → Backups → Backup / Restore → Create Backup** writes the open company's
+file to `C:\ProgramData\SlowBooksPro\data\backups` (or `%LOCALAPPDATA%\SlowBooksPro\data\backups`
+for the quick trial); Download saves a copy where you choose. A program with
+a **Can make backups** token takes them over the API. Backups are made on
+demand only. Copy them off the machine together with
+`C:\ProgramData\SlowBooksPro\.env`, which holds the keys the restored company
+needs, and with the recovery key of any encrypted company.
+
+Put a company back with **Settings → Backups → Backup / Restore → Restore**
+rather than by copying a file over it: a restore there signs everyone out of
+that company, so people sign in again against the users the backup holds. A
+file copied back by hand keeps the sign-ins made before. A backup from
+somewhere else (another computer, a download) goes in with **Restore from a
+file…** in the same place: an administrator's browser sends the file, up to
+1 GB, it is checked and added to the company's list of backups, and the
+restore then runs as for any listed backup. Behind a reverse proxy, the
+proxy's upload limit has to allow the file too (`client_max_body_size` in
+[tls-proxy-setup.md](tls-proxy-setup.md) is 50M). A backup encrypted under
+another key is checked when the restore asks for its recovery key.
+
+## Several companies on one server
+
+One host serves every company in its list. A bookkeeper who keeps a small
+business's books and a nonprofit's signs in to either from the same address,
+and two people can work in two companies at the same time.
+
+- **The sign-in screen asks which company.** It lists the companies by name
+  (names only, like the usernames, and only on a Server Edition host), then the
+  people in the chosen company.
+- **Each company keeps its own people and roles.** A user lives in the company
+  file, the way they always have. To give the bookkeeper both companies, add
+  them under Settings → Users and security → Users in each one, with whatever role each company
+  gives them: administrator in one and bookkeeper in the other is fine.
+- **One sign-in, one click to switch.** Signing in also checks the same
+  username and password against the other companies. The topbar then offers a
+  company switch: each company that sign-in opens is one click away, with that
+  company's role. A company where the person has another password, or no
+  sign-in at all, is marked "(sign in)" and asks for its own password, with
+  the username already chosen. A switch is recorded as a sign-in in that
+  company's own log.
+- **Everything else stays per company:** the audit log, backups (named for the
+  company, and listed only in it), bank feeds, settings and the closing date.
+  The company is still one file: backup is copy, undo is restore.
+- **A new company** made under Companies → + New Company joins the list at
+  once. The administrator who made it opens it (Companies → Open) and sets it
+  up. Nobody else on the network can set up a company nobody has set up yet.
+- **API tokens** belong to the company they were made in. A token's request
+  names that company with an `X-SlowBooks-Company: <file>.db` header; without
+  it, the request goes to the company the server was started for. Settings,
+  API Tokens says a token works in that company only and, while the server
+  lists more than one company, shows the exact header to send for the
+  company in use (the desktop app and a one-company server show the
+  sentence alone, since they do not honor the header). A token is looked up only in the
+  company its request is answered from, so a token sent without the header,
+  or with another company's file, is refused with a 401: "Not authenticated.
+  An API token works only in the company it was made in, and this server
+  keeps more than one company: name the company with the
+  X-SlowBooks-Company header, set to its company file as Settings, API
+  Tokens shows it. Nothing was done." A mistyped token gets the same answer,
+  word for word, so the answer never says whether a token belongs to some
+  other company, or which companies there are. A server with one company
+  still answers "Not authenticated". A header
+  the server cannot honor (given twice, blank, not a company file's name, or
+  a company it does not serve now) is refused with "This server does not
+  serve that company for this request. Nothing was done.", never answered
+  from another company. Every answer to a token names the company it came
+  from in an `X-SlowBooks-Company-Served` header, and `GET /api/whoami` says
+  which company, role and label a token works under. A token is its own
+  principal, not its maker's session: by design it outlives the deactivation
+  of the user who made it, until it is revoked itself. The exception is a
+  token whose name starts with "AI assistant" (the AI assistant connection's
+  own, or one made for SlowBooks Switchboard): it stops working when the
+  administrator who made it is no longer an administrator of that company.
+- **Starting the server** brings every company in the list up to this version
+  before it serves any of them. A company that cannot be brought up (a failed
+  migration, or a file encrypted under its own recovery key, which only opens
+  at the SlowBooks Pro window) is named in `launcher.log` and is not served. To
+  serve encrypted company files, set `COMPANY_FILE_ENCRYPTION_SECRET` in the
+  server's `.env` **before** turning encryption on; every company is opened
+  with it. (Turned on without it, the company gets a recovery key instead,
+  and the next server start refuses the file.)
+
+Customer pay links, the employee portal and payment-provider webhooks still
+reach only the company the server was started for (the last one opened on the
+host).
+
+## Reaching it from outside the office
+
+Server Edition is **plain HTTP** on a trusted network. Do not port-forward
+it to the internet: the sign-in page lists companies and usernames to
+whoever reaches it, and the session cookie travels unencrypted.
+
+- **A VPN** is the simple answer for an accountant or a person working from
+  home: Tailscale, WireGuard or the office router's own VPN puts their
+  computer on the office network, and nothing is exposed. This is the setup
+  to recommend.
+- **A tunnel with a sign-in in front** (a Cloudflare Tunnel with Cloudflare
+  Access, or the like) also works: the tunnel's agent runs on the host and
+  forwards to `http://localhost:3001`, and the access policy decides who gets
+  through, by email. Two things to know: customer pay links, the employee
+  portal and payment webhooks need a bypass in that policy or customers,
+  employees and the payment provider are blocked; and the server still has
+  no HTTPS of its own, so the cookie has no Secure flag and there is no HSTS.
+  Follow the tunnel provider's own documentation for the steps.
+- **A cloud server** running the Docker image behind a real certificate is
+  the right answer when the books should live off-site: [cloud-hosting.md](cloud-hosting.md).
 
 ## Honest limits (current release)
 
 - **Plain HTTP** — run this on a network you trust (an office LAN behind
-  your router). TLS support is planned; until then do not port-forward
-  it to the internet.
+  your router). TLS support is planned; until then see the section above.
+  `launcher.log` says so at every start ("SLOWBOOKS_SERVER_EDITION=1:
+  serving plain HTTP to the local network").
 - Comfortable for small teams (2–10 people). The database serializes
-  writes; hundreds of concurrent users is not the design target.
+  writes; hundreds of concurrent users is not the design target. The server
+  keeps a pool of 40 database connections for each company it serves, one
+  for each request it can work on at once; a bigger team that sees requests
+  queue can raise it with `SLOWBOOKS_DB_POOL_SIZE=80` in the `.env` beside
+  the other settings, then stop and start the task. It never goes below 40.
 - The update badge appears in-app as usual: opening the app asks
   dl.slowbookspro.com for the latest version, which tells that host the
-  install's IP address and version. Set `SLOWBOOKS_UPDATE_CHECK=0` in the
-  host's SlowBooks `.env` file and restart to turn it off. Updating means
-  running the new installer on the host machine.
+  install's IP address and version. The check is always on; no setting
+  turns it off.
+- `--bind <IP>` serves one interface only; `--bind 127.0.0.1` serves the host
+  alone and turns Server Edition mode off (the sidebar no longer says so and
+  the sign-in screen lists no companies). Keep the LAN bind and let the
+  firewall rule decide who reaches it.
 
 ## Troubleshooting
 
 - **"Nothing happened" when running the exe** — the packaged exe has no
-  console; output goes to `launcher.log` in the data folder, and
-  `--serve-lan` shows its URLs in a popup + `connect-urls.txt`.
+  console; output goes to `launcher.log` in the data folder
+  (`C:\ProgramData\SlowBooksPro\data` for the permanent install,
+  `%LOCALAPPDATA%\SlowBooksPro\data` otherwise), and `--serve-lan` shows its
+  URLs in a popup + `connect-urls.txt`.
+- **The quick trial does nothing** — the SlowBooks Pro window is open and
+  holds the port; `launcher.log` says "already running". Close the window
+  and run it again.
 - **Double-clicking the exe shows a WebView2 error** — that's the
-  *desktop window* needing the WebView2 runtime (the installer sets it
-  up; the portable zip doesn't). `--serve-lan` doesn't need WebView2 at
-  all — browsers on client machines are all it takes.
-- **Other computers can't connect** — check the firewall rule (the
-  install script creates it; the quick-trial path relies on you clicking
-  Allow), and confirm host and clients are on the same network.
+  *desktop window* needing the WebView2 runtime, version 101.0.1210.39 or
+  later (the installer sets it up or updates it; the portable zip doesn't).
+  `--serve-lan` doesn't need WebView2 at all — browsers on client machines
+  are all it takes.
+- **Other computers can't connect** — the firewall rule covers private and
+  domain networks; if Windows calls the office network Public, change the
+  network's profile to Private (Settings → Network & internet → the network
+  → Network profile type, or the `Set-NetConnectionProfile` line the install
+  script printed). Confirm host and clients are on the same network.
+  The quick-trial path relies on you clicking Allow at the firewall prompt.
+- **The server stops after the host sleeps or goes on battery** — an install
+  made before 2.31.3 used Task Scheduler's defaults, which stop a task on
+  battery; run the install script again to re-register the task with the
+  current settings.

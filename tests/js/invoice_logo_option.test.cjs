@@ -8,7 +8,7 @@ function fixture(settings = {}) {
     const writes = [];
     const context = {
         API: { get: async () => settings, put: async (url, data) => { writes.push({ url, data }); } },
-        setTimeout() {}, T: value => value, Terms: { text: value => value },
+        setTimeout() {}, T: value => value, Terms: { text: value => value, isNonprofit: () => false, isConstruction: () => false },
         escapeHtml: value => String(value ?? '').replace(/[&<>"']/g, character => ({
             '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
         })[character]),
@@ -23,6 +23,9 @@ function fixture(settings = {}) {
         },
     };
     vm.createContext(context);
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/payment_terms.js'), 'utf8'), context);
+    // the section notes' helper (#977), loaded before settings.js as on the page
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/hint.js'), 'utf8'), context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../../app/static/js/settings.js'), 'utf8') + '\nthis.page = SettingsPage;', context);
     return { page: context.page, writes };
 }

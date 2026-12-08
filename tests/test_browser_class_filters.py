@@ -60,6 +60,18 @@ REG_ROWS = """() => { const t = [...document.querySelectorAll('#page-content tab
     return t ? [...t.tBodies[0].rows].map(r => r.textContent.replace(/\\s+/g, ' ').trim()) : []; }"""
 
 
+@pytest.fixture(autouse=True)
+def _no_edit_question(company):
+    """These are about what an edit saves: the "Warn when editing a
+    transaction" question before it, and the date question the books' fixed
+    dates will draw as they age (#481, tests/test_browser_transaction_warnings.py),
+    are turned off for them."""
+    company.put(
+        "/api/settings",
+        json={"warn_edit_transaction": "false", "warn_date_past": "false"},
+    )
+
+
 def _ok(r):
     assert r.status_code in (200, 201), (str(r.request.url), r.status_code, r.text)
     return r.json()
@@ -125,7 +137,9 @@ def test_the_ledger_shows_the_class_column_and_its_pickers_filter_it(
         assert len(exports) == 2 and all(f"class_id={site['id']}" in e for e in exports)
 
         # the account picker too; both on the address
-        page.get_by_label("Account").select_option(str(accounts["6000"]["id"]))
+        page.get_by_label("Account", exact=True).select_option(
+            str(accounts["6000"]["id"])
+        )
         settle(page, handled)
         page.wait_for_function(
             "() => document.querySelectorAll('#report-content h3').length === 1"
@@ -221,7 +235,7 @@ def test_the_register_filters_by_dates_and_class(browser, company, books, classe
             len(page.evaluate(REG_ROWS)) == all_rows
         ), "January's opening goes, the balance brought forward comes"
 
-        page.get_by_label("Class").select_option(str(site["id"]))
+        page.get_by_label("Class", exact=True).select_option(str(site["id"]))
         settle(page, handled)
         page.wait_for_function(
             "() => document.getElementById('reg-filter-note') && /Site Prep/.test(document.getElementById('reg-filter-note').textContent)"
@@ -263,7 +277,7 @@ def test_the_register_filters_by_dates_and_class(browser, company, books, classe
         assert (
             page.evaluate("() => document.getElementById('reg-start').value") == SEPT[0]
         )
-        page.get_by_role("button", name="Clear").click()
+        page.get_by_role("button", name="Clear", exact=True).click()
         settle(page, handled)
         page.wait_for_function(f"(n) => ({REG_ROWS})().length === n", arg=all_rows)
         assert _hash(page) == f"#/banking/{bank}"
@@ -311,7 +325,7 @@ def test_chart_rows_open_the_register_and_the_filter_box_keeps_the_grouping(
         note = page.locator("#accounts-filter-note")
         assert note.get_attribute("role") == "status"
         assert note.inner_text() == "1 account matches"
-        page.keyboard.press("Control+A")
+        page.keyboard.press("ControlOrMeta+A")  # select all, the host's own key
         page.keyboard.type("checking")
         page.wait_for_function(
             "() => [...document.querySelectorAll('#page-content tbody tr')].filter(r => r.offsetParent !== null).some(r => /Assets/.test(r.textContent))"
@@ -545,6 +559,7 @@ def test_the_warn_setting_asks_before_saving_without_a_class(
         page, handled = _open_at(browser, company, "#/settings")
         page.on("dialog", on_dialog)
         try:
+            page.click("#settings-tab-lists")  # its group (#720)
             page.wait_for_selector("#class-warn-blank")
             box = page.get_by_label("Warn when a transaction is saved without a class")
             assert box.is_checked()
@@ -610,6 +625,7 @@ def test_the_warn_setting_asks_before_saving_without_a_class(
 
             # Settings: the box, by keyboard, and Save Settings turns it off
             _visit(page, handled, "#/settings")
+            page.click("#settings-tab-lists")  # its group (#720)
             page.wait_for_selector("#class-warn-blank")
             box = page.get_by_label("Warn when a transaction is saved without a class")
             box.focus()
@@ -698,13 +714,13 @@ def test_the_warn_setting_starts_the_deposit_picker_blank_and_asks(
             page.check(box)
             deposited_before = len(_ok(company.get("/api/deposits?limit=50")))
             # Cancel: nothing is deposited and the page stays
-            page.get_by_role("button", name="Make Deposit").click()
+            page.get_by_role("button", name="Make Deposit", exact=True).click()
             settle(page, handled)
             assert len(dialogs) == 1 and "reported under Uncategorized" in dialogs[0]
             assert len(_ok(company.get("/api/deposits?limit=50"))) == deposited_before
             assert page.is_checked(box)
             # OK: deposited, under Uncategorized
-            page.get_by_role("button", name="Make Deposit").click()
+            page.get_by_role("button", name="Make Deposit", exact=True).click()
             settle(page, handled)
             page.wait_for_function(
                 f'() => !document.querySelector("{box}")', timeout=5000

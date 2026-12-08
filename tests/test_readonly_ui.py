@@ -27,13 +27,16 @@ def _js(name):
 def test_the_page_learns_the_role_from_auth_status():
     app = _js("app.js")
     status = app.index("fetch('/api/auth/status'")
-    assert "if (a.user) App.setRole(a.user.role);" in app[status : status + 400]
+    assert (
+        "if (a.user) App.setRole(a.user.role, a.user.username);"
+        in app[status : status + 400]
+    )
     assert "isReadOnly() { return App.role === 'readonly'; }" in app
 
 
 def test_create_buttons_are_hidden_for_a_read_only_sign_in():
     app = _js("app.js")
-    body = app[app.index("hideWriteControls(root) {") :][:1500]
+    body = app[app.index("hideWriteControls(root) {") :][:2200]
     assert "label.startsWith('+')" in body
     assert "el.classList.contains('btn-primary') && el.closest('.page-header')" in body
     assert "el.classList.add('hidden')" in body
@@ -45,7 +48,8 @@ def test_create_buttons_are_hidden_for_a_read_only_sign_in():
     assert "[page, document.getElementById('modal-body')]" in app
     # the toolbar's New Customer / Create Invoice / Receive Payment / Quick Entry
     assert (
-        '#topbar .tb-btn[data-action], #topbar .tb-btn[data-nav="#/quick-entry"]' in app
+        '#topbar .tb-btn[data-action], #topbar .tb-btn[data-nav="#/quick-entry"], #topbar .tb-btn[data-nav="#/bill-entry"]'
+        in app
     )
 
 
@@ -54,7 +58,19 @@ def test_every_dialog_form_is_locked_except_a_document_picker():
     body = app[app.index("lockForms(root) {") :][:1200]
     assert "form:not([data-readonly-ok])" in body
     assert "el.disabled = true" in body and "form.onsubmit" in body
-    assert "App.READ_ONLY_MESSAGE" in body
+    # a locked form's tortoises still open their notes (#977): the skip comes
+    # before the line that disables a button
+    assert body.index("if (b.hasAttribute('data-hint')) return;") < body.index(
+        "b.disabled = true"
+    )
+    # the sentence is the read-only one for a read-only sign-in (and the
+    # accountant's for an accountant, #340)
+    assert "App.lockedMessage()" in body
+    assert "if (App.inCopy) return App.COPY_MESSAGE();" in app
+    assert (
+        "return App.isAccountant() ? App.ACCOUNTANT_MESSAGE : App.READ_ONLY_MESSAGE;"
+        in app
+    )
     utils = _js("utils.js")
     modal = utils[utils.index("function openModal(") :][:900]
     assert "window.App.lockForms($('#modal-body'))" in modal
@@ -68,6 +84,20 @@ def test_the_server_still_refuses_a_read_only_write(client):
     assert _role_allows("readonly", "GET", "/api/items")
     assert not _role_allows("readonly", "POST", "/api/items")
     assert not _role_allows("readonly", "PUT", "/api/accounts/1")
+    # a read that is a step in sending: the invoice's pay link (#822)
+    assert _role_allows("readonly", "GET", "/api/invoices/1")
+    assert not _role_allows("readonly", "GET", "/api/payments/payment-link/1")
+    r = client.post("/api/tokens", json={"label": "reader-822", "role": "readonly"})
+    assert r.status_code == 201, r.text
+    headers = {"Authorization": f"Bearer {r.json()['token']}"}
+    client.post("/api/auth/logout")
+    r = client.get("/api/payments/payment-link/1", headers=headers)
+    assert r.status_code == 403
+    assert r.json()["detail"] == (
+        "Copying a payment link is a bookkeeper's; ask one to send it."
+    )
+    # and Copy Payment Link is not offered to a locked sign-in
+    assert "'InvoicesPage.copyPaymentLink'" in _js("app.js")
 
 
 # What skytech's 52-route sweep and macbase1 still found offered to a
@@ -80,7 +110,7 @@ MARKED = {
         r'data-write onclick="App\.setAccountActive\(\$\{a\.id\}, false\)">Deactivate',
         r'data-write onclick="App\.setAccountActive\(\$\{a\.id\}, true\)">Reactivate',
         r'data-write onclick="App\.deleteAccount\(\$\{a\.id\}\)">Delete',
-        r'<div class="settings-section" data-write>\s*<h3>Import</h3>',
+        r'<div class="settings-section" data-write>\s*<div class="settings-h-row"><h3>Import</h3>',
         r"data-write>Save & Next \(Ctrl\+Enter\)",
     ],
     "settings.js": [
@@ -104,7 +134,9 @@ MARKED = {
         r'data-write>\s*<button type="submit" class="btn btn-primary">Apply Batch Payment',
     ],
     "banking.js": [
-        r'<form onsubmit="BankingPage\.connectSimpleFIN\(event\)" data-write>',
+        # Connect is an administrator's since 2.29.0 (data-admin hides it
+        # for a read-only sign-in as data-write did, and for a bookkeeper too)
+        r'<form onsubmit="BankingPage\.connectSimpleFIN\(event\)" data-admin>',
         r'class="review-cat" data-write',
         r"data-write>\s*<button[^>]*BankingPage\.addLine\(",
     ],

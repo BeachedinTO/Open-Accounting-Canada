@@ -7,7 +7,7 @@ const fs = require('fs'), vm = require('vm');
 
 const given = JSON.parse(fs.readFileSync(0, 'utf8'));
 const answers = {
-  '/customers?active_only=true': [],
+  '/customers?active_only=true&tree=1': [],
   '/items?active_only=true': [],
   '/accounts': [],
   '/accounts?active_only=true': [],
@@ -32,12 +32,18 @@ const ctx = {
     querySelector: (sel) => els[sel] || null,
   },
   escapeHtml: (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
+  // utils.js's customerLabel (#638): "Parent: Sub" for a sub-customer
+  customerLabel: (c) => (c && (c.full_name || c.name)) || '',
+  accountWords: (a, name = null, sep = ' - ') => { const n = name !== null ? name : (a.name || ''); return a.account_number ? `${a.account_number}${sep}${n}` : n; },
+  accountLabel: (a, name = null, sep = ' - ') => { const n = name !== null ? name : (a.name || ''); const w = a.account_number ? `${a.account_number}${sep}${n}` : n; return String(w).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); },
   formatCurrency: (n) => '$' + (Number(n) || 0).toFixed(2),
   formatDate: (s) => s || '',
   todayISO: () => '2026-09-26',
   statusBadge: (s) => s,
   T: (s) => s,
-  Terms: { text: (s) => s, isNonprofit: () => false },
+  // the files a new document holds before its first save (#881): not this probe's
+  PendingFiles: { reset() {}, stripHtml: () => '', ids: () => [], saved() {}, render() {}, discard() {} },
+  Terms: { text: (s) => s, isNonprofit: () => false, isConstruction: () => false },
   App: { settings: { home_currency: 'USD' }, navigate() {} },
   toast() {},
   closeModal() {},
@@ -47,7 +53,9 @@ const ctx = {
   jobFormGroupHtml: async () => '',
   currencyFormGroupsHtml: () => '',
   CostCodes: { load: async () => {}, headHtml: () => '', cellHtml: () => '<td></td>' },
-  TaxExempt: { enforce() {} },
+  CostTypes: { load: async () => {}, any: () => false, optionsHtml: () => '', headHtml: () => '', cellHtml: () => '', fromRow: () => null },
+  TradePackages: { load: async () => {}, any: () => false, optionsHtml: () => '', headHtml: () => '', cellHtml: () => '', fromRow: () => null, name: () => '' },
+  TaxExempt: { enforce() {}, switchHtml: () => '', watchJob() {}, value: () => undefined },
   ScanHelper: { scanRowHtml: () => '', wire() {} },
   $: (sel) => els[sel] || null,
   $$: (sel) => els[sel] || [],
@@ -60,7 +68,11 @@ const ctx = {
   },
 };
 vm.createContext(ctx);
+// the tortoise helper the forms' teaching text sits behind (#977)
+vm.runInContext(fs.readFileSync('app/static/js/hint.js', 'utf8'), ctx);
 const pages = {
+  'item_quick_add.js': ['ItemQuickAdd'],  // every line's item picker (#445)
+  'account_quick_add.js': ['AccountQuickAdd'],  // a purchase line's Account (#485)
   'vendors.js': ['PurchaseLines'],
   'invoices.js': ['SalesLines', 'InvoicesPage'],
   'estimates.js': ['EstimatesPage'],
@@ -71,6 +83,7 @@ const pages = {
   'vendor_credits.js': ['VendorCreditsPage'],
   'reports.js': ['ReportsPage'],
 };
+vm.runInContext(fs.readFileSync('app/static/js/payment_terms.js', 'utf8') + '\nthis.PaymentTerms = PaymentTerms;', ctx);
 for (const [file, names] of Object.entries(pages)) {
   const expose = names.map((n) => `this.${n} = ${n};`).join(' ');
   vm.runInContext(fs.readFileSync('app/static/js/' + file, 'utf8') + '\n' + expose, ctx);

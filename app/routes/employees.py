@@ -20,7 +20,9 @@ from fastapi import (
 )
 from sqlalchemy.orm import Session
 
+from app.services.terminology import said
 from app.database import get_db
+from app.routes._helpers import reject_null_updates
 from app.models.attachments import Attachment
 from app.models.bank_accounts import (
     EmployeeBankAccount,
@@ -28,7 +30,7 @@ from app.models.bank_accounts import (
     DepositType,
 )
 from app.models.payroll import Employee
-from app.routes._roles import is_admin
+from app.routes._roles import may_run_payroll
 from app.routes.attachments import (
     _sanitize_filename,
     ALLOWED_EXTENSIONS,
@@ -111,7 +113,7 @@ _EMPLOYEE_PRIVATE_DEFAULTS = {
 
 def _employee_view(emp: Employee, request: Request) -> dict:
     out = EmployeeResponse.model_validate(emp).model_dump()
-    if not is_admin(request):
+    if not may_run_payroll(request):
         out.update(_EMPLOYEE_PRIVATE_DEFAULTS)
     return out
 
@@ -208,7 +210,8 @@ def update_employee(emp_id: int, data: EmployeeUpdate, db: Session = Depends(get
     emp = db.query(Employee).filter(Employee.id == emp_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
-    for key, val in _clean_employee_fields(data.model_dump(exclude_unset=True)).items():
+    update_data = reject_null_updates(Employee, data.model_dump(exclude_unset=True))
+    for key, val in _clean_employee_fields(update_data).items():
         setattr(emp, key, val)
     db.commit()
     db.refresh(emp)
@@ -227,22 +230,28 @@ def _portal_url(request: Request, token: str) -> str:
 
 @router.get("/{emp_id}/portal-token")
 def get_portal_token(request: Request, emp_id: int, db: Session = Depends(get_db)):
-    """Return the employee's self-service portal token, minting one if absent."""
+    """The employee's self-service portal link as it stands. A read: it
+    never mints one (#659; it used to, so a read-only role or an agent's
+    read tool could make an employee's login). POST on this path makes or
+    rotates the link. ``portal_token`` is null with ``note`` saying why:
+    none yet, or a copy this install's payroll key cannot open."""
     emp = db.query(Employee).filter(Employee.id == emp_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
-    if not emp.portal_token_hash:
-        _mint_portal_token(emp)
-        db.commit()
-    token = emp.portal_token
+    token = emp.portal_token if emp.portal_token_hash else None
     answer = {
         "employee_id": emp.id,
         "portal_token": token,
         "portal_url": _portal_url(request, token) if token else None,
         "expires_at": _iso_utc(emp.portal_token_expires_at),
         "last_used_at": _iso_utc(emp.portal_token_last_used),
+        # Said outright, so the page never guesses from expires_at (a link
+        # from before that column existed has none, and still works).
+        "has_link": bool(emp.portal_token_hash),
     }
-    if not token:
+    if not emp.portal_token_hash:
+        answer["note"] = "This employee has no portal link yet. Make Link makes one."
+    elif not token:
         # A link whose encrypted copy this install's payroll key can't open:
         # it still works, and the next time the employee uses it the copy is
         # kept again (routes/portal.py). Never re-minted here: that would
@@ -367,7 +376,8 @@ def list_portal_access(
 def regenerate_portal_token(
     request: Request, emp_id: int, db: Session = Depends(get_db)
 ):
-    """Rotate the portal token (invalidates the previous self-service link)."""
+    """Make the portal link, or rotate it (the previous self-service link
+    stops working). The one way a link is made (#659)."""
     emp = db.query(Employee).filter(Employee.id == emp_id).first()
     if not emp:
         raise HTTPException(status_code=404, detail="Employee not found")
@@ -433,7 +443,7 @@ def add_bank_account(
         kind = BankAccountKind(data.account_kind)
         deposit = DepositType(data.deposit_type)
     except ValueError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid value: {e}")
+        raise HTTPException(status_code=400, detail=said("Invalid value: {}", e))
 
     routing = (data.routing_number or "").strip()
     account = (data.account_number or "").strip()
@@ -527,11 +537,12 @@ async def upload_employee_document(
     extension = Path(safe_filename).suffix.lower()
     if extension not in ALLOWED_EXTENSIONS:
         raise HTTPException(
-            status_code=400, detail=f"File extension '{extension}' not allowed"
+            status_code=400, detail=said("File extension '{}' not allowed", extension)
         )
     if file.content_type not in ALLOWED_MIME_TYPES:
         raise HTTPException(
-            status_code=400, detail=f"MIME type '{file.content_type}' not allowed"
+            status_code=400,
+            detail=said("MIME type '{}' not allowed", file.content_type),
         )
 
     content = await read_limited(file, label="The document")
