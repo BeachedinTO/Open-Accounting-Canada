@@ -16,7 +16,7 @@ name: Open Accounting Canada (Windows installer)
 
 on:
   push:
-    branches: [Open-Accounting-Canada]
+    branches: [Open-Accounting-Canada, upgrade-2.32.3]
   workflow_dispatch:
     inputs:
       release:
@@ -138,6 +138,14 @@ jobs:
             Write-Error "version resource missing or wrong (expected $env:APP_VERSION)"; exit 1
           }
 
+      # bsq: from the upgrade branch the zip is a test copy (its own data
+      # folder) and no installer is offered, so it cannot replace the program
+      - name: Mark the zip as a test copy
+        if: github.ref_name != 'Open-Accounting-Canada'
+        shell: pwsh
+        run: |
+          Set-Content packaging\windows\dist\SlowBooksPro\TEST-COPY.txt "Test copy: works on a copy of your books. Delete this file only if you know why."
+
       - name: Package the portable .zip
         shell: pwsh
         run: |
@@ -166,7 +174,16 @@ jobs:
           [IO.File]::WriteAllText("$PWD\SHA256SUMS.windows", ($lines -join "`n") + "`n")
           Get-Content SHA256SUMS.windows
 
+      - name: Upload the test copy
+        if: github.ref_name != 'Open-Accounting-Canada'
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenAccountingCanada-TEST-COPY
+          retention-days: 14
+          path: OpenAccountingCanada-windows-x64.zip
+
       - name: Upload artifacts
+        if: github.ref_name == 'Open-Accounting-Canada'
         uses: actions/upload-artifact@v4
         with:
           name: OpenAccountingCanada-windows-x64
@@ -179,7 +196,7 @@ jobs:
   release:
     name: Publish the release
     needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.release
+    if: github.event_name == 'workflow_dispatch' && inputs.release && github.ref_name == 'Open-Accounting-Canada'
     runs-on: ubuntu-latest
     permissions:
       contents: write

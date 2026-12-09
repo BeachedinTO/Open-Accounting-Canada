@@ -31,3 +31,25 @@ def test_a_second_start_never_overwrites_newer_books(tmp_path, monkeypatch):
     mine.write_bytes(b"newer")
     assert not dl.copy_from_shared_folder()
     assert mine.read_bytes() == b"newer"
+
+
+def test_a_test_copy_works_on_a_copy_of_the_installed_books(tmp_path, monkeypatch):
+    monkeypatch.delenv("SLOWBOOKS_DATA_DIR", raising=False)
+    monkeypatch.setattr(dl.sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    program = tmp_path / "unzipped"
+    program.mkdir()
+    (program / dl.TEST_COPY_MARKER).write_text("test copy")
+    monkeypatch.setattr(dl, "FROZEN", True)
+    monkeypatch.setattr(dl.sys, "executable", str(program / "SlowBooksPro.exe"))
+    real = tmp_path / "OpenAccountingCanada"
+    (real / "data" / "companies").mkdir(parents=True)
+    (real / "data" / "companies" / "made-up.db").write_bytes(b"books")
+    (real / ".env").write_text("PAYROLL_ENCRYPTION_SECRET=made-up\n")
+
+    test = tmp_path / "OpenAccountingCanada-TestCopy"
+    assert dl.get_data_dir() == test / "data"
+    assert dl.copy_from_shared_folder()
+    assert (test / ".env").read_text() == (real / ".env").read_text()
+    (test / "data" / "companies" / "made-up.db").write_bytes(b"changed in test")
+    assert (real / "data" / "companies" / "made-up.db").read_bytes() == b"books"

@@ -58,6 +58,15 @@ FROZEN = bool(getattr(sys, "frozen", False))
 ROOT = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
 
 
+# bsq: a build to try beside the installed program. This file next to the exe
+# gives it a folder of its own, filled on first start with a COPY of the books.
+TEST_COPY_MARKER = "TEST-COPY.txt"
+
+
+def is_test_copy() -> bool:
+    return FROZEN and (Path(sys.executable).parent / TEST_COPY_MARKER).is_file()
+
+
 def get_data_dir() -> Path:
     """Same resolution as app.services.company_service.data_dir(), duplicated
     here so --setup-only works before the app's dependencies are installed."""
@@ -66,7 +75,8 @@ def get_data_dir() -> Path:
         return Path(override)
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "OpenAccountingCanada" / "data"
+        name = "OpenAccountingCanada" + ("-TestCopy" if is_test_copy() else "")
+        return Path(base) / name / "data"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "OpenAccountingCanada" / "data"
     return Path.home() / ".openaccountingcanada" / "data"
@@ -110,6 +120,8 @@ def _purge_stale_webview_cache(storage_dir: Path, current_version: str) -> None:
 def _legacy_data_dir() -> Path:
     """The folder shared with SlowBooks Pro, used by earlier builds."""
     new = get_data_dir()
+    if is_test_copy():
+        return new.parent.parent / "OpenAccountingCanada" / "data"
     name = ".slowbookspro" if new.parent.name == ".openaccountingcanada" else "SlowBooksPro"
     return new.parent.parent / name / "data"
 
