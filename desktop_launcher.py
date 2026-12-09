@@ -3857,7 +3857,12 @@ def run_smoke_test(port: int = 3999) -> int:
         # bsq: a document PDF made BY THE SERVER child (where the bundled
         # Pango libraries must load), not only by this process
         print("smoke: an invoice PDF from the running server...")
+        import http.cookiejar
         import json as _json
+
+        _opener = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+        )
 
         def _call(method, path, body=None):
             req = urllib.request.Request(
@@ -3867,11 +3872,18 @@ def run_smoke_test(port: int = 3999) -> int:
                 headers={"Content-Type": "application/json"},
             )
             try:
-                with urllib.request.urlopen(req, timeout=60) as r:
+                with _opener.open(req, timeout=60) as r:
                     return r.status, r.read()
             except urllib.error.HTTPError as exc:
                 return exc.code, exc.read()
 
+        # the smoke company's own first sign-in, with a throwaway password
+        code, raw = _call(
+            "POST", "/api/auth/setup", {"password": "Smoke-Test-Only-2027!"}
+        )
+        if code not in (200, 201):
+            print(f"smoke: FAIL sign-in setup {code} {raw[:300]!r}")
+            return 1
         code, raw = _call("POST", "/api/customers", {"name": "Smoke Customer"})
         if code != 201:
             print(f"smoke: FAIL customer {code} {raw[:300]!r}")
