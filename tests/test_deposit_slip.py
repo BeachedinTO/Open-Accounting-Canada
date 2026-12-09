@@ -78,7 +78,7 @@ def test_the_slip_lists_each_payment_and_the_total(client, deposit, monkeypatch)
     )  # each row names the payer (and its description)
     assert "4420" in html and "4421" in html
     assert "$332.30" in html and "$100.00" in html and "$25.00" in html
-    assert "2 checks" in html and "$432.30" in html  # the checks subtotalled
+    assert "2 cheques" in html and "$432.30" in html  # the checks subtotalled
     assert "Cash" in html
     assert "Total deposit" in html and "$457.30" in html
     # the print page is the same slip, printed on open

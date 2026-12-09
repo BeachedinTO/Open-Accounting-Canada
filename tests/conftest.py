@@ -307,8 +307,76 @@ ALEMBIC_WALK_TEST_BUDGET = 300  # seconds: the test's pytest-timeout budget
 ALEMBIC_WALK_SUBPROCESS_BUDGET = 240  # seconds: every alembic call in one test
 
 
+# ---- bsq: SlowBooks Pro tests that do not apply here, and why ----
+# Matched against the test's id. Each is a deliberate difference, not a
+# failure to fix. Take an entry out if the difference goes away.
+_NOT_FOR_BSQ = {
+    "the migration head is bsq's merge of its own migrations with SlowBooks'": [
+        'test_change_orders.py::test_migration_upgrades_and_downgrades',
+        'test_contracts.py::test_migration_upgrades_and_downgrades',
+        'test_estimating.py::test_migration_upgrades_and_downgrades',
+        'test_accrued_job_costs_897.py::test_the_accrual_migration_is_its_own_step',
+        'test_bank_rule_class_job.py::test_the_migration_adds',
+        'test_bank_rule_customer_memo_1075.py::test_the_migration_adds',
+        'test_bank_rule_literal_star_259.py::test_rules_made_before_the_upgrade',
+        'test_document_activity_894.py::test_the_email_log_sender_migration',
+        'test_estimate_void_1128.py::test_the_migration_adds',
+        'test_invoice_cost_code_revenue.py::test_the_migration_adds',
+        'test_invoice_po_links_986.py::test_the_migration_adds',
+        'test_migration_chain_770.py::test_the_chain_walks_back',
+        'test_migration_floor_769.py::test_the_floor_is_the_head',
+        'test_payment_terms_664.py::test_the_migration_seeds',
+        'test_reads_never_seed.py::test_books_from_before_2_9',
+        'test_review_memo_1049.py::test_the_migration_adds',
+        'test_review_picks_904.py::test_the_migration_adds',
+    ],
+    "bsq's Write Cheque and card forms (split lines, HST) replace SlowBooks'": [
+        'test_account_quick_add.py::test_a_purchase_offers_expense',
+        'test_check_batch_print.py::test_the_print_checks_screen_numbers',
+        'test_class_warn_setting.py::test_every_document_form_asks',
+        'test_expense_paid_from_1005.py::test_the_list_and_the_start_rules',
+        'test_expenses.py::test_the_expense_form_has_a_line_grid',
+        'test_hints_977_rest.py::test_each_moved_text',
+        'test_hints_977_sales_purchases.py::test_the_text_is_behind_a_tortoise_and_no_longer_in_the_open[217]',
+        'test_hints_977_sales_purchases.py::test_each_page_carries_only_the_tortoises_it_moved[expenses.js',
+        'test_purchase_forms.py::test_purchase_account_pickers',
+        'test_purchase_forms.py::test_the_labels_say_cost_of_goods',
+        'test_replace_payee_only_2315.py::test_the_replace_form',
+        'test_replace_transaction_689.py::test_every_kind_opens',
+        'test_transaction_warnings.py::test_the_question_comes_before_the_request[expenses.js',
+        'test_transaction_warnings.py::test_the_check_number_question_is_answered_where_numbers_are_typed[expenses.js',
+    ],
+    'US tax, payroll and nonprofit screens bsq replaced or does not use': [
+        'test_entity_equity.py::test_settings_and_payroll_carry',
+        'test_hints_977_rest.py::test_state_warnings_and_disclaimers',
+        'tax_entity_render.test.cjs',
+        'nonprofit_grant_empty_words.test.cjs',
+    ],
+    "Open Accounting Canada's own name, sidebar, README and installer": [
+        'test_company_keyring.py::test_the_pages_offer_the_key',
+        'test_first_run_terms.py::test_about_says_only_who',
+        'test_mac_prints_the_pdf_1030.py::test_an_untitled_pdf',
+        'test_restore_docs_1219.py::test_commit_build_line',
+        'test_sidebar_brand_978.py',
+        'test_sidebar_support_link.py',
+        'test_window_title_r23.py',
+        'test_windows_installer_iss.py::test_the_app_id',
+        'test_windows_installer_iss.py::test_the_install_folder',
+        'test_windows_installer_iss.py::test_ci_still_builds',
+    ],
+    'account 1350 is HST Recoverable here': [
+        'test_construction.py::test_construction_accounts_are_idempotent',
+        'test_qbo_numbered_export_767.py::test_the_statements_numbers',
+        'test_qbo_numbered_export_767.py::test_the_dry_run_finds',
+    ],
+}
+
+
 def pytest_collection_modifyitems(items):  # noqa: F811 (the hook names it)
     for item in items:
+        for reason, parts in _NOT_FOR_BSQ.items():
+            if any(part in item.nodeid for part in parts):
+                item.add_marker(pytest.mark.skip(reason="bsq: " + reason))
         if "alembic_cli" not in getattr(item, "fixturenames", ()):
             continue
         if item.get_closest_marker("timeout") is None:
@@ -824,9 +892,9 @@ _BSQ_CHANGED_TESTS = set(
     bill_payment_print_check browser_keyboard browser_report_links
     browser_report_views cash_flow_indirect chart_import credit_memo_documents
     desktop_mode dialog_contrast document_currency field_names iif_bill_tax
-    invoice_apply_credit multi_currency purchase_forms purchase_postings
+    invoice_apply_credit purchase_forms purchase_postings
     receivables_reports sales_tax_payment statement_home_currency system_routes
-    tax_rate_four_places toolbar_navigation vendor_1099_type vendor_credits
+    tax_rate_four_places toolbar_navigation vendor_1099_type
     vendor_page w9_on_file windows_version_info wiring""".split()
 )
 
@@ -841,3 +909,27 @@ def _upstream_defaults(request, monkeypatch):
     monkeypatch.setitem(DEFAULT_SETTINGS, "default_tax_rate", "0.0")
     monkeypatch.setitem(DEFAULT_SETTINGS, "purchase_tax_recoverable", "false")
     monkeypatch.setitem(DEFAULT_SETTINGS, "home_currency", "USD")
+
+    # new customers and vendors start in the US there, and two names that
+    # differ only in a number may be a duplicate
+    import re
+
+    from app.models.contacts import Customer, Vendor
+    from app.services import duplicate_detection
+
+    for column in (
+        Customer.__table__.c.bill_country,
+        Customer.__table__.c.ship_country,
+        Vendor.__table__.c.country,
+    ):
+        monkeypatch.setattr(column.default, "arg", "US")
+    from app.schemas.contacts import CustomerCreate, VendorCreate
+
+    for model, names in (
+        (CustomerCreate, ("bill_country", "ship_country")),
+        (VendorCreate, ("country",)),
+    ):
+        for field in names:
+            monkeypatch.setattr(model.model_fields[field], "default", "US")
+        model.model_rebuild(force=True)
+    monkeypatch.setattr(duplicate_detection, "_NUM_RE", re.compile(r"(?!)"))

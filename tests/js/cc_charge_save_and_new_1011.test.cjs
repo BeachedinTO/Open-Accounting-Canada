@@ -44,9 +44,13 @@ function page() {
         toastPosted: (m) => calls.push('posted:' + m),
         TxnWarn: { ok: async () => true },
         ClassWarn: { ok: async () => true },
+        // bsq: Customer:Job picker and split lines, one amount here
+        CustomerJob: { options: async () => '', optionsHtml: () => '', html: () => '', load: async () => {}, list: async () => [], read: () => ({}) },
+        HstField: { enabled: async () => false, html: () => '', value: () => 0 },
+        SplitPurchase: { tableHtml: () => '', fillRows: () => {}, wire: () => {}, recalc: () => {}, collect: () => ({ lines: [], error: null }) },
         classIdFromForm: () => null,
         jobIdFromForm: () => null,
-        document: { querySelector: () => ({ set value(v) { current.date = v; }, get value() { return current.date; } }) },
+        document: { getElementById: () => null, querySelector: () => ({ set value(v) { current.date = v; }, get value() { return current.date; } }) },
         window: {},
     };
     context.current = () => current;

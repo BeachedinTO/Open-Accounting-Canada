@@ -343,10 +343,11 @@ def test_money_leaving_a_bank_account_warns_before_it_overdraws():
     assert "API.get('/banking/overview')" in od
     assert "acct.bank_kind !== 'bank'" in od
     assert "will be overdrawn by" in od and "${action} anyway?" in od
-    expense_save = _method(helper, "async save(e, id = null)")  # bsq: saves an edit too
+    # bsq: PayLiabilities has a save of its own earlier in the file
+    expense_save = _method(helper[helper.index("const ExpensesPage") :], "async save(e)")
     assert "await Overdraft.confirm(paidFrom" in expense_save
     assert expense_save.index("Overdraft.confirm") < expense_save.index(
-        "API[id ? 'put' : 'post']"
+        "API.put("  # bsq
     )
     pay = _method(_js("bills.js"), "async savePay(e)")
     assert "await Overdraft.confirm(fromId, outgoing, '1000')" in pay

@@ -112,7 +112,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 9.2,
     "subledger_label": "Collected less paid"
@@ -303,7 +303,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 9.2,
     "subledger_label": "Collected less paid"
@@ -548,7 +548,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 9.2,
     "subledger_label": "Collected less paid"
@@ -793,7 +793,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 9.2,
     "subledger_label": "Collected less paid"
@@ -993,7 +993,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 0.0,
     "subledger_label": "Collected less paid"
@@ -1193,7 +1193,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 0.0,
     "subledger_label": "Collected less paid"
@@ -1393,7 +1393,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 0.0,
     "subledger_label": "Collected less paid"
@@ -1593,7 +1593,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 0.0,
     "subledger_label": "Collected less paid"
@@ -1801,7 +1801,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 0.0,
     "subledger_label": "Collected less paid"
@@ -2009,7 +2009,7 @@
     "more_documents": 0,
     "name": "Sales tax collected less paid = Sales Tax Payable",
     "ok": true,
-    "sentence": "The sales tax charged less the tax paid equals 2200 Sales Tax Payable.",
+    "sentence": "The sales tax charged less the tax paid equals 2200 HST Payable.",
     "status": "pass",
     "subledger": 0.0,
     "subledger_label": "Collected less paid"

@@ -383,7 +383,7 @@ def _blocked_download_message() -> str:
         "  3. At the bottom of the General tab, tick Unblock, then press OK.\n"
         "  4. Extract the .zip again, into a new folder, and start "
         "SlowBooksPro.exe from there.\n"
-        f"Or install SlowBooks Pro with its installer, {WINDOWS_INSTALLER}."
+        f"Or install Open Accounting Canada with its installer, {WINDOWS_INSTALLER}."
     )
 
 
@@ -2539,7 +2539,7 @@ def _no_webview2_message() -> str:
             "\n"
             "Two ways to fix that:\n"
             f"  1. Install the runtime from Microsoft: {WEBVIEW2_URL}\n"
-            f"  2. Or install SlowBooks Pro with its installer, {WINDOWS_INSTALLER}, "
+            f"  2. Or install Open Accounting Canada with its installer, {WINDOWS_INSTALLER}, "
             "which sets the runtime up for you.\n"
         )
     return (
@@ -2595,15 +2595,15 @@ def _old_webview2_message(version: str) -> str:
     bootstrapper only when there was none ("I have tried reinstalling as
     well", the support email)."""
     why = (
-        "SlowBooks Pro needs a newer Microsoft Edge WebView2 runtime to show "
-        f"its window. This computer has version {version}; SlowBooks needs "
+        "Open Accounting Canada needs a newer Microsoft Edge WebView2 runtime to show "
+        f"its window. This computer has version {version}; it needs "
         f"{MIN_WEBVIEW2} or later.\n"
     )
     if FROZEN:
         return why + (
             "\n"
             f"Update it from Microsoft: {WEBVIEW2_URL}\n"
-            f"or run the SlowBooks Pro installer, {WINDOWS_INSTALLER}, again, "
+            f"or run the installer, {WINDOWS_INSTALLER}, again, "
             "which updates it. (A runtime installed for everyone on this "
             "computer can only be updated by an administrator.)\n"
         )

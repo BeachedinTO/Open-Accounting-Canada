@@ -67,7 +67,7 @@ def test_the_unrecognized_layout_refusal_scopes_the_debit_credit_advice(
 ):
     # #982: only the sales Transaction Detail and Transaction Detail by
     # Account need Debit and Credit; the others keep their default columns
-    csv_text = ',"Type","Date","Num","Name","Memo","Clr","Split","Amount","Balance"\r\n"Checking",,,,,,,,,""\r\n,"Deposit","1/16/2018",,"Google","Deposit","X","Product Revenue",4.18,4.18\r\n'
+    csv_text = ',"Type","Date","Num","Name","Memo","Clr","Split","Quantity","Balance"\r\n"Checking",,,,,,,,,""\r\n,"Deposit","1/16/2018",,"Google","Deposit","X","Product Revenue",4.18,4.18\r\n'
     r = client.post(
         "/api/csv/import/qb-report",
         files={"file": ("default.csv", csv_text.encode("cp1252"), "text/csv")},

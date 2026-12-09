@@ -329,7 +329,7 @@ def test_the_slip_prints_the_other_lines_with_the_checks(client, mixed, monkeypa
     ):
         assert text in html, text
     # four checks in all, subtotalled with the lines; the parts and the total
-    assert "4 checks" in html and "$565.50" in html
+    assert "4 cheques" in html and "$565.50" in html
     assert "Other deposits" in html and "$165.50" in html and "$400.00" in html
     preview = client.get(f"/api/deposits/{mixed['id']}/print-preview").text
     assert "State Energy Office" in preview and "Oven rebate" in preview

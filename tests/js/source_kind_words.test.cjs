@@ -179,7 +179,7 @@ for (const mode of ['business', 'construction']) {
         const before = {
             invoice: 'Invoice', bill: 'Bill', expense: 'Expense', cc_charge: 'Card charge', manual: 'Journal',
             credit_memo: 'Credit memo', vendor_credit: 'Vendor credit', vendor_credit_void: 'Void vendor credit',
-            sales_receipt: 'Sales receipt', deposit: 'Deposit', check: 'Check', job_cost: 'Job cost',
+            sales_receipt: 'Sales receipt', deposit: 'Deposit', check: 'Cheque', job_cost: 'Job cost',
             job_cost_void: 'Void job cost', expense_void: 'Void expense', bill_void: 'Void bill',
             payroll: 'Payroll', payroll_void: 'Void payroll',
         };

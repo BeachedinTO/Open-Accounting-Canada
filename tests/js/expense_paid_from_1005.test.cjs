@@ -7,7 +7,7 @@ const vm = require('node:vm');
 
 const src = fs.readFileSync(path.join(__dirname, '..', '..', 'app', 'static', 'js', 'expenses.js'), 'utf8');
 const pick = (name) => {
-    const start = src.indexOf(name + '(');
+    const start = src.indexOf('\n    ' + name + '(') + 5;  // the definition, not a call
     const open = src.indexOf('{', start);
     let depth = 0, i = open;
     for (; i < src.length; i++) { if (src[i] === '{') depth++; else if (src[i] === '}') { depth--; if (!depth) break; } }

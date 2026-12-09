@@ -33,7 +33,7 @@ def test_the_data_folder_does_not_depend_on_where_the_program_is(monkeypatch):
     assert len(found) == 1, found
     (data,) = found
     assert data.startswith(r"C:\Users\pat\AppData\Local")
-    assert data.replace("\\", "/").endswith("/SlowBooksPro/data"), data
+    assert data.replace("\\", "/").endswith("/OpenAccountingCanada/data"), data
 
 
 def test_the_launcher_names_no_install_folder():

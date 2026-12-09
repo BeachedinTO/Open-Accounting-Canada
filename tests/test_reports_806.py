@@ -133,7 +133,7 @@ def test_the_sales_tax_pdf_renders_with_the_screens_rows_and_totals(
     assert "8.25%" in page
     for figure in ("$280.00", "$80.00", "$200.00", "$8.25", "-$1.65", "$6.60"):
         assert figure in page, figure
-    assert "Tax collected" in page and "2200 Sales Tax Payable: tax posted" in page
+    assert "Tax collected" in page and "2200 HST Payable: tax posted" in page
 
 
 def test_the_sales_tax_pdf_names_the_cash_basis(

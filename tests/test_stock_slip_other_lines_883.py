@@ -306,7 +306,7 @@ def test_a_lowercase_cash_or_check_lands_where_the_capitalised_one_does_on_the_p
 ):
     dep = _cased_deposit(client, seed_accounts, acme, cash, check)
     rows = _summary(client.get(f"/api/deposits/{dep}/pdf").text)
-    assert rows["3 checks"] == "$445.50"
+    assert rows["3 cheques"] == "$445.50"
     assert rows["Cash"] == "$35.00"
     assert rows["Total deposit"] == "$480.50"
 
