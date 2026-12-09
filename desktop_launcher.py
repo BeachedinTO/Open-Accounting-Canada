@@ -3854,6 +3854,45 @@ def run_smoke_test(port: int = 3999) -> int:
             if resp.status != 200:
                 print(f"smoke: FAIL /health returned {resp.status}")
                 return 1
+        # bsq: a document PDF made BY THE SERVER child (where the bundled
+        # Pango libraries must load), not only by this process
+        print("smoke: an invoice PDF from the running server...")
+        import json as _json
+
+        def _call(method, path, body=None):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=None if body is None else _json.dumps(body).encode(),
+                method=method,
+                headers={"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read()
+
+        code, raw = _call("POST", "/api/customers", {"name": "Smoke Customer"})
+        if code != 201:
+            print(f"smoke: FAIL customer {code} {raw[:300]!r}")
+            return 1
+        code, raw = _call(
+            "POST",
+            "/api/invoices",
+            {
+                "customer_id": _json.loads(raw)["id"],
+                "date": "2027-01-04",
+                "terms": "Net 30",
+                "lines": [{"description": "Smoke", "quantity": 1, "rate": 100}],
+            },
+        )
+        if code != 201:
+            print(f"smoke: FAIL invoice {code} {raw[:300]!r}")
+            return 1
+        code, raw = _call("GET", f"/api/invoices/{_json.loads(raw)['id']}/pdf")
+        if code != 200 or not raw.startswith(b"%PDF"):
+            print(f"smoke: FAIL invoice PDF {code} {raw[:600]!r}")
+            return 1
     finally:
         stop_server(proc)
 
