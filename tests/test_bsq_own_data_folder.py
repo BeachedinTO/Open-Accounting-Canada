@@ -53,3 +53,16 @@ def test_a_test_copy_works_on_a_copy_of_the_installed_books(tmp_path, monkeypatc
     assert (test / ".env").read_text() == (real / ".env").read_text()
     (test / "data" / "companies" / "made-up.db").write_bytes(b"changed in test")
     assert (real / "data" / "companies" / "made-up.db").read_bytes() == b"books"
+
+
+def test_a_test_copy_finds_books_still_in_the_shared_folder(tmp_path, monkeypatch):
+    old = _old_books(tmp_path, monkeypatch)
+    program = tmp_path / "unzipped"
+    program.mkdir()
+    (program / dl.TEST_COPY_MARKER).write_text("test copy")
+    monkeypatch.setattr(dl, "FROZEN", True)
+    monkeypatch.setattr(dl.sys, "executable", str(program / "SlowBooksPro.exe"))
+    assert dl.copy_from_shared_folder()
+    test = tmp_path / "OpenAccountingCanada-TestCopy"
+    assert (test / "data" / "companies" / "made-up.db").read_bytes() == b"books"
+    assert (old / "data" / "companies" / "made-up.db").read_bytes() == b"books"

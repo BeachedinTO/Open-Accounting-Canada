@@ -121,7 +121,11 @@ def _legacy_data_dir() -> Path:
     """The folder shared with SlowBooks Pro, used by earlier builds."""
     new = get_data_dir()
     if is_test_copy():
-        return new.parent.parent / "OpenAccountingCanada" / "data"
+        # the books are in whichever of the two folders holds them: the
+        # program's own, or the one it shared with SlowBooks Pro before
+        own = new.parent.parent / "OpenAccountingCanada" / "data"
+        if (own / "companies").is_dir():
+            return own
     name = ".slowbookspro" if new.parent.name == ".openaccountingcanada" else "SlowBooksPro"
     return new.parent.parent / name / "data"
 
