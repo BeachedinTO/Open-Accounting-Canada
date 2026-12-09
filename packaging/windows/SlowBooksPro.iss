@@ -15,7 +15,6 @@ AppId={{a0829f2f-e4b8-4db6-b804-75526ee3a527}
 AppName=Open Accounting Canada
 AppVersion={#AppVersion}
 AppPublisher=bsq Landscape Architects (based on SlowBooks Pro 2026 by Trent Von Holten)
-SetupIconFile=slowbookspro.ico
 AppPublisherURL=https://github.com/BeachedinTO/Open-Accounting-Canada
 DefaultDirName={autopf}\Open Accounting Canada
 DefaultGroupName=Open Accounting Canada
@@ -48,7 +47,7 @@ UsePreviousPrivileges=yes
 
 ; The install-mode page, in plain words.
 [Messages]
-PrivilegesRequiredOverrideTitle=Who is SlowBooks Pro for?
+PrivilegesRequiredOverrideTitle=Who is Open Accounting Canada for?
 PrivilegesRequiredOverrideInstruction=Install for you, or for everyone on this computer
 PrivilegesRequiredOverrideText1=%1 can be installed for everyone who signs in to this computer, which needs an administrator's password, or for you only, which does not. Your books are kept in your own folder either way.
 PrivilegesRequiredOverrideText2=%1 can be installed for you only, which needs no administrator, or for everyone who signs in to this computer, which needs an administrator's password. Your books are kept in your own folder either way.
