@@ -476,6 +476,70 @@ def t4_pdf(year: int, db: Session = Depends(get_db)):
                        rows=None, head=head, body=body, note=note)
 
 
+_PAY_PERIOD_TYPES = {"weekly": "Weekly", "biweekly": "Bi-weekly", "semi_monthly": "Semi-monthly",
+                     "monthly": "Monthly"}
+
+
+def _roe(db, employee_id: int, periods: int) -> dict:
+    """The numbers for a Record of Employment, to key into Service Canada's
+    ROE Web: not the form. The earnings of each processed pay, newest first,
+    and their totals, which are sums of the pays listed so they always agree.
+    Year-to-date catch-up runs (brought over from QuickBooks) hold no
+    separate pays, so they are not listed; `missing` says how many of the
+    asked-for pays they stand in for."""
+    e = db.get(Employee, employee_id)
+    if e is None:
+        raise HTTPException(status_code=404, detail="Employee not found")
+    rows = (db.query(PayStub, PayRun).join(PayRun, PayRun.id == PayStub.pay_run_id)
+            .filter(PayStub.employee_id == employee_id, PayRun.region == runs.REGION,
+                    PayRun.status == PayRunStatus.PROCESSED, PayRun.is_opening.is_(False))
+            .order_by(PayRun.pay_date.desc(), PayRun.id.desc()).limit(periods).all())
+    listed = [{"n": i + 1, "pay_period_end": r.period_end.isoformat(), "pay_date": r.pay_date.isoformat(),
+               "hours": float(D(st.hours or 0)), "insurable_earnings": float(D(st.gross_pay or 0))}
+              for i, (st, r) in enumerate(rows)]
+    freq = e.pay_frequency.value if e.pay_frequency else "biweekly"
+    return {
+        "employee_id": e.id, "name": f"{e.first_name} {e.last_name}",
+        "sin": decrypt_value(e.sin_enc) if e.sin_enc else "",
+        "address": ", ".join(x for x in (e.address1, e.address2, e.city, e.state, e.zip) if x),
+        "pay_period_type": _PAY_PERIOD_TYPES.get(freq, freq),
+        "first_day_worked": e.hire_date.isoformat() if e.hire_date else None,
+        "last_day_paid": e.end_date.isoformat() if e.end_date else None,
+        "final_pay_period_end": listed[0]["pay_period_end"] if listed else None,
+        "periods_asked": periods, "periods": listed, "missing": max(periods - len(listed), 0),
+        "total_hours": round(sum(p["hours"] for p in listed), 2),
+        "total_insurable_earnings": round(sum(p["insurable_earnings"] for p in listed), 2),
+    }
+
+
+@router.get("/reports/roe")
+def roe(employee_id: int, periods: int = Query(27, ge=1, le=60), db: Session = Depends(get_db)):
+    return _roe(db, employee_id, periods)
+
+
+@router.get("/reports/roe.pdf")
+def roe_pdf(employee_id: int, periods: int = Query(27, ge=1, le=60), db: Session = Depends(get_db)):
+    r = _roe(db, employee_id, periods)
+    rows = [("Employee", r["name"], False), ("Social insurance number", r["sin"] or "(not on file)", False),
+            ("Address", r["address"] or "(not on file)", False),
+            ("Pay period type", r["pay_period_type"], False),
+            ("First day worked", r["first_day_worked"] or "(not on file)", False),
+            ("Last day for which paid", r["last_day_paid"] or "(enter it)", False),
+            ("Final pay period ending date", r["final_pay_period_end"] or "(no pays)", False),
+            ("Total insurable hours", f"{r['total_hours']:,.2f}", True),
+            ("Total insurable earnings", _money(r["total_insurable_earnings"]), True)]
+    body = [[str(p["n"]), p["pay_period_end"], f"{p['hours']:,.2f}", _money(p["insurable_earnings"])]
+            for p in r["periods"]]
+    note = ("A worksheet for ROE Web, not the form. Each pay's insurable earnings are its gross pay; "
+            "confirm the number of pay periods against Service Canada's chart.")
+    if r["missing"]:
+        note += (f" {r['missing']} of the {r['periods_asked']} pays asked for are not listed: the earlier ones "
+                 "came in as year-to-date totals, so take those from QuickBooks.")
+    return _report_pdf(db, f"ROE summary {r['name']}", title="Record of Employment summary",
+                       subtitle=r["name"], rows=rows,
+                       head=["Pay", "Pay period ending", "Hours", "Insurable earnings"], body=body, note=note)
+
+
 @router.get("/reports/t4.csv")
 def t4_csv(year: int, db: Session = Depends(get_db)):
     buf = io.StringIO()

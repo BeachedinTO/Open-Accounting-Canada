@@ -14,6 +14,8 @@
   th { text-align: left; border-bottom: 1.5px solid #111; padding: 4px; font-size: 9pt; }
   td { padding: 4px; border-bottom: 1px solid #ddd; }
   .r { text-align: right; font-variant-numeric: tabular-nums; }
+  /* a value a person typed (a name, an address) is right-aligned but wraps */
+  td.v { text-align: right; font-variant-numeric: tabular-nums; }
   tr.tot td { border-top: 1.5px solid #111; font-weight: 700; }
   .note { margin-top: 10px; }
   .foot { margin-top: 26px; font-size: 7.5pt; color: #777; text-align: center; }
@@ -23,6 +25,11 @@
   <div class="co">{{ company.company_name }}</div>
   <h1>{{ title }}</h1>
   <div class="sub">{{ subtitle }}</div>
+  {% if rows %}
+  <table><tbody>
+    {% for label, value, bold in rows %}<tr class="{{ 'tot' if bold else '' }}"><td>{{ label }}</td><td class="v">{{ value }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% endif %}
   {% if head %}
   <table>
     <thead><tr>{% for h in head %}<th class="{{ 'r' if loop.index > 1 else '' }}">{{ h }}</th>{% endfor %}</tr></thead>
@@ -31,10 +38,6 @@
       {% else %}<tr><td colspan="{{ head|length }}">Nothing to report.</td></tr>{% endfor %}
     </tbody>
   </table>
-  {% else %}
-  <table><tbody>
-    {% for label, value, bold in rows %}<tr class="{{ 'tot' if bold else '' }}"><td>{{ label }}</td><td class="r">{{ value }}</td></tr>{% endfor %}
-  </tbody></table>
   {% endif %}
   {% if note %}<div class="note">{{ note }}</div>{% endif %}
   <div class="foot">Check a figure against CRA's online calculators and your own records before you remit or file.</div>

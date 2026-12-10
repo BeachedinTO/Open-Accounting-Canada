@@ -133,3 +133,9 @@ def test_ask_claude_scrubs_the_question_and_every_tool_result(client, db_session
     assert r.status_code == 200, r.text
     assert "046454286" not in seen["question"]
     assert seen["result"] == {"memo": f"reimburse {SIN_REMOVED}, {ADDRESS_REMOVED}"}
+
+
+def test_an_employee_bank_field_never_leaves_either(db_session):
+    s = Scrubber(db_session)
+    out = s.value({"first_name": "Ann", "pay_frequency": "biweekly", "bank_account_enc": "gAAAA", "bank_transit": "12345"})
+    assert out["bank_account_enc"] == out["bank_transit"] == SIN_REMOVED

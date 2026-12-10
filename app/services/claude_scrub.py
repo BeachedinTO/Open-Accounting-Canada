@@ -30,7 +30,9 @@ SIN_REMOVED = "[SIN removed]"
 ADDRESS_REMOVED = "[address removed]"
 
 # Keys that name a SIN, wherever they are.
-_SIN_KEYS = {"sin", "sin_enc", "ssn", "ssn_enc", "ssn_last_four", "social_insurance_number"}
+_SIN_KEYS = {"sin", "sin_enc", "ssn", "ssn_enc", "ssn_last_four", "social_insurance_number",
+             # no employee bank account is stored, but if one is it never leaves either
+             "bank_account_enc", "bank_account", "bank_transit", "bank_institution"}
 # Keys of an employee's home address, removed from a record that is an employee.
 _ADDRESS_KEYS = {"address", "address1", "address2", "city", "state", "zip", "postal_code", "postal"}
 # A dict with one of these is an employee record.

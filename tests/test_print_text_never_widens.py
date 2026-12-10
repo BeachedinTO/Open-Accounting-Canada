@@ -929,6 +929,7 @@ def canadian_pay_stub(client, acc, db, w):
         "/api/payroll/ca/reports/pd7a.pdf?year=2027&month=1",
         "/api/payroll/ca/reports/wsib.pdf?year=2027&quarter=1",
         "/api/payroll/ca/reports/t4.pdf?year=2027",
+        f"/api/payroll/ca/reports/roe.pdf?employee_id={e['id']}",
     ]
 
 

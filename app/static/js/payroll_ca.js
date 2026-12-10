@@ -242,7 +242,7 @@ const PayrollCAPage = {
 
     // ── reports ───────────────────────────────────────────────────────────
     async renderReports() {
-        setTimeout(() => { PayrollCAPage.pd7a(); PayrollCAPage.wsib(); PayrollCAPage.t4(); }, 0);
+        setTimeout(() => { PayrollCAPage.pd7a(); PayrollCAPage.wsib(); PayrollCAPage.t4(); PayrollCAPage.roeStart(); }, 0);
         const now = new Date();
         const y = now.getFullYear(), mo = now.getMonth() + 1;
         const prev = mo === 1 ? [y - 1, 12] : [y, mo - 1];
@@ -261,6 +261,12 @@ const PayrollCAPage = {
                 <a class="btn btn-sm btn-secondary" id="t4-csv" href="/api/payroll/ca/reports/t4.csv?year=${y}">Download CSV</a>
                 <a class="btn btn-sm btn-secondary" id="t4-pdf" href="/api/payroll/ca/reports/t4.pdf?year=${y}" target="_blank" rel="noopener">Print / Save PDF</a>
                 <div id="t4-out" style="margin-top:8px;"></div></div>
+            <div class="card" style="padding:14px;"><h3 style="margin-top:0">ROE summary</h3>
+                <p class="hint">The numbers to key into Service Canada's ROE Web. It is a worksheet, not the form.</p>
+                <label>Employee <select id="roe-emp" onchange="PayrollCAPage.roe()"></select></label>
+                <label>Pay periods <input id="roe-periods" type="number" min="1" max="60" value="27" style="width:70px" onchange="PayrollCAPage.roe()"></label>
+                <a class="btn btn-sm btn-secondary" id="roe-pdf" href="#" target="_blank" rel="noopener">Print / Save PDF</a>
+                <div id="roe-out" style="margin-top:8px;"></div></div>
 `;
     },
     async pd7a() {
@@ -283,6 +289,33 @@ const PayrollCAPage = {
         const w = await API.get(`/payroll/ca/reports/wsib?${wq}`);
         $('#wsib-out').innerHTML = `Insurable earnings ${formatDate(w.from)} – ${formatDate(w.to)}: <strong>${PayrollCAPage.money(w.insurable_earnings)}</strong>
             × ${w.rate}% = premium <strong>${PayrollCAPage.money(w.premium)}</strong>${w.rate ? '' : ' <em>(set the WSIB rate in Settings)</em>'}`;
+    },
+    async roeStart() {
+        const emps = await API.get('/payroll/ca/employees');
+        $('#roe-emp').innerHTML = emps.map(e => `<option value="${e.id}">${escapeHtml(e.first_name + ' ' + e.last_name)}${e.is_active ? '' : ' (inactive)'}</option>`).join('');
+        if (emps.length) PayrollCAPage.roe();
+        else $('#roe-out').textContent = 'No employees yet.';
+    },
+    async roe() {
+        const id = $('#roe-emp').value;
+        if (!id) return;
+        const n = Math.max(1, Math.min(60, parseInt($('#roe-periods').value, 10) || 27));
+        const q = `employee_id=${id}&periods=${n}`;
+        $('#roe-pdf').href = `/api/payroll/ca/reports/roe.pdf?${q}`;
+        const r = await API.get(`/payroll/ca/reports/roe?${q}`);
+        const m = PayrollCAPage.money;
+        $('#roe-out').innerHTML = `<table><tbody>
+            <tr><td>Pay period type</td><td class="amount">${escapeHtml(r.pay_period_type)}</td></tr>
+            <tr><td>First day worked</td><td class="amount">${r.first_day_worked ? formatDate(r.first_day_worked) : '(not on file)'}</td></tr>
+            <tr><td>Last day for which paid</td><td class="amount">${r.last_day_paid ? formatDate(r.last_day_paid) : '(enter it)'}</td></tr>
+            <tr><td>Final pay period ending</td><td class="amount">${r.final_pay_period_end ? formatDate(r.final_pay_period_end) : '(no pays)'}</td></tr>
+            <tr><td><strong>Total insurable hours</strong></td><td class="amount"><strong>${r.total_hours.toFixed(2)}</strong></td></tr>
+            <tr><td><strong>Total insurable earnings</strong></td><td class="amount"><strong>${m(r.total_insurable_earnings)}</strong></td></tr></tbody></table>
+            <div class="table-container"><table><thead><tr><th scope="col">Pay</th><th scope="col">Pay period ending</th>
+            <th scope="col" class="amount">Hours</th><th scope="col" class="amount">Insurable earnings</th></tr></thead>
+            <tbody>${r.periods.map(p => `<tr><td>${p.n}</td><td>${formatDate(p.pay_period_end)}</td><td class="amount">${p.hours.toFixed(2)}</td><td class="amount">${m(p.insurable_earnings)}</td></tr>`).join('') || '<tr><td colspan="4">No pays yet.</td></tr>'}</tbody></table></div>
+            ${r.missing ? `<p class="hint">${r.missing} of the ${r.periods_asked} pays are not listed: the earlier ones came in as year-to-date totals, so take those from QuickBooks.</p>` : ''}
+            <p class="hint">Insurable earnings here are each pay's gross pay. Check the number of pay periods against Service Canada's chart.</p>`;
     },
     async t4() {
         const yy = $('#t4-year').value;

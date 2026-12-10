@@ -28,3 +28,25 @@ def test_the_pd7a_pdf_names_the_month_and_total(client, processed_run):  # noqa:
 def test_a_month_with_no_pays_still_prints(client):
     r = client.get("/api/payroll/ca/reports/pd7a.pdf?year=2027&month=2")
     assert r.status_code == 200 and r.content.startswith(b"%PDF")
+
+
+def test_roe_summary_lists_pays_newest_first_and_totals_agree(client, processed_run):  # noqa: F811
+    emp = client.get("/api/payroll/ca/employees").json()[0]
+    r = client.get("/api/payroll/ca/reports/roe", params={"employee_id": emp["id"], "periods": 5})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert len(j["periods"]) == 1 and j["missing"] == 4
+    assert j["total_insurable_earnings"] == sum(p["insurable_earnings"] for p in j["periods"])
+    assert j["total_hours"] == 80
+    assert j["final_pay_period_end"] == "2027-01-17"
+    assert j["pay_period_type"] == "Bi-weekly"
+
+
+def test_roe_summary_prints(client, processed_run):  # noqa: F811
+    emp = client.get("/api/payroll/ca/employees").json()[0]
+    r = client.get("/api/payroll/ca/reports/roe.pdf", params={"employee_id": emp["id"]})
+    assert r.status_code == 200 and r.content.startswith(b"%PDF")
+
+
+def test_roe_for_an_unknown_employee_is_a_404(client):
+    assert client.get("/api/payroll/ca/reports/roe", params={"employee_id": 9999}).status_code == 404
