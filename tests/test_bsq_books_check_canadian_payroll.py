@@ -103,3 +103,36 @@ def test_a_voided_run_leaves_nothing_owed(client, processed_run, db_session):
     pr = _row(db_session, date(2027, 1, 31))
     assert pr["status"] == "pass", pr
     assert db_session.get(PayRun, processed_run).status == PayRunStatus.VOID
+
+
+def test_year_to_date_brought_over_from_quickbooks_owes_nothing(
+    processed_run, client, db_session
+):
+    """The opening run: stubs for year-to-date and the T4s, no entry, no pay."""
+    from app.models.payroll import PayRun, PayStub
+
+    template = db_session.get(PayRun, processed_run)
+    opening = PayRun(
+        period_start=date(2027, 1, 1),
+        period_end=date(2027, 1, 3),
+        pay_date=date(2027, 1, 5),
+        status=PayRunStatus.PROCESSED,
+        region="CA",
+        is_opening=True,
+    )
+    db_session.add(opening)
+    db_session.flush()
+    db_session.add(
+        PayStub(
+            pay_run_id=opening.id,
+            employee_id=template.stubs[0].employee_id,
+            gross_pay=1000,
+            cpp=50,
+            ei=16,
+            federal_tax=120,
+            net_pay=814,
+        )
+    )
+    db_session.commit()
+    pr = _row(db_session, date(2027, 1, 31))
+    assert pr["status"] == "pass", pr

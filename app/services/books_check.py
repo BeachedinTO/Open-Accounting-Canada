@@ -1292,7 +1292,13 @@ def check_payroll_liabilities(db: Session, as_of: date, t) -> Check:
 
     runs = (
         db.query(PayRun)
-        .filter(PayRun.status == PayRunStatus.PROCESSED, PayRun.pay_date <= as_of)
+        .filter(
+            PayRun.status == PayRunStatus.PROCESSED,
+            PayRun.pay_date <= as_of,
+            # bsq: year-to-date brought over from QuickBooks is not a pay: it
+            # posts nothing and owes nothing (PD7A and WSIB skip it too)
+            PayRun.is_opening.is_(False),
+        )
         .order_by(PayRun.pay_date, PayRun.id)
         .all()
     )
