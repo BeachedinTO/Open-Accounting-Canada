@@ -43,6 +43,7 @@ from app.services.ai_service import (
     validate_worker_url,
 )
 from app.services.ai_tools import TOOLS as AI_TOOLS, call_tool
+from app.services.claude_scrub import Scrubber
 from app.services.ai_actions import (
     ACTIONS as AI_ACTIONS,
     list_actions as ai_list_actions,
@@ -944,6 +945,7 @@ def ai_insights(
     engine = AnalyticsEngine(db)
     dashboard = engine.get_dashboard(start_date=s, end_date=e)
     dashboard["period"] = {"name": label, "start": s.isoformat(), "end": e.isoformat()}
+    dashboard = Scrubber(db).value(dashboard)  # bsq: no employee SIN or address
 
     settings = get_all_settings(db)
     company_name = settings.get("company_name") or ""
@@ -1095,15 +1097,18 @@ def ai_query(
     model = cfg["model"]
 
     # Build tool executor that captures DB session
+    # bsq: an employee's SIN and home address never go to the provider
+    scrub = Scrubber(db)
+
     def tool_exec(tool_name: str, **params):
-        return call_tool(tool_name, db, **params)
+        return scrub.value(call_tool(tool_name, db, **params))
 
     try:
         result = call_with_tools(
             provider_key=provider,
             api_key=api_key,
             model=model,
-            user_question=question,
+            user_question=scrub.text(question),
             tools=AI_TOOLS,
             tool_executor=tool_exec,
             account_id=cfg.get("cloudflare_account_id") or None,

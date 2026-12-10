@@ -25,6 +25,7 @@ from sqlalchemy.orm import Session
 
 from app.services import ai_tools
 from app.services.ai_service import call_provider
+from app.services.claude_scrub import Scrubber
 
 # Single shared system prompt — keeps the analyses uniformly framed.
 SYSTEM_PROMPT = (
@@ -342,7 +343,7 @@ def run_action(
     if not spec:
         raise ValueError(f"Unknown analysis action: {action_key}")
 
-    data = spec.runner(db, period_start, period_end)
+    data = Scrubber(db).value(spec.runner(db, period_start, period_end))  # bsq
     user_prompt = _format_user_prompt(spec, data, period_start, period_end)
     narrative = call_provider(
         provider,
