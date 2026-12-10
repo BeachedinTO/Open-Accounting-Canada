@@ -135,6 +135,17 @@
                          the whole menu. Filled by App.initSystemInfo(); stays
                          empty and takes no space when you are up to date. -->
                     <div id="sidebar-update"></div>
+                <!-- File (bsq): Print Forms, as in QuickBooks (print_forms.js) -->
+                <div class="file-menu-wrap">
+                <button class="btn btn-sm btn-secondary" id="file-btn" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="file-menu">File <span aria-hidden="true">&#9662;</span></button>
+                <div class="tb-more-menu file-menu" id="file-menu" role="menu" aria-label="File" hidden>
+                    <div class="tb-more-who">Print Forms</div>
+                    <button type="button" class="tb-more-item" role="menuitem" data-print-form="invoices">Invoices&hellip;</button>
+                    <button type="button" class="tb-more-item" role="menuitem" data-print-form="cheques">Cheques&hellip;</button>
+                    <button type="button" class="tb-more-item" role="menuitem" data-print-form="stubs">Pay Stubs&hellip;</button>
+                    <button type="button" class="tb-more-item" role="menuitem" data-print-form="bills">Bills&hellip;</button>
+                </div>
+                </div>
                 </div>
                 <ul class="nav-links">
                     <li><a href="#/" class="nav-link active" data-page="dashboard">
@@ -343,6 +354,7 @@
     <script src="/static/js/employees.js"></script>
     <script src="/static/js/payroll.js"></script>
     <script src="/static/js/payroll_ca.js"></script>
+    <script src="/static/js/print_forms.js"></script>
     <script src="/static/js/onboarding.js"></script>
     <script src="/static/js/time_entries.js"></script>
     <script src="/static/js/timesheet.js"></script>
