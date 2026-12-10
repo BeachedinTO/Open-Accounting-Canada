@@ -1155,6 +1155,46 @@ def run_liabilities(run: PayRun) -> Decimal:
     return _q(total + gl_groups(run).employer_total)
 
 
+def ca_run_liabilities(run: PayRun) -> Decimal:
+    """What a Canadian run's stubs owe: the same sum payroll_ca_runs.process_run
+    credits to Payroll Liabilities for each paycheque (CPP, CPP2, EI and income
+    tax withheld, the employer's CPP, CPP2 and EI, and WSIB). The US stub
+    fields in _STUB_LIABILITY_FIELDS do not hold the Canadian withholdings."""
+    total = sum(
+        (
+            _d(getattr(s, f))
+            for s in run.stubs
+            for f in (
+                "cpp",
+                "cpp2",
+                "ei",
+                "federal_tax",
+                "state_tax",
+                "employer_cpp",
+                "employer_cpp2",
+                "employer_ei",
+                "wsib",
+            )
+        ),
+        ZERO,
+    )
+    return _q(total)
+
+
+def _run_transaction_ids(db: Session, run: PayRun) -> set[int]:
+    """Every journal entry a run posted: its own, each stub's (a Canadian run
+    posts one entry per paycheque and the run points at the first), and any
+    payroll entry that names the run."""
+    ids = {run.transaction_id} | {s.transaction_id for s in run.stubs}
+    ids |= {
+        tid
+        for (tid,) in db.query(Transaction.id).filter(
+            Transaction.source_type == "payroll", Transaction.source_id == run.id
+        )
+    }
+    return {i for i in ids if i}
+
+
 def _payroll_liability_accounts(db: Session) -> list[int]:
     """The liability accounts payroll owes from: every liability a pay run's
     entry ever credited, the payables the Payroll Accounts settings post to
@@ -1256,6 +1296,8 @@ def check_payroll_liabilities(db: Session, as_of: date, t) -> Check:
         .order_by(PayRun.pay_date, PayRun.id)
         .all()
     )
+    run_txn_ids = {run.id: _run_transaction_ids(db, run) for run in runs}
+    every_txn_id = set().union(*run_txn_ids.values()) if run_txn_ids else set()
     posted_by_txn = dict(
         db.query(
             TransactionLine.transaction_id,
@@ -1263,9 +1305,7 @@ def check_payroll_liabilities(db: Session, as_of: date, t) -> Check:
         )
         .filter(
             TransactionLine.account_id.in_(ids),
-            TransactionLine.transaction_id.in_(
-                [r.transaction_id for r in runs if r.transaction_id]
-            ),
+            TransactionLine.transaction_id.in_(list(every_txn_id)),
         )
         .group_by(TransactionLine.transaction_id)
         .all()
@@ -1275,9 +1315,7 @@ def check_payroll_liabilities(db: Session, as_of: date, t) -> Check:
         .filter(
             TransactionLine.account_id.in_(ids),
             TransactionLine.description == "Net payroll",
-            TransactionLine.transaction_id.in_(
-                [r.transaction_id for r in runs if r.transaction_id]
-            ),
+            TransactionLine.transaction_id.in_(list(every_txn_id)),
         )
         .group_by(TransactionLine.transaction_id)
         .all()
@@ -1285,11 +1323,13 @@ def check_payroll_liabilities(db: Session, as_of: date, t) -> Check:
     accrued = ZERO
     run_docs = []
     for run in runs:
-        owed = run_liabilities(run) + _q(_d(net_held.get(run.transaction_id)))
+        txn_ids = run_txn_ids[run.id]
+        base = ca_run_liabilities(run) if run.region == "CA" else run_liabilities(run)
+        owed = base + _q(sum((_d(net_held.get(t)) for t in txn_ids), ZERO))
         accrued += owed
-        posted = _q(_d(posted_by_txn.get(run.transaction_id)))
+        posted = _q(sum((_d(posted_by_txn.get(t)) for t in txn_ids), ZERO))
         label = run.pay_date.isoformat()  # the number; "Pay run" is its type (#932)
-        if not run.transaction_id:
+        if not txn_ids:
             run_docs.append(
                 _doc(
                     "pay_run",
@@ -1308,7 +1348,7 @@ def check_payroll_liabilities(db: Session, as_of: date, t) -> Check:
                     label,
                     posted - owed,
                     f"Its stubs owe {_money(owed)} to the agencies and "
-                    f"providers; its entry credited the payroll liability "
+                    f"providers; its entries credited the payroll liability "
                     f"accounts {_money(posted)}.",
                 )
             )
