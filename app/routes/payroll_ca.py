@@ -422,6 +422,60 @@ def t4(year: int, db: Session = Depends(get_db)):
     return {"year": year, "slips": slips, "summary": summary}
 
 
+def _money(x) -> str:
+    return f"${float(x or 0):,.2f}"
+
+
+def _report_pdf(db, name: str, **ctx) -> Response:
+    from app.services.pdf_service import _render, render_pdf
+    from app.services.settings_service import get_all_settings
+
+    html = _render("payroll_report_ca.html", get_all_settings(db), **ctx)
+    return Response(content=render_pdf(html), media_type="application/pdf",
+                    headers={"Content-Disposition": f'inline; filename="{name}.pdf"'})
+
+
+@router.get("/reports/pd7a.pdf")
+def pd7a_pdf(year: int, month: int = Query(..., ge=1, le=12), db: Session = Depends(get_db)):
+    p = pd7a(year, month, db)
+    rows = [("Gross payroll in the month", _money(p["gross_payroll"]), False),
+            ("Employees in the last pay period", str(p["employees_last_pay"]), False),
+            ("CPP (employee + employer, incl. CPP2)", _money(p["cpp"]), False),
+            ("EI (employee + employer)", _money(p["ei"]), False),
+            ("Tax deducted", _money(p["income_tax"]), False),
+            ("Total remittance", _money(p["total"]), True),
+            ("Due", p["due_date"], False)]
+    return _report_pdf(db, f"PD7A remittance {year}-{month:02d}", title="PD7A remittance (monthly)",
+                       subtitle=f"{date(year, month, 1):%B %Y}", rows=rows, head=None, body=None,
+                       note=None)
+
+
+@router.get("/reports/wsib.pdf")
+def wsib_pdf(year: int, quarter: int = Query(..., ge=1, le=4), db: Session = Depends(get_db)):
+    w = wsib(year, quarter, db)
+    rows = [("Insurable earnings", _money(w["insurable_earnings"]), False),
+            ("Rate", f"{w['rate']}%", False),
+            ("Premium", _money(w["premium"]), True)]
+    return _report_pdf(db, f"WSIB {year} Q{quarter}", title="WSIB premium (quarterly)",
+                       subtitle=f"{w['from']} to {w['to']}", rows=rows, head=None, body=None,
+                       note=None if w["rate"] else "The WSIB rate is not set yet (Settings).")
+
+
+@router.get("/reports/t4.pdf")
+def t4_pdf(year: int, db: Session = Depends(get_db)):
+    t = t4(year, db)
+    head = ["Employee", "14 Employment", "16 CPP", "16A CPP2", "18 EI", "22 Tax", "24 EI earnings",
+            "26 CPP earnings"]
+    body = [[s["name"], _money(s["box_14"]), _money(s["box_16"]), _money(s["box_16A"]),
+             _money(s["box_18"]), _money(s["box_22"]), _money(s["box_24"]), _money(s["box_26"])]
+            for s in t["slips"]]
+    sm = t["summary"]
+    note = (f"T4 Summary: {sm['slips']} slips; employer CPP {_money(sm['employer_cpp'] + sm['employer_cpp2'])}; "
+            f"employer EI {_money(sm['employer_ei'])}; total deductions {_money(sm['total_deductions'])}")
+    return _report_pdf(db, f"T4 summary {year}", title="T4 slips (year-end)", subtitle=str(year),
+                       rows=None, head=head, body=body, note=note)
+
+
 @router.get("/reports/t4.csv")
 def t4_csv(year: int, db: Session = Depends(get_db)):
     buf = io.StringIO()

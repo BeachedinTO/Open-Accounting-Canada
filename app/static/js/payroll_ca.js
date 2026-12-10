@@ -249,19 +249,23 @@ const PayrollCAPage = {
         return `<div class="page-header"><h2>Payroll Reports</h2></div>${PayrollCAPage._tabs()}
             <div class="card" style="padding:14px;margin-bottom:12px;"><h3 style="margin-top:0">PD7A remittance (monthly)</h3>
                 <label>Month <input id="pd7a-month" type="month" value="${prev[0]}-${String(prev[1]).padStart(2, '0')}" onchange="PayrollCAPage.pd7a()"></label>
+                <a class="btn btn-sm btn-secondary" id="pd7a-pdf" href="#" target="_blank" rel="noopener">Print / Save PDF</a>
                 <div id="pd7a-out" style="margin-top:8px;"></div></div>
             <div class="card" style="padding:14px;margin-bottom:12px;"><h3 style="margin-top:0">WSIB (quarterly)</h3>
                 <label>Year <input id="wsib-year" type="number" value="${y}" style="width:90px" onchange="PayrollCAPage.wsib()"></label>
                 <label>Quarter <select id="wsib-q" onchange="PayrollCAPage.wsib()">${[1, 2, 3, 4].map(q => `<option ${q === Math.ceil(mo / 3) ? 'selected' : ''}>${q}</option>`).join('')}</select></label>
+                <a class="btn btn-sm btn-secondary" id="wsib-pdf" href="#" target="_blank" rel="noopener">Print / Save PDF</a>
                 <div id="wsib-out" style="margin-top:8px;"></div></div>
             <div class="card" style="padding:14px;"><h3 style="margin-top:0">T4 slips (year-end)</h3>
                 <label>Year <input id="t4-year" type="number" value="${y}" style="width:90px" onchange="PayrollCAPage.t4()"></label>
                 <a class="btn btn-sm btn-secondary" id="t4-csv" href="/api/payroll/ca/reports/t4.csv?year=${y}">Download CSV</a>
+                <a class="btn btn-sm btn-secondary" id="t4-pdf" href="/api/payroll/ca/reports/t4.pdf?year=${y}" target="_blank" rel="noopener">Print / Save PDF</a>
                 <div id="t4-out" style="margin-top:8px;"></div></div>
 `;
     },
     async pd7a() {
         const [yy, mm] = $('#pd7a-month').value.split('-').map(Number);
+        $('#pd7a-pdf').href = `/api/payroll/ca/reports/pd7a.pdf?year=${yy}&month=${mm}`;
         const p = await API.get(`/payroll/ca/reports/pd7a?year=${yy}&month=${mm}`);
         const m = PayrollCAPage.money;
         $('#pd7a-out').innerHTML = `<table><tbody>
@@ -274,13 +278,16 @@ const PayrollCAPage = {
             <tr><td>Due</td><td class="amount">${formatDate(p.due_date)}</td></tr></tbody></table>`;
     },
     async wsib() {
-        const w = await API.get(`/payroll/ca/reports/wsib?year=${$('#wsib-year').value}&quarter=${$('#wsib-q').value}`);
+        const wq = `year=${$('#wsib-year').value}&quarter=${$('#wsib-q').value}`;
+        $('#wsib-pdf').href = `/api/payroll/ca/reports/wsib.pdf?${wq}`;
+        const w = await API.get(`/payroll/ca/reports/wsib?${wq}`);
         $('#wsib-out').innerHTML = `Insurable earnings ${formatDate(w.from)} – ${formatDate(w.to)}: <strong>${PayrollCAPage.money(w.insurable_earnings)}</strong>
             × ${w.rate}% = premium <strong>${PayrollCAPage.money(w.premium)}</strong>${w.rate ? '' : ' <em>(set the WSIB rate in Settings)</em>'}`;
     },
     async t4() {
         const yy = $('#t4-year').value;
         $('#t4-csv').href = `/api/payroll/ca/reports/t4.csv?year=${yy}`;
+        $('#t4-pdf').href = `/api/payroll/ca/reports/t4.pdf?year=${yy}`;
         const t = await API.get(`/payroll/ca/reports/t4?year=${yy}`);
         const m = PayrollCAPage.money;
         $('#t4-out').innerHTML = `<div class="table-container"><table>

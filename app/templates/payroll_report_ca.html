@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>{{ title }}</title>
+<style>
+  /* bsq: the Canadian payroll reports (PD7A, WSIB, T4 summary) on paper */
+{% include '_print_text.html' %}
+  @page { size: {{ 'A4' if paper_size == 'a4' else 'letter' }}; margin: 0.7in; }
+  body { font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; font-size: 10pt; color: #111; }
+  h1 { font-size: 15pt; margin: 0 0 2px; }
+  .sub { color: #444; margin-bottom: 14px; }
+  .co { margin-bottom: 16px; font-weight: 700; }
+  table { width: 100%; border-collapse: collapse; margin-bottom: 12px; }
+  th { text-align: left; border-bottom: 1.5px solid #111; padding: 4px; font-size: 9pt; }
+  td { padding: 4px; border-bottom: 1px solid #ddd; }
+  .r { text-align: right; font-variant-numeric: tabular-nums; }
+  tr.tot td { border-top: 1.5px solid #111; font-weight: 700; }
+  .note { margin-top: 10px; }
+  .foot { margin-top: 26px; font-size: 7.5pt; color: #777; text-align: center; }
+</style>
+</head>
+<body>
+  <div class="co">{{ company.company_name }}</div>
+  <h1>{{ title }}</h1>
+  <div class="sub">{{ subtitle }}</div>
+  {% if head %}
+  <table>
+    <thead><tr>{% for h in head %}<th class="{{ 'r' if loop.index > 1 else '' }}">{{ h }}</th>{% endfor %}</tr></thead>
+    <tbody>
+      {% for row in body %}<tr>{% for c in row %}<td class="{{ 'r' if loop.index > 1 else '' }}">{{ c }}</td>{% endfor %}</tr>
+      {% else %}<tr><td colspan="{{ head|length }}">Nothing to report.</td></tr>{% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <table><tbody>
+    {% for label, value, bold in rows %}<tr class="{{ 'tot' if bold else '' }}"><td>{{ label }}</td><td class="r">{{ value }}</td></tr>{% endfor %}
+  </tbody></table>
+  {% endif %}
+  {% if note %}<div class="note">{{ note }}</div>{% endif %}
+  <div class="foot">Check a figure against CRA's online calculators and your own records before you remit or file.</div>
+</body>
+</html>

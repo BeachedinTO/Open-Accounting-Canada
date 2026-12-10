@@ -923,7 +923,13 @@ def canadian_pay_stub(client, acc, db, w):
             "lines": [{"employee_id": e["id"], "hours": 80}],
         },
     )
-    return [f"/api/payroll/ca/runs/{run['id']}/stubs/{run['stubs'][0]['id']}/pdf"]
+    # the payroll reports on paper; the T4 summary prints the employee's name
+    return [
+        f"/api/payroll/ca/runs/{run['id']}/stubs/{run['stubs'][0]['id']}/pdf",
+        "/api/payroll/ca/reports/pd7a.pdf?year=2027&month=1",
+        "/api/payroll/ca/reports/wsib.pdf?year=2027&quarter=1",
+        "/api/payroll/ca/reports/t4.pdf?year=2027",
+    ]
 
 
 MAKERS = {

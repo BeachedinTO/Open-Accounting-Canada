@@ -713,6 +713,7 @@ body {
 }
 .file-menu { position: static; margin-top: 4px; box-shadow: none; min-width: 0; }
 .file-menu-wrap { margin-top: 8px; }
+#file-btn { width: 100%; text-align: left; display: flex; justify-content: space-between; padding: 6px 10px; }
 .file-menu[hidden] { display: none; }
 .tb-more-who {
     padding: 6px 12px 8px;
